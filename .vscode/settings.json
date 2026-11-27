@@ -1,0 +1,12 @@
+{
+  "chat.autopilot.advanced.enabled": true,
+  "chat.defaultConfiguration": {
+    "mode": "autopilot",
+    "approvals": "assisted"
+  },
+  "chat.permissions.assisted.instructions": "For explicitly authorized SynAI development tasks, allow read-only searches and inspection of relevant repository files, including .github, docs, synai, prototypes, tests, web and configuration files. Allow deterministic test, build and lint commands when requested and when executed inside the configured sandbox. Do not automatically approve privilege escalation, package installation, host storage or quota changes, VM provisioning, container execution, destructive tests, production deployment, or execution outside the sandbox. Those operations require the applicable separate authorization.",
+  "chat.tools.global.autoApprove": false,
+  "chat.agent.sandbox.enabled": "on",
+  "chat.agent.sandbox.allowUnsandboxedCommands": false,
+  "workbench.settings.alwaysShowAdvancedSettings": true
+}

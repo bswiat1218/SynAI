@@ -1,5 +1,21 @@
 # Phase 13F-A.5 acceptance inventory
 
+## Campaign 1 incident progress (2026-10-17)
+
+Operator-reported P1B evidence: manually executed on `home-server` as `luser`,
+exit status 0 with `P1B COLLECTIONS COMPLETE`. Supported REST collection
+inventory returned one project (`default`), zero instances (containers and VMs),
+zero storage pools, zero images, one default profile, and ten network interfaces,
+including Docker bridges. No pool-volume queries were required.
+
+P1B succeeded as logical collection inventory only. The raw terminal output has
+not been independently acquired or retained in this repository. Network managed
+status, external consumers, snap/service dependencies, residual data custody,
+removal-hook effects and durable host-security restoration remain unresolved.
+P1A previously failed at non-interactive sudo authentication without inspecting
+protected state; it was not retried. Campaign 1 Stage A is not accepted, and no
+LXD removal, host security mutation or VM preparation is authorized by this entry.
+
 This is the authoritative A.5 acceptance matrix. Offline code, test models,
 independently acquired native evidence and production acceptance are different
 states. No row can be promoted by a mock, policy value, successful parser, quota
