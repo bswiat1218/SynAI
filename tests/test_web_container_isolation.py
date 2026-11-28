@@ -1,13 +1,48 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
+
+
+class CoreContainerProbeTests(unittest.TestCase):
+    def test_probe_reports_and_requires_python_312(self) -> None:
+        fixture = Path(__file__).parent / "fixtures" / "phase13c-core-isolation" / "probe.py"
+        main = runpy.run_path(str(fixture))["main"]
+
+        def write_text(path: Path, text: str, *, encoding: str) -> int:
+            if path == Path("/etc/synai-phase13c-probe"):
+                raise OSError("read-only fixture")
+            return len(text)
+
+        for version, exit_code in (((3, 12), None), ((3, 13), 3), ((3, 14), 3)):
+            with (
+                self.subTest(version=version),
+                patch.object(sys, "argv", ["probe.py", "/unmounted-project"]),
+                patch.object(sys, "version_info", version),
+                patch.object(os, "getuid", return_value=1000),
+                patch.object(Path, "exists", return_value=False),
+                patch.object(Path, "write_text", autospec=True, side_effect=write_text),
+                patch.object(Path, "read_text", return_value="disposable"),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                if exit_code is None:
+                    main()
+                else:
+                    with self.assertRaises(SystemExit) as error:
+                        main()
+                    self.assertEqual(error.exception.code, exit_code)
+                self.assertEqual(json.loads(output.getvalue())["python_version"], list(version))
 
 
 class CoreContainerIsolationFixtureTests(unittest.TestCase):
@@ -24,12 +59,13 @@ class CoreContainerIsolationFixtureTests(unittest.TestCase):
         )
         if daemon.returncode:
             self.skipTest("Docker daemon is unavailable")
+        base_image = "python:3.12-slim"
         base = subprocess.run(
-            [runtime, "image", "inspect", "python:3.14-slim"],
+            [runtime, "image", "inspect", base_image],
             capture_output=True, text=True, timeout=20,
         )
         if base.returncode:
-            self.skipTest("python:3.14-slim is not cached; the fixture does not pull images")
+            self.skipTest(f"{base_image} is not cached; the fixture does not pull images")
         if os.getuid() == 0:
             self.skipTest("The fixture must run with a non-root service UID")
 
@@ -75,6 +111,7 @@ class CoreContainerIsolationFixtureTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr[-2000:])
                 probe = json.loads(result.stdout.strip().splitlines()[-1])
                 self.assertEqual(probe["uid"], os.getuid())
+                self.assertEqual(probe["python_version"], [3, 12])
                 self.assertTrue(probe["writable_data_volume"])
                 self.assertTrue(probe["writable_snapshot_volume"])
                 self.assertTrue(probe["read_only_root"])

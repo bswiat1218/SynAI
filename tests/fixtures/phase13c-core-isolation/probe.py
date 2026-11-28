@@ -7,6 +7,7 @@ from pathlib import Path
 def main() -> None:
     checks = {
         "uid": os.getuid(),
+        "python_version": list(sys.version_info[:2]),
         "writable_data_volume": False,
         "writable_snapshot_volume": False,
         "read_only_root": False,
@@ -28,10 +29,12 @@ def main() -> None:
     except OSError:
         checks["read_only_root"] = True
     print(json.dumps(checks, sort_keys=True))
-    if not all(value is True for key, value in checks.items() if key != "uid"):
+    if not all(value is True for key, value in checks.items() if key not in {"uid", "python_version"}):
         raise SystemExit(1)
     if checks["uid"] == 0:
         raise SystemExit(2)
+    if checks["python_version"] != [3, 12]:
+        raise SystemExit(3)
 
 
 if __name__ == "__main__":

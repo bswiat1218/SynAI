@@ -16,11 +16,11 @@ capability.
 
 ## Install
 
-Python 3.12 or newer is required. From a source checkout, create a dedicated
+Python 3.12.x is required. From a source checkout, create a dedicated
 virtual environment and install SynAI's Python distribution there:
 
 ```sh
-python3 -m venv ~/.local/venvs/synai-client
+python3.12 -m venv ~/.local/venvs/synai-client
 ~/.local/venvs/synai-client/bin/python -m pip install /path/to/SynAI
 ~/.local/venvs/synai-client/bin/synai-client --help
 ```

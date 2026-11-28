@@ -10,7 +10,7 @@ These conventions apply across SynAI development. A milestone-specific user prom
 
 ## Architecture and product boundaries
 
-- SynAI 2.0 is a Python 3.12+ FastAPI/Ollama service with a React/TypeScript web interface (`web/`), a locally consented Linux Client Agent, and a separately isolated Sandbox Broker (`synai/broker/`).
+- SynAI 2.0 is a Python 3.12.x FastAPI/Ollama service with a React/TypeScript web interface (`web/`), a locally consented Linux Client Agent, and a separately isolated Sandbox Broker (`synai/broker/`).
 - Keep Chat distinct from Agent Tasks. Browser Chat does not gain tool execution merely because Broker code exists. Preserve policy checks, user approvals, provenance, model-routing and checkpoint contracts.
 - The legacy TUI is retired; do not recreate a parallel TUI feature surface.
 - Core is the control plane. Do not give Core a container-runtime socket, arbitrary host execution, or client project filesystem mutation authority. Maintain immutable snapshot and explicit task-scoped authorization boundaries.

@@ -1034,3 +1034,97 @@ changing gates. Unjournaled snapshot-commit orphans, complete physical
 view/staging accounting, hard index-worker bounds, fresh independent review
 and actual host isolation/recovery/power-loss acceptance remain unchanged;
 the historical A.5 and host sandbox remain **NO-GO**.
+
+## Python 3.12-only policy migration — 2026-11-28
+
+**Policy implemented; full acceptance remains blocked by the current sandbox.**
+This work started from clean `main` at
+`ca3c2a1cb1ff57fdba1c453f1531a4084294c26c`. The user reported that GitHub
+Actions run 46167679282 passed four jobs, including 918 Python 3.12 tests
+with 31 skips; that historical report was not independently retrieved.
+
+SynAI now declares `>=3.12,<3.13`, selects the 3.12 minor in
+`.python-version` and Pipenv, and uses one Python test job. The native job
+still includes the original Rust, VFS, fault-injection, protected-owner,
+compiler-analysis, sanitizer and cross-language checks. The maintained Core
+fixture and Playwright image use Python 3.12. The legacy sandbox image probe
+still checks a minimum Python version inside user-provided task images; its
+readiness and isolation checks were not changed.
+
+### Interpreter and dependencies
+
+The existing `.venv` was not changed: its `pyvenv.cfg` names pyenv 3.12.11,
+but its executable resolves to `/usr/bin/python3.14` and runs 3.14.4. The
+installed pyenv 3.12.11 lacks SQLite extension-loading methods. A separate
+Ubuntu CPython **3.12.3-1ubuntu0.17** runtime and virtual environment were
+created at `.python-runtime-3.12-ubuntu` and `.venv-3.12-ubuntu`, respectively.
+They use dynamically loaded `_sqlite3` and SQLite **3.46.1**.
+
+For the commands below, `P=/home/luser/synai/.venv-3.12-ubuntu/bin/python`.
+A wheel was installed from a clean source copy into that environment; from
+`/tmp`, `$P -m pip check` returned `No broken requirements found`. Importing
+all six declared runtime packages and the applicable `uvicorn[standard]`
+modules succeeded from the installed wheel. Metadata boundary checks accepted
+3.12.0 and 3.12.99 and rejected 3.11.99, 3.13.0 and 3.14.4; an actual
+Python 3.14 pip installation also refused the package. A SQLite capability
+probe verified extension loading, foreign keys, WAL, FULL synchronization,
+checkpointing and DELETE journal mode.
+
+An alternate standalone CPython 3.12.16 build had extension loading but
+embedded SQLite 3.54.1. Nine of its 20 VFS tests failed because SQLite passed
+`extend=2` to `xShmMap`, which this prototype rejects. That build also lacked
+the dynamic `_sqlite3` module identity, memfd sealing constant and
+`posix_spawn` session support needed by specific tests. These are separate
+interpreter/engine limitations, not a reason to skip or weaken tests.
+
+### Executed verification
+
+| Command or check | Result |
+| --- | --- |
+| `PYTHONDONTWRITEBYTECODE=1 $P -B -m unittest -v tests.test_client_agent tests.test_web_distributed tests.test_repository_intelligence tests.test_context_engine tests.test_broker_authority tests.test_broker.SnapshotStagingTests.test_snapshot_content_digest_and_bounds_are_checked tests.test_web_container_isolation.CoreContainerProbeTests` | **146 passed**, no skips; includes snapshot, index, integration, Broker authorization and fixture-version regressions. |
+| `SYNAI_REQUIRE_DIRFD_VFS=1 PYTHONDONTWRITEBYTECODE=1 $P -B -m unittest discover -s tests -v` from `/home/luser/synai/p.0H4dQ0`, default `/tmp` | **919 run, 36 failures, 261 errors, 4 skips**. The four opt-in skips were the Agent container, Core isolation container, service-image identity and live Ollama smoke tests. |
+| CI's 26-test Python-to-Rust no-skip selection, default `/tmp` | **26 run, 20 failures**, no skips: fixture processes refused their writable/untrusted parent ancestor. |
+| Rust `quota-inspector-native` debug tests | **54 passed, 4 failed**, no ignored tests; acquired-inventory fixtures require root-owned ancestors unavailable in this sandbox. Its later release/check stages were not established by that stopped run. |
+| Rust `quota-inspector` debug and release tests | **21 passed each**; builds, formatting and clippy passed. The ABI crate's debug/release tests and checks passed; the protocol crate's tests, builds and checks passed. |
+| `actionlint .github/workflows/ci.yml` (1.7.12), `git diff --check` | Passed. The actual CI interpreter preflight accepted 3.12.3/SQLite 3.46.1 and rejected Python 3.14 and optimized Python. |
+| Extracted sanitizer runner controls | A passing real test was accepted; empty discovery, an insufficient count, eight skips and a missing required extension were rejected. |
+
+All 261 full-discovery errors ended in
+`BrokerError: Filesystem ancestor is untrusted`; the failures include the
+same early authority refusal or Rust fixture startup refusal. The sandbox
+exposes `/tmp` as UID/GID 65534, mode 1777, on tmpfs (magic `0x01021994`).
+The VFS requires an ext-family filesystem, so executing the final sanitizer
+CI block with source under `/tmp` also failed closed at VFS setup; it did
+not pass or skip the required tests. The sandbox's current scratch policy
+does not permit relocating scratch to the previously used checkout path.
+
+Before that scratch restriction was supplied, `C_INCLUDE_PATH` was pointed
+at separately extracted, signature- and SHA-256-verified Ubuntu development
+headers. From an ext-family source copy, `make -C
+/home/luser/synai/p.0H4dQ0/prototypes/sqlite-dirfd-vfs -B PYTHON=$P test`
+passed **20 VFS and 8 fault tests**. An ASan/UBSan build of the same native
+sources passed **20 and 8**, with no skips and `detect_leaks=0`; GCC
+`-fanalyzer` passed all three C sources. Owner prerequisite and pinned-owner
+tests passed **7 and 11** without skips. These executions predate the final
+CI count/skip guard and do not establish that the revised workflow has passed
+on its pinned SQLite 3.45.1 runner.
+
+An earlier focused run of 355 tests had one Broker watchdog call-count
+timeout while Rust builds were competing for resources; the same test passed
+alone afterward in the then-permitted trusted scratch environment. Another
+initial full run on the unsuitable standalone build had 22 failures, 228
+errors and 4 skips among 918 tests. These failures are retained as evidence,
+not relabeled as passes.
+
+A focused read-only security review found and prompted repairs for optimized
+Python, missing fault extensions, fixture-version reporting and empty or
+skipped sanitizer discovery. Its final pass reported no further actionable
+finding, but independent model identity and an independent HEAD comparison
+could not be verified. No container was executed, no host package installed,
+and no Broker or sandbox readiness gate changed.
+
+**Next:** rerun full Python discovery, the native sanitizer block and the
+26-test cross-language gate in an authorized environment providing a trusted
+ext-family scratch path and the required root-owned ancestry for native
+inventory fixtures. Run the revised GitHub workflow after separate push
+authorization. Existing A.5 and host acceptance remain **NO-GO**.

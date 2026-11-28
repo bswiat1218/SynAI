@@ -1,6 +1,8 @@
 __pycache__/
 *.py[cod]
 .venv/
+.venv-*/
+.python-runtime-3.12*/
 web/node_modules/
 prototypes/quota-inspector/target/
 prototypes/quota-inspector-native/target/

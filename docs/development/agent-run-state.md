@@ -1,5 +1,90 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Python 3.12-only policy — 2026-11-28T17:32Z
+
+- Scope: the requested Python 3.12 policy, CI and maintained development
+  environments; starting `main` at `ca3c2a1cb1ff57fdba1c453f1531a4084294c26c`
+  with a clean worktree. Local commit authorized; no push, Broker activation,
+  host mutation, privileged installation or container execution authorized.
+- User-reported GitHub Actions run 46167679282 passed four jobs; its Python
+  3.12 job ran 918 tests with 31 skips. This is preserved as reported evidence,
+  not a newly retrieved run.
+- Existing `.venv/pyvenv.cfg` names pyenv 3.12.11, but its interpreter resolves
+  to `/usr/bin/python3.14` and executes 3.14.4. The installed pyenv 3.12.11
+  uses SQLite 3.46.1 but lacks extension-loading methods. Neither environment
+  was modified. System C and SQLite headers are not visible in this sandbox.
+- Policy/CI/fixtures and developer instructions now select 3.12.x. CI retains
+  full discovery, all four Rust crates, VFS/fault/owner tests, compiler
+  analysis, sanitizers and the no-skip cross-language gate.
+- A separate Ubuntu-maintained CPython **3.12.3-1ubuntu0.17** environment at
+  `.venv-3.12-ubuntu` uses dynamically loaded `_sqlite3` and SQLite **3.46.1**.
+  A clean source-copy wheel install, `pip check`, imports of all direct and
+  `uvicorn[standard]` dependencies, and the `<3.13,>=3.12` metadata boundaries
+  passed. The pre-existing missing `LICENSE` and `NOTICE` files caused
+  setuptools warnings; installation still succeeded. The original `.venv`
+  and ignored build artifacts were not replaced.
+- Sandbox-visible system headers were absent. Ubuntu-signed package metadata
+  and package SHA-256 values were verified before extracting C/Linux/SQLite
+  headers into disposable scratch; no host packages were installed. With
+  `C_INCLUDE_PATH` pointing there, `make -C
+  <scratch>/source/prototypes/sqlite-dirfd-vfs -B
+  PYTHON=/home/luser/synai/.venv-3.12-ubuntu/bin/python test` passed **20 VFS
+  and 8 fault tests**. From the same source copy, the `test_owner.py`
+  discovery passed **7** and `SYNAI_REQUIRE_DIRFD_VFS=1 ... -m unittest -v
+  tests.test_broker_registry_owner_vfs` passed **11**, without skips.
+- The first standalone CPython **3.12.16** build embedded SQLite **3.54.1**
+  and exposed extension loading, but the VFS run had **9 WAL errors in 20
+  tests**. An isolated diagnostic reproduced `SQLITE_IOERR_SHMMAP`: SQLite
+  passed `xShmMap` `extend=2`, while the prototype permits only 0 or 1.
+  Its built-in `_sqlite3` also lacks the module-file identity used by a
+  protected-owner test, and that build lacks `fcntl.F_ADD_SEALS` and
+  `posix_spawn` session support. This is a distinct native-engine/build
+  limitation, not missing extension-loading support; no gate was relaxed.
+- Initial full discovery on that standalone build ran **918 tests, 22
+  failures, 228 errors, 4 skips**. Most errors came from placing temporary
+  storage inside the source checkout; the missing build capabilities above
+  caused additional failures. A trusted sibling temp path and the dynamic
+  interpreter passed 14 representative regressions plus all 21 supervision
+  tests. Full discovery will run from the isolated source copy.
+- Rust's ABI crate passed its debug/release tests and checks. The native
+  crate's debug run twice reported **54 passed, 4 failed**: its inventory
+  fixture requires UID/GID 0 ancestors, but this sandbox exposes `/home`,
+  `/home/luser` and the checkout as UID/GID 1000 and `/tmp` as 65534.
+  No permissions, identities or trust checks were changed. Continue the
+  independent Rust and cross-language checks; a root-owned-ancestor
+  environment is required to rerun those four tests.
+- GCC `-fanalyzer` passed for all three VFS C sources. The ASan/UBSan build
+  passed **20 VFS and 8 fault tests** with leak detection disabled, then the
+  ordinary native binaries were rebuilt in scratch. One fixture-harness
+  Rust test hit the Unix socket path-length limit in the first long source
+  copy; all **21** passed in both debug and release from a shorter copy.
+- Final targeted Python 3.12 discovery passed **146 tests**, including
+  snapshot, repository-index, integration and Broker authorization cases.
+  Full discovery using the current sandbox's `/tmp` ran **919 tests: 36
+  failures, 261 errors, 4 opt-in skips**. All 261 errors rejected untrusted
+  filesystem ancestry; failures include the same refusal and Rust fixture
+  startup refusal. The cross-language gate ran **26 with 20 failures**, no
+  skips, because `/tmp` is untrusted. The prior 355-test focused run's single
+  watchdog timing failure passed alone without concurrent Rust builds.
+- `/tmp` is tmpfs, while the VFS requires ext-family storage. The final
+  sanitizer CI block therefore failed at VFS setup in `/tmp`; the earlier
+  ext-family 20+8 sanitizer pass predates the new CI guard. No temp,
+  ownership or VFS security requirement was bypassed. The current sandbox
+  scratch policy prohibits reusing the earlier checkout scratch path.
+- CI now rejects optimized Python and missing fault tests, and its sanitizer
+  runner enforces minimum test counts and zero skips. Actionlint, interpreter
+  preflight positive/negative controls and sanitizer runner positive, empty,
+  insufficient-count, skipped and missing-extension controls passed. A
+  focused read-only review found no further actionable issue; independent
+  model identity and an independent HEAD comparison were not verified.
+- Next: after the requested local commit, rerun full Python, native sanitizer,
+  cross-language and the four Rust inventory tests in an authorized
+  environment with trusted ext-family scratch and root-owned ancestry.
+  Obtain separate push authorization before remote CI. Detailed commands,
+  skips and limitations are in the
+  [verification report](phase-13-verification.md#python-312-only-policy-migration--2026-11-28);
+  historical results and the A.5 NO-GO remain unchanged.
+
 ## CI regression at db3a51b — 2026-11-28T16:53Z
 
 - Scope: repair the publication-sync test only, from clean `main` at

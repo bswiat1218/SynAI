@@ -6,7 +6,7 @@ COPY . .
 RUN apt-get update \
     && apt-get install --no-install-recommends -y python3.12-venv \
     && rm -rf /var/lib/apt/lists/* \
-    && python3 -m venv /opt/synai/.venv \
+    && python3.12 -m venv /opt/synai/.venv \
     && /opt/synai/.venv/bin/pip install --no-cache-dir . \
     && cd /opt/synai/web && npm ci \
     && chown -R pwuser:pwuser /opt/synai

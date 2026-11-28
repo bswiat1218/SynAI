@@ -20,10 +20,22 @@ make -C prototypes/sqlite-dirfd-vfs test
 ```
 
 Uses the installed C compiler, `make`, `pkg-config`, SQLite headers, and CPython
-with `enable_load_extension` / `load_extension`. Nothing is installed. The
-Makefile selects `/usr/bin/python3`; override with
-`PYTHON=/path/to/extension-capable/python`. The environment's pyenv `python3`
-lacks those Python methods and cannot run these tests.
+3.12 with `enable_load_extension` / `load_extension`. Nothing is installed.
+The Makefile selects `python3.12` and checks it against `.python-version` and
+the extension-loading capability. It rejects optimized Python because native
+tests use assertions, and requires the fault extension rather than skipping
+its tests. CI also rejects skipped sanitizer tests and insufficient test
+counts. Override the interpreter with
+`PYTHON=/path/to/extension-capable/python3.12` when necessary. A Python build
+without those SQLite methods cannot run these tests.
+The test directory must also be on a permitted ext-family filesystem; a
+tmpfs-only sandbox temporary directory cannot run this VFS prototype.
+
+The deterministic CI job pins SQLite 3.45.1; local Python 3.12 validation also
+passed with SQLite 3.46.1. SQLite 3.54.1 passes `extend=2` to `xShmMap`, which
+this prototype currently rejects, so its WAL tests fail. A statically embedded
+`_sqlite3` also lacks the module-file identity used by protected-owner tests.
+Neither build limitation is a reason to skip or weaken native checks.
 
 Both extensions use `sqlite3ext.h`'s API dispatch table from the **loading
 connection's engine**. They intentionally do not link `-lsqlite3`, which could
@@ -44,15 +56,19 @@ databases, or production paths are used.
 Using installed GCC and sanitizer runtimes:
 
 ```sh
-make -C prototypes/sqlite-dirfd-vfs clean
-make -C prototypes/sqlite-dirfd-vfs \
+set -eu
+PYTHON=/path/to/extension-capable/python3.12
+make -C prototypes/sqlite-dirfd-vfs PYTHON="$PYTHON" check-python
+make -C prototypes/sqlite-dirfd-vfs -B \
   CFLAGS='-O1 -g -std=c11 -Wall -Wextra -Werror -fPIC -fsanitize=address,undefined -fno-sanitize-recover=all' \
-  LDFLAGS='-shared -Wl,-z,defs -fsanitize=address,undefined' all
-ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
-LD_PRELOAD="$(cc -print-file-name=libasan.so)" \
-  /usr/bin/python3 -m unittest discover -s prototypes/sqlite-dirfd-vfs -v
-make -C prototypes/sqlite-dirfd-vfs clean
-make -C prototypes/sqlite-dirfd-vfs test
+  LDFLAGS='-shared -Wl,-z,defs -fsanitize=address,undefined' all faults
+for suite in test_dirfd_vfs.py test_dirfd_vfs_faults.py; do
+  ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
+  LD_PRELOAD="$(cc -print-file-name=libasan.so)" \
+  SYNAI_REQUIRE_DIRFD_VFS=1 "$PYTHON" -B -m unittest discover \
+    -s prototypes/sqlite-dirfd-vfs -p "$suite" -v
+done
+make -C prototypes/sqlite-dirfd-vfs -B PYTHON="$PYTHON" test
 ```
 
 LeakSanitizer is disabled: this run checks native address and undefined-behavior
@@ -61,8 +77,9 @@ descriptor cleanup. Both extension translation units are also compiled with
 `-std=c11 -Wall -Wextra -Werror -fanalyzer -fPIC -c`, with output objects removed
 afterward. This performs GCC analysis rather than only a syntax check.
 
-Recorded normal-build and ASan/UBSan results: **19 tests passed each**, with no
-final sanitizer reports, on GCC 15.2.0, system CPython
+Historical results before the Python 3.12-only policy: normal-build and
+ASan/UBSan runs each passed **19 tests**, with no final sanitizer reports, on
+GCC 15.2.0, system CPython
 3.14.4, SQLite 3.46.1, and filesystem magic **0xef53**. The sanitizer run initially
 found duplicate exported `sqlite3_api` globals; making each dispatch pointer
 local corrected this. GCC's analyzer also completed without diagnostics.
@@ -439,8 +456,9 @@ TMPDIR=/home/luser/synai PYTHONDONTWRITEBYTECODE=1 \
 
 The earlier **10-test** results included the now-withdrawn unreachable fixture
 and are superseded by the corrected focused rerun: **8 tests passed in
-1.004 s**; `git diff --check` also passed. The required `.venv` interpreter is
-CPython **3.14.4**, SQLite **3.46.1**, and exposes both extension-loading methods.
+1.004 s**; `git diff --check` also passed. The interpreter used for that
+historical run was CPython **3.14.4**, SQLite **3.46.1**, and exposed both
+extension-loading methods.
 A disposable child genuinely loads the **existing ignored `dirfd_vfs.so`**,
 hands off a borrowed dirfd, closes its loading connection, then performs a
 WAL transaction and integrity check through the named VFS in the same engine.
