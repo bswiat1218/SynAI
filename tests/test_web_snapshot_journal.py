@@ -42,7 +42,7 @@ CRASH_EXIT = 81
 FILES = {"src/a.py": b"print('a')\n", "src/empty.py": b"", "b.py": b"pass\n"}
 
 RECOVERABLE_BOUNDARIES = (
-    "journaled", "staging_created", "unrecorded_objects", "staging_recorded",
+    "journaled", "unrecorded_objects", "staging_recorded",
     "unrecorded_file", "entry_recorded", "partial_write", "after_file_sync",
     "sealed", "before_publication", "published", "metadata_pending",
 )
@@ -273,6 +273,43 @@ class SnapshotJournalTests(unittest.TestCase):
         self.assertEqual(self.committed_entries(), {str(snapshot["snapshot_id"])})
         self.assert_snapshot_files(restarted, str(snapshot["snapshot_id"]))
         self.assertFalse((restarted.uploads / upload_id).exists())
+
+    def assert_quarantined_staging_preserved(self, upload_id: str, staging: Path) -> None:
+        restarted = SnapshotStore(self.database, self.registry)
+        for _ in range(2):
+            with self.assertLogs("synai.web.snapshots", level="WARNING"):
+                restarted.initialize()
+        self.assertTrue(staging.is_dir())
+        self.assertEqual(list(staging.iterdir()), [])
+        (row,) = self.journal_rows()
+        self.assertIsNotNone(row["quarantined_at"])
+        self.assertIsNone(row["staging_device"])
+        with self.assertRaises(DistributedError) as conflict:
+            restarted.commit(self.principal, upload_id)
+        self.assertEqual(conflict.exception.code, "snapshot_storage_recovery_required")
+        usage = restarted.storage_usage()
+        self.assertGreaterEqual(usage["allocated_bytes"], row["charged_bytes"])
+        other = self.upload({"other.py": b"x = 1\n"}, restarted)
+        restarted.commit(self.principal, other)
+        self.assertTrue(staging.is_dir())
+
+    def test_unrecorded_empty_staging_is_quarantined_not_removed(self) -> None:
+        # A crash between mkdir and recording its identity leaves only name and emptiness
+        # as evidence, which cannot prove ownership.
+        upload_id = self.crash_commit("staging_created")
+        (staging,) = self.snapshots.snapshots.iterdir()
+        self.assertTrue(staging.name.endswith(".tmp"))
+        self.assert_quarantined_staging_preserved(upload_id, staging)
+
+    def test_unrelated_empty_directory_at_staging_path_is_preserved(self) -> None:
+        upload_id = self.crash_commit("journaled")
+        (row,) = self.journal_rows()
+        self.assertEqual(self.committed_entries(), set())
+        planted = self.snapshots.snapshots / f".{row['snapshot_id']}.tmp"
+        planted.mkdir(mode=0o700)
+        planted_identity = (planted.stat().st_dev, planted.stat().st_ino)
+        self.assert_quarantined_staging_preserved(upload_id, planted)
+        self.assertEqual((planted.stat().st_dev, planted.stat().st_ino), planted_identity)
 
     def test_unrecorded_staging_with_foreign_entry_is_quarantined(self) -> None:
         upload_id = self.crash_commit("staging_created")

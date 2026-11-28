@@ -968,19 +968,11 @@ class SnapshotStore:
             if (info := self._entry_info(path)) is not None
         ]
         device, inode = row["staging_device"], row["staging_inode"]
-        if device is None and phase == "reserved" and [path for path, _ in present] == [staging]:
-            # Crash between mkdir and recording its identity. Data is only written after
-            # identity is durable, so an owned staging root is still empty; rmdir cannot
-            # remove a directory that gained any entry.
-            self._remove_empty_unrecorded(self.snapshots, staging.name, present[0][1], "directory")
-            self._fsync_directory(self.snapshots)
-            present = [
-                (path, info) for path in (staging, final_dir)
-                if (info := self._entry_info(path)) is not None
-            ]
         if device is None or inode is None:
             if phase != "reserved" or present:
-                # Created before its identity became durable: ownership cannot be proven.
+                # No durable identity: a crash between mkdir and recording it is
+                # indistinguishable from an unrelated object at the same name, so the object
+                # is quarantined (and measured) rather than removed by name and emptiness.
                 raise DistributedError(code, "Snapshot staging ownership is unverified.", 409)
         else:
             allowed = {
@@ -1014,7 +1006,7 @@ class SnapshotStore:
     def _remove_empty_unrecorded(
         parent: Path | int, name: str, info: os.stat_result, kind: str,
     ) -> None:
-        """Remove an empty object this process created but could not record durably."""
+        """Remove an empty expected entry inside an identity-verified, owned staging root."""
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
             return
         parent_fd = parent if isinstance(parent, int) else os.open(
@@ -1045,8 +1037,10 @@ class SnapshotStore:
         """Remove empty expected entries created just before a crash prevented their record.
 
         Each entry is recorded before any byte is written into it, so an unrecorded entry
-        created by this commit is an empty directory or zero-length file. Anything else is
-        left in place, and the following ownership check quarantines it.
+        created by this commit is an empty directory or zero-length file. Removal happens only
+        beneath a root whose durably recorded device/inode matches; the staging root itself
+        is never removed without that evidence. Anything else is left in place, and the
+        following ownership check quarantines it.
         """
         recorded = {
             row["path"]: (row["kind"], row["device"], row["inode"])

@@ -11,8 +11,10 @@
   accounting, view admission, backfill), `tests/test_web_distributed.py`
   (recovery/legacy tests, v10 downgrade helper), new
   `tests/test_web_snapshot_journal.py`, Phase 13 docs.
-- Verified locally with Python 3.12.3 / SQLite 3.46.1: journal module 32 OK;
-  journal + distributed 121 OK; 29 non-sandbox-blocked modules 554 OK
+- Verified locally with Python 3.12.3 / SQLite 3.46.1: journal module 34 OK;
+  journal + distributed 123 OK (after the revision that quarantines, rather
+  than removes, a staging root created before its identity was recorded);
+  29 non-sandbox-blocked modules 554 OK at `90d6520`
   (4 skips). Full discovery 946 tests with 297 failures/errors confined to
   Broker/quota-inspector modules on sandbox `tmpfs` (documented, unchanged
   code, not retried). Details and review findings:
@@ -20,7 +22,8 @@
 - Outstanding: GitHub CI for this commit after an authorized push; host
   qualification of physical storage bounds (dedicated volume/quota) and
   power-loss recovery; operator procedure for quarantined journals and
-  legacy orphans; the begin() upload-directory pre-insert window.
+  legacy orphans and for staging roots quarantined by the mkdir-before-
+  identity window; the begin() upload-directory pre-insert window.
 - **Next action:** hard-bounded index/context worker — run
   `RepositoryIndex`/parsing for snapshot sources in a supervised child
   process with enforced CPU/time, memory (RLIMIT_AS), file-descriptor and

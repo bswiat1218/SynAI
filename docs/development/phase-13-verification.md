@@ -1232,9 +1232,13 @@ Phase 13F-B work.
   full-length file must match its SHA-256. Removal is descriptor-relative.
   Expected entries created just before a crash and never recorded are removed
   only if still empty (`rmdir`, or a zero-length single-link regular file
-  with unchanged identity). Anything else, including filesystem errors, is
-  quarantined: the journal remains, the upload stays `committing`, and
-  recovery continues with other journals. Repeated recovery is idempotent.
+  with unchanged identity) *and* they sit beneath a staging root whose
+  durably recorded device/inode matches. The staging root itself is never
+  removed on name and emptiness: a root created before its identity was
+  recorded is quarantined and measured. Anything else, including filesystem
+  errors, is quarantined: the journal remains, the upload stays `committing`,
+  and recovery continues with other journals. Repeated recovery is
+  idempotent.
 - **Accounting** (`_storage_usage`, `_admit_storage`). Three dimensions:
   logical content (`max_storage_bytes`, `max_temporary_bytes`), reserved
   allocation (`max_storage_allocation_bytes`, default 4 GiB) and inodes
@@ -1258,6 +1262,11 @@ Phase 13F-B work.
   insert still leaves an unowned upload directory; it is retained, charged by
   measurement and blocks admission pending operator review.
 - Unjournaled legacy commit orphans are retained and block admission.
+- A crash between creating the commit staging root and recording its
+  device/inode leaves only name and emptiness as evidence, which cannot
+  distinguish it from an unrelated object; the journal is quarantined, the
+  directory is kept and measured, the upload stays `committing`, and
+  unrelated admission continues. Operator review is required.
 - A non-empty unrecorded object, identity mismatch, unexpected entry or
   filesystem error quarantines the journal; operator review is required.
 - Accounting is application-level admission, not a filesystem-enforced
@@ -1274,7 +1283,8 @@ Interpreter `.venv-3.12-ubuntu/bin/python`: Python **3.12.3**, SQLite
 **3.46.1**. `/tmp` in this command sandbox is `tmpfs`.
 
 - `python -m unittest tests.test_web_snapshot_journal` — new module,
-  **32 tests OK**. Real `spawn` child-process termination (`os._exit`) at
+  **34 tests OK** (32 at first commit `90d6520`, plus two added by the
+  revision below). Real `spawn` child-process termination (`os._exit`) at
   every commit boundary (journaled, staging created, unrecorded `objects`,
   staging recorded, unrecorded file, entry recorded, partial write, after
   file sync, sealed, before/after publication, before/after metadata commit)
@@ -1289,7 +1299,8 @@ Interpreter `.venv-3.12-ubuntu/bin/python`: Python **3.12.3**, SQLite
   by 6 threads and 4 processes; expiry blocked by an in-flight publication;
   v9→v10 backfill and concurrent-migration no-op.
 - `python -m unittest tests.test_web_snapshot_journal tests.test_web_distributed`
-  — **121 tests OK** (existing interrupted-commit test now asserts journal
+  — **123 tests OK** after the revision (121 at `90d6520`; existing
+  interrupted-commit test now asserts journal
   recovery; a legacy unjournaled variant asserts quarantine; downgrade tests
   drop v10 additions).
 - `python -m unittest discover -s tests` — **946 tests: 36 failures,
@@ -1318,5 +1329,21 @@ concurrent v10 migration failed → version re-check under the exclusive lock;
 F7 documentation wording → corrected. A re-review of the repairs found no
 remaining concrete defect. F8 (pre-existing unused
 `_remove_tree`, test-only callers) left unchanged as out of scope.
+
+**Revision (critique of the first commit).** The F2 repair also removed an
+unrecorded commit staging root when it was empty, owner-only and at the
+expected name. That is pathname/emptiness evidence, not durable ownership,
+and could delete an unrelated empty directory planted at that path. The
+root-removal branch was deleted: such a root now quarantines its journal and
+is kept and measured. Empty-entry cleanup remains only beneath a root whose
+recorded identity matches. New tests
+`test_unrecorded_empty_staging_is_quarantined_not_removed` (real child crash
+at `staging_created`) and
+`test_unrelated_empty_directory_at_staging_path_is_preserved` (crash at
+`journaled`, then a planted empty `0700` directory) failed against the
+previous code (2 failures) and pass after the fix; both assert the
+directory is preserved with the same identity, the journal is quarantined,
+the upload is refused, usage covers the charge and an unrelated upload still
+commits. `staging_created` was removed from the auto-rollback boundary list.
 
 Production sandbox, A.5 and host readiness remain **NO-GO**.

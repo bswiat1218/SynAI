@@ -31,8 +31,10 @@ Snapshot commits are journaled (`snapshot_commit_journal`, schema v10): the
 reservation is committed to SQLite before staging exists, and each created
 object's identity is recorded after creation but before any data is written.
 Restart recovery removes only identity- and content-verified owned objects
-(plus still-empty expected entries created just before a crash); anything
-ambiguous is quarantined, charged and kept.
+(plus still-empty expected entries created just before a crash beneath a
+staging root whose recorded identity matches); a staging root created before
+its identity was recorded, or any other ambiguous object, is quarantined,
+charged and kept.
 Source-view staging has durable identity records, expiry coordination and
 process-crash recovery. Admission charges logical content, conservatively
 reserved allocation and inodes for uploads, commit staging, committed
