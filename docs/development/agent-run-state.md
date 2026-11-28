@@ -1,6 +1,7 @@
 # Phase 13 autonomous engineering checkpoint
 
-- Updated UTC: 2026-11-28T00:47Z (session started 2026-11-27 23:56 UTC).
+- Updated UTC: 2026-11-28 (owner IPC/supervisor continuation; earlier update 00:47Z,
+  session started 2026-11-27 23:56 UTC).
 - Goal: all authorized Phase 13 work, not just A.5.
 - Authority: [A.5's original 13-row matrix](../security/phase-13f-a5-acceptance.md),
   [workspace decision](../security/phase-13f-a5-workspace-architecture-decision.md),
@@ -47,9 +48,16 @@
 2. BLOCKED: current-source SQLite build/probe, memory tooling and allocation/
    unlock/fsync failure injection need an allowed environment with actual
    system headers. Old extension tests cannot close this dependency.
-3. BLOCKED: complete protected owner IPC/policy-identity compatibility and
-   crash-surviving native supervision depend on accepted native/isolation
-   prerequisites. They remain missing, not completed by feasibility tests.
+3. DONE (Class A, not activated): `synai/broker/registry_owner.py`
+   implements the owner domain IPC and the registry `storage_owner` split.
+   `synai/broker/supervision.py` implements the crash-surviving supervisor.
+   Tests: 27 + 21 passed. Grouped discovery on final code: 830 run, OK, 4 skips. Two
+   reviewer rounds; fixable findings repaired. Evidence is in the A.5 section
+   "Protected registry owner IPC and crash-surviving supervision (Class A)".
+   Remaining gates:
+   - LIVE_EVIDENCE_REQUIRED: owner UID, socket/key custody, the VFS inside the
+     owner, cgroup v2 descendant containment, reboot/power-loss.
+   - Independent review.
 4. EXTERNAL_APPROVAL_REQUIRED / LIVE_EVIDENCE_REQUIRED: exact VM manifest and
    qualified storage, filesystem/quota identity, containment, runtime and
    recovery acceptance. No host identity/storage mutation or Podman fallback.
@@ -105,9 +113,14 @@
 - Campaign 1 P1A failed authentication historically; P1B logical inventory is
   operator-reported without retained raw output. Stage A unaccepted. No LXD
   removal, host-security mutation or VM preparation authorized.
-- Protected registry owner UID/custody, native trusted filesystem acquisition,
-  crash-surviving physical supervision and Podman created-copy/rootfs continuity
-  remain unaccepted. Fixture success cannot supply those authorities.
+- The following remain unaccepted:
+  - protected registry owner UID/custody, and the VFS loaded in the owner;
+  - native trusted filesystem acquisition;
+  - cgroup-contained physical supervision across reboot;
+  - Podman created-copy/rootfs continuity.
+
+  The offline owner/supervisor components are not activated. Fixture success
+  cannot supply those authorities.
 - Production Broker and later F-B/G execution/application remain NO-GO.
 
 ## Final deterministic checkpoint
@@ -138,6 +151,7 @@
 ## Next action after resuming
 
 Restore the permitted Class A native-build environment, then force-build and
-fault-test the changed VFS/probe before implementing/activating any owner
-adapter. Re-read this checkpoint, Git state and the authoritative documents;
+fault-test the changed VFS/probe. After that, load the pinned VFS inside
+`RegistryOwnerServer`'s registry. Owner/supervisor activation needs an
+approved distinct owner UID and cgroup/VM evidence. Re-read this checkpoint, Git state and the authoritative documents;
 neither the source checkpoint nor passing fixture tests supplies VM consent.

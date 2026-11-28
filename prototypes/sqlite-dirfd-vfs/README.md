@@ -468,3 +468,34 @@ in the consolidated report; neither independent-model identity nor live
 isolation/durability acceptance was established. Repeated native cleanup failure
 still needs fault injection: reachable `xShmUnmap`/`xClose` does not establish
 successful physical release when `munmap` itself keeps failing.
+
+## Owner domain IPC implemented (Class A, not activated, 2026-11-28)
+
+This supersedes the "unimplemented gates" list above only for the items that
+were actually implemented. The text above is kept as history.
+
+[`synai/broker/registry_owner.py`](../../synai/broker/registry_owner.py) now
+provides:
+- the complete owner-domain API used by the Broker;
+- strict bounded framing;
+- peer-credential authentication before any framing;
+- a mutual HMAC handshake;
+- serialized owner transactions;
+- typed error/row compatibility.
+
+`BrokerRegistry` gained a separate `storage_owner` custody identity. Tests:
+`tests/test_broker_registry_owner.py`, 27 passed. Evidence and limits are in
+the A.5 acceptance section "Protected registry owner IPC and crash-surviving
+supervision (Class A)".
+
+The owner still opens the ledger through Python's standard `sqlite3`. Loading
+this reviewed VFS inside the owner is pending the current-source C rebuild,
+which is blocked.
+
+Still unimplemented:
+- protected socket/key custody;
+- a separate non-login owner identity, with Broker/task write denial;
+- owner restart, quota/filesystem and physical durability qualification.
+
+The tests simulate the Broker identity in a single UID. They are protocol and
+compatibility evidence only, never isolation evidence.

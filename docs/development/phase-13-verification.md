@@ -192,7 +192,7 @@ This inventory is not another A.5 matrix. The original
 | [13F-A/A.1](../phase-13f-a-sandbox-broker.md) | Restricted source/contract regressions present; LIVE_EVIDENCE_REQUIRED for runtime/security acceptance |
 | [13F-A.2](../security/phase-13f-a2-qualification.md) | Historical qualification package remains NOT READY; exact identity/storage/runtime acceptance requires external approval |
 | A.5 safety/lifetime/R1–R6/native continuations | Deterministic corrections retested where environment permits; native root-owned loader fixtures and current-C gates BLOCKED |
-| A.5 complete engineering/acceptance | IMPLEMENTED_UNTESTED C repairs; IMPLEMENTATION_MISSING complete protected owner IPC and crash-surviving supervisor; LIVE_EVIDENCE_REQUIRED / EXTERNAL_APPROVAL_REQUIRED for all live rows |
+| A.5 complete engineering/acceptance | IMPLEMENTED_UNTESTED C repairs; OFFLINE_VERIFIED, not activated, protected-owner domain IPC and crash-surviving supervisor (see addendum below; earlier status was IMPLEMENTATION_MISSING); LIVE_EVIDENCE_REQUIRED / EXTERNAL_APPROVAL_REQUIRED for owner UID/custody, cgroup containment and all live rows |
 | F-B, G, H and unspecified future features | Not authorized implementation; retain task execution/patch application disabled |
 
 ## Independent review and unresolved gates
@@ -382,3 +382,55 @@ The goal is **partially achieved, not Phase 13 complete**. Mandatory missing
 implementation, current-native validation, independent qualification and all
 VM/kernel/runtime gates remain as listed above and in the original 13-row
 matrix. No approval or successful production execution was manufactured.
+
+## Owner IPC and crash-surviving supervision addendum (2026-11-28)
+
+The previous draft left two Class A workstreams as IMPLEMENTATION_MISSING.
+That draft was rejected, and this continuation implements both as non-activated
+components:
+
+- [`registry_owner.py`](../../synai/broker/registry_owner.py) with
+  [tests](../../tests/test_broker_registry_owner.py), 27 tests.
+- [`supervision.py`](../../synai/broker/supervision.py) with
+  [tests](../../tests/test_broker_supervision.py), 21 tests.
+
+Two existing files were also changed:
+- `registry.py`: storage-owner custody split, and a domain method moved out of
+  `app.py`.
+- `app.py`: now delegates to that domain method.
+
+Design, scope limits and review dispositions are in the
+[A.5 section](../security/phase-13f-a5-acceptance.md#protected-registry-owner-ipc-and-crash-surviving-supervision-class-a).
+
+Newly executed, in this session:
+
+| Command (repository root) | Result |
+| --- | --- |
+| `TMPDIR=/home/luser/synai PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B -m unittest tests.test_broker_supervision tests.test_broker_registry_owner` | 48 passed, 3 consecutive runs |
+| Same modules with `~/.pyenv/versions/3.12.11/bin/python`, `PYTHONPATH=.` | 37 passed (before review additions). The 3.13.5 pyenv lacks `cryptography`: an environment import error, not counted |
+| `... -m unittest tests.test_broker tests.test_broker_safety_transitions tests.test_broker_registry_recovery tests.test_broker_authority_lifetimes tests.test_broker_filesystem tests.test_broker_existing_file_quota tests.test_broker_registry_owner tests.test_broker_supervision` | 279 passed. The safety-transition baseline is included |
+| `TMPDIR=/home/luser/synai PYTHONPATH=tests:. ... -m unittest test_broker_prepare_workers test_broker_cli_lifecycle test_broker_mtls test_broker_runtime_storage` | 54 passed |
+| `PYTHONPATH=tests:. ... -m unittest test_broker_authority` (default `/tmp`) | 3 passed |
+| `... -m unittest discover -s prototypes/sqlite-dirfd-vfs -p test_owner.py` | 7 passed |
+| `PYTHONPATH=tests .venv/bin/python -B <session>/files/phase13/run_discovery.py` (grouped full discovery) | **828 run, OK, 4 optional skips**, 289.8 s |
+| Targeted source mutations, each restored afterwards | Every listed security check, when removed, fails at least one test |
+
+A `SynAI Security Reviewer` reviewed the changes in two rounds: an initial
+review and a re-review of the repairs.
+
+- **Findings:** no critical/high issues. The first round reported 4 medium and
+  6 low findings. The re-review found 1 medium and 3 low issues introduced by
+  the repairs.
+- **Repairs:** all fixable findings were repaired and covered by regression
+  tests.
+- **Accepted limitations:** descendant escape without cgroup v2, the
+  Broker-supplied clock, same-UID journal/lock tampering and handshake denial
+  of service, and journal growth without compaction.
+- **Independence:** the reviewer ran no commands and is the same model family,
+  so this is not independent acceptance.
+
+GO/NO-GO is unchanged: isolated-VM **NO-GO** (no manifest); production
+Broker **NO-GO**; owner and supervisor activation **NO-GO** until OS identity,
+custody, cgroup and VM evidence exist.
+
+Final-code rerun after re-review repairs (this session): the grouped full discovery ran 830 tests, OK, 4 skipped, in 291.6s. The focused `test_broker_supervision`, `test_broker_registry_owner` and `test_broker_safety_transitions` modules ran 71 tests, OK; this includes the 23-test safety-transition baseline, which was rerun.

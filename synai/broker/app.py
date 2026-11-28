@@ -1030,32 +1030,8 @@ class BrokerService:
 
     def _finish_incomplete_preparation(self, task_id: str, state: Literal["failed", "uncertain"]) -> None:
         # One transaction in the existing ledger: a failed result publication
-        # cannot leave ready+allocated authority. Guard states so a concurrent
-        # lifecycle transition is not rolled back to preparation.
-        now = int(time.time())
-        with self.registry.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                task = connection.execute(
-                    "SELECT state FROM broker_tasks WHERE task_id = ?", (task_id,),
-                ).fetchone()
-                if task is None:
-                    raise BrokerError("task_not_found", "Task identity was not found.", 404)
-                connection.execute(
-                    "UPDATE broker_tasks SET state = ?, updated_at = ? "
-                    "WHERE task_id = ? AND state IN ('preparing', 'ready')",
-                    (state, now, task_id),
-                )
-                if task["state"] != "removed":
-                    connection.execute(
-                        "UPDATE broker_slots SET state = 'quarantined', updated_at = ? "
-                        "WHERE task_id = ? AND state != 'free'",
-                        (now, task_id),
-                    )
-                connection.commit()
-            except BaseException:
-                connection.rollback()
-                raise
+        # cannot leave ready+allocated authority.
+        self.registry.finish_incomplete_preparation(task_id, state)
 
     async def _execute(
         self,

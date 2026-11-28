@@ -78,12 +78,12 @@ ledger. No row is production accepted.
 | Descriptor/mount/namespace/UUID | Native owned descriptors/pre/post checks; Broker Directory/openat2 | Current: COMPLETE_VERIFIED Broker deterministic resolution; IMPLEMENTATION_MISSING native storage identity acquisition. Broker path-resolution checks exist; source loader pins only the fixed policy file. It does not acquire storage-root descriptors or assert filesystem UUID/mount/namespace/project identity | Qualified storage FD/namespace correspondence, project identity, replacement/remount detection | Native filesystem identity acquisition unavailable |
 | Existing-file charging | Native listed-file checks; Broker bounded recursive per-file verification | Current: COMPLETE_VERIFIED deterministic traversal/project-refusal semantics; inode-reuse ambiguity in one test repaired without weakening checks. Existing tests reused; acquisition/traversal contract below; no redundant native enumerator | Actual project attributes/charging of all existing files | Kernel charging not accepted |
 | Configuration / write denial | Checked counters, explicit configuration state, exact caps | Current: COMPLETE_VERIFIED decoder/model negatives only; LIVE_EVIDENCE_REQUIRED. Decoder reused; acceptance-test campaign specified below, not executed | Independent active enforcement and separately approved destructive sparse/concurrent byte/inode exhaustion | No empirical enforcement evidence |
-| SQLite VFS | Single registry ledger, DB/sidecar/seal/marker pins and lifecycle checks | Current: IMPLEMENTED_UNTESTED SHM allocation/terminal-unlock source repairs; BLOCKED C rebuild, sanitizer/analyzer/fault injection; IMPLEMENTATION_MISSING complete protected owner IPC/identity split. Actual write-failure/rollback/crash tests passed on retained old binary; 7 behavioral production-schema owner prerequisite tests passed, not service acceptance. OFFLINE_PROTOTYPE only: same-engine CPython registration; descriptor-relative DB/journal/WAL/SHM, OFD locks, multiple connections/processes, transactions, checkpoints and process-crash recovery. Independent review confirms a HIGH-severity authority-boundary defect under hostile same-UID access: name replacement races and direct DB/SHM mutation/truncation (including possible SIGBUS) are not blocked by inode checks or OFD locks. No VFS code check can constrain a process with the same filesystem authority. Prototype remains disconnected; no production adapter. Smallest target is the same pinned SQLite/VFS inside an independently protected registry-owner process, with domain-specific authenticated Broker IPC and exclusive owner access; the actual owner UID/MAC boundary must be independently enforced before any use. | OS-enforced distinct non-login owner identity and protected ancestry/ACL/mount custody; complete owner-side registry RPC preserving schema/transaction/replay/recovery behavior; hostile Broker/task cannot write/open/truncate DB/WAL/SHM; power-loss, callback/concurrency, filesystem identity and quota evidence | NO-GO until identity separation is actually provisioned and independently verified; ordinary SQLite or extra VFS checks under a shared UID do not remediate |
+| SQLite VFS | Single registry ledger, DB/sidecar/seal/marker pins and lifecycle checks | Current: IMPLEMENTED_UNTESTED SHM allocation/terminal-unlock source repairs; BLOCKED C rebuild, sanitizer/analyzer/fault injection; OFFLINE_VERIFIED (not activated) protected-owner domain IPC and storage-owner/policy identity split ([evidence](#protected-registry-owner-ipc-and-crash-surviving-supervision-class-a)); LIVE_EVIDENCE_REQUIRED / EXTERNAL_APPROVAL_REQUIRED actual distinct owner UID, socket/key custody and pinned-VFS engine inside the owner. Earlier status: IMPLEMENTATION_MISSING complete protected owner IPC/identity split. Actual write-failure/rollback/crash tests passed on retained old binary; 7 behavioral production-schema owner prerequisite tests passed, not service acceptance. OFFLINE_PROTOTYPE only: same-engine CPython registration; descriptor-relative DB/journal/WAL/SHM, OFD locks, multiple connections/processes, transactions, checkpoints and process-crash recovery. Independent review confirms a HIGH-severity authority-boundary defect under hostile same-UID access: name replacement races and direct DB/SHM mutation/truncation (including possible SIGBUS) are not blocked by inode checks or OFD locks. No VFS code check can constrain a process with the same filesystem authority. Prototype remains disconnected; no production adapter. Smallest target is the same pinned SQLite/VFS inside an independently protected registry-owner process, with domain-specific authenticated Broker IPC and exclusive owner access; the actual owner UID/MAC boundary must be independently enforced before any use. | OS-enforced distinct non-login owner identity and protected ancestry/ACL/mount custody; complete owner-side registry RPC preserving schema/transaction/replay/recovery behavior; hostile Broker/task cannot write/open/truncate DB/WAL/SHM; power-loss, callback/concurrency, filesystem identity and quota evidence | NO-GO until identity separation is actually provisioned and independently verified; ordinary SQLite or extra VFS checks under a shared UID do not remediate |
 | Runtime workspace source and rootfs identity | Descriptor/allocation checks and unconditional refusal | Current: COMPLETE_VERIFIED tested publication/collision/deadline/500-change semantics; SECURITY_REVIEW_REQUIRED final exceptional ownership repairs; live adapter BLOCKED. OFFLINE_VERIFIED for tested importer/exporter semantics: exact snapshot/project/task/snapshot-digest/lease-generation provenance; bounded descriptor-relative import into separate immutable and writable trees; private publication only after verification; partial imports remain unpublished; bounded provenance-bearing changed-file artifacts; collection requires durable completion, exact recorded container ownership and verified termination. Fake lifecycle model permits only ordered evidence and never authorizes execution. A distinct live project-generation claim is not supplied by the current snapshot contract. Podman 5.7.0 manuals leave created-state `cp` and pre-start rootfs continuity unproven. See [workspace design](phase-13f-a5-workspace-architecture-decision.md) | Authenticated source snapshot and generation freshness at real authority boundary; created-but-never-started copy semantics; independently observed container-rootfs identity, upper/work and all writable-domain quota attribution; identity continuity through start; real termination and bounded export | Runtime launch refusal remains; fake adapter evidence is never sufficient; any identity/storage uncertainty is NO-GO |
 | Podman storage | Strict TOML/digests/environment/report/layer/path policy | Current: COMPLETE_VERIFIED deterministic policy/rejections; IMPLEMENTATION_MISSING qualified observer; live runtime BLOCKED. Existing parsers/rejections reused; offline design requires per-task graph/run roots or equivalently proved isolation, project quota ID/inheritance, and accounting for every writable path. No runtime invocation or storage reconfiguration authorized | Version-qualified graph/run/overlay/layer/scratch/tmpfs/log/config observer; actual filesystem UUID/mount/project-ID/inheritance and byte/inode quota enforcement | runtime_storage_acceptance_pending; shared/unattributed writable storage is NO-GO |
 | Aggregate storage | Unique domain accounting, remaining entitlement, watchdog reserves | Current: COMPLETE_VERIFIED exact-threshold/domain/remaining-entitlement tests; policy values unchanged | Continuous observed capacity under complete workload and metadata pressure | Trusted live capacity/enforcement missing |
 | Exact containment | Exact record/ID/image/labels; inspect/stop/kill/inspect/absence; single-flight | Current: COMPLETE_VERIFIED deterministic event-order/failed persistence/single-flight/recovery tests; live runtime BLOCKED | Independently verified exact-ID stop/absence and preserved state on failure | Runtime unavailable; unresolved is not stopped |
-| Supervisor / crash recovery | Native retained leases/terminal latch; Broker owned threads/children/reconciliation | Current: COMPLETE_VERIFIED tested owned preparation cancellation/error joins and fixture supervision; SECURITY_REVIEW_REQUIRED final repairs; IMPLEMENTATION_MISSING crash-surviving native supervisor. Broker child cleanup refuses handles outside its owned-child set; ordinary child kill/reap, foreign handle and same-PID/different-instance refusal, unknown child after supervisor-instance restart, late spawn and interrupted cleanup are exercised. Native `WorkerLease` remains a test-only model. Inventory source `OwnedFd` follows the descriptor-set lease retained by async worker ownership through request cancellation; historical tests verify it remains open until the worker lease releases it. No restart-durable ownership exists. | Independent supervisor, exact process identity across restart/reboot, physical completion/reaping/cleanup and retained ownership across Broker failure; ordinary child reaping does not prove uninterruptible-work completion | Adapter completion promise and crash-surviving ownership not qualified |
+| Supervisor / crash recovery | Native retained leases/terminal latch; Broker owned threads/children/reconciliation | Current: COMPLETE_VERIFIED tested owned preparation cancellation/error joins and fixture supervision; OFFLINE_VERIFIED (not activated) crash-surviving journaled supervisor with gated start, pidfd exact identity, lease-proven release and restart reconciliation ([evidence](#protected-registry-owner-ipc-and-crash-surviving-supervision-class-a)); LIVE_EVIDENCE_REQUIRED cgroup v2 descendant containment, reboot/power-loss and same-environment VM evidence. Earlier status: SECURITY_REVIEW_REQUIRED final repairs; IMPLEMENTATION_MISSING crash-surviving native supervisor. Broker child cleanup refuses handles outside its owned-child set; ordinary child kill/reap, foreign handle and same-PID/different-instance refusal, unknown child after supervisor-instance restart, late spawn and interrupted cleanup are exercised. Native `WorkerLease` remains a test-only model. Inventory source `OwnedFd` follows the descriptor-set lease retained by async worker ownership through request cancellation; historical tests verify it remains open until the worker lease releases it. No restart-durable ownership exists. | Independent supervisor, exact process identity across restart/reboot, physical completion/reaping/cleanup and retained ownership across Broker failure; ordinary child reaping does not prove uninterruptible-work completion | Adapter completion promise and crash-surviving ownership not qualified |
 | Privilege/confinement | Broker zero-effective-capability/identity checks, restricted arguments | Current: COMPLETE_VERIFIED MODEL_ONLY negative contracts; deployed confinement BLOCKED. Untrusted effective-capability/identity/groups/no-new-privileges/seccomp/LSM requirements and negative checks | Dedicated identities; reviewed helper permissions, seccomp/LSM and deployed effective state | Helper/deployment confinement unaccepted |
 | Broker authorization/readiness | Claims/leases/fencing/replay, registry/seals/quarantine/watchdog | Current: COMPLETE_VERIFIED deterministic F1-F5/R1-R6/C1-1 controls and real-loopback CLI fixture. Ambient proxy routing corrected only in fixture clients; preparation error/quarantine handling changed; no production gate relaxed | All preceding gates plus independent security acceptance | All existing refusals preserved |
 
@@ -451,6 +451,127 @@ rebuilt with GCC `-Wall -Wextra -Werror` and passed all 19 CPython/SQLite tests.
 No C/Python code was changed; native Rust and documentation were updated. No
 Podman, quota syscall, mount, VM or privileged operation was run. Exact VM
 prerequisites and separately approvable campaigns are below.
+
+### Protected registry owner IPC and crash-surviving supervision (Class A)
+
+Added after the offline blocker closure above. It does not rewrite that
+history. It supersedes only its "no owner module/IPC added" status. Both
+components are **not activated**: no Broker code path constructs them, and
+production readiness and launch refusals are unchanged.
+
+**Registry owner** ([`synai/broker/registry_owner.py`](../../synai/broker/registry_owner.py))
+
+- **Ledger and process split.** `BrokerRegistry` stays the sole ledger, with
+  unchanged schema, transactions, replay, seal and recovery. It runs inside an
+  owner process.
+- **Storage custody.** `storage_owner` separates state-directory and sidecar
+  custody from the Broker's policy identity. The policy digest changes only
+  when the two identities differ, so existing seals are unchanged.
+- **Domain move.** The guarded incomplete-preparation transaction moved from
+  `app.py` into the registry as the domain method
+  `finish_incomplete_preparation`.
+- **Peer identity before any I/O.** Peer credentials (`SO_PEERCRED`) are
+  checked before any byte is exchanged. Both sides refuse a shared identity.
+  The server also checks `storage_owner == (euid, egid)`.
+- **Authentication and framing.**
+  - Mutual HMAC-SHA256 nonce handshake, then directional sequenced MAC'd frames.
+  - Strictly sequential request ids.
+  - Limits: 256 KiB per frame, 8 MiB per request, 64 MiB per response.
+- **No SQL surface.** Only an allow-list of typed domain operations exists.
+  Every argument is validated, and any validator exception becomes
+  `argument_invalid`.
+- **Remote `fail`.** A remote `fail` can only revoke authority, and the first
+  failure cause wins.
+- **Fail-closed latching.**
+  - Any unexpected owner exception latches and fails the registry.
+  - So does any oversize or unencodable result of a non-read-only operation.
+  - So does a persistently failing listener.
+- **Client latching.** The client latches `registry_owner_outcome_uncertain`
+  on any transport, MAC, id or decode failure and never reconnects. A fresh,
+  separately accepted client is required.
+
+**Supervisor** ([`synai/broker/supervision.py`](../../synai/broker/supervision.py))
+
+- **Journal.** Hash-chained, fsynced, in a private `Directory`.
+  - Exclusive per-instance lock, with in-process serialization.
+  - Rollback, and a latch, after any failed append.
+  - A torn tail is discarded; any other corruption fails closed.
+- **Gated start.** `posix_spawn` starts a gated trampoline. The worker cannot
+  `exec` until its PID, start ticks, boot ID, PID-namespace inode and
+  generation are durable. A supervisor crash before the gate opens makes the
+  worker exit 125 without running.
+- **Exact process control.** Kill and reap go through the pidfd. A timeout is
+  never success.
+- **Release proof.** Release is recorded only after:
+  - the direct child has exited;
+  - a fresh open file description of the same lease inode **and** random token
+    takes `LOCK_EX|LOCK_NB`.
+- **Restart reconciliation.**
+  - Adopts only an exactly matching live process.
+  - Never signals an unknown lease holder.
+  - Treats a missing, replaced or unprobeable lease as unresolved.
+- **Blocking states.** Any state other than running or released blocks new
+  spawns until fresh evidence resolves it.
+- **Scope limit (open gate).** The proof covers the direct child plus
+  descendants that keep the inherited lease descriptor. A descendant that
+  closes inherited fds and calls `setsid()`, or a worker that unlocks its
+  lease, escapes the proof. Complete containment requires delegated cgroup v2
+  (`cgroup.kill`, `populated 0`), which is host/VM-gated. The supervisor must be
+  its children's only reaper. The journal is not authenticated against a
+  same-UID writer.
+
+**Newly executed evidence.** Environment: Ubuntu 26.04, `.venv/bin/python`
+3.14.4, `TMPDIR=/home/luser/synai`, Bubblewrap sandbox.
+
+- `tests.test_broker_registry_owner`: **27/27** passed. This includes one
+  real-kernel `SO_PEERCRED` same-UID rejection. Other tests inject peer
+  credentials and patch `geteuid`.
+- `tests.test_broker_supervision`: **21/21** passed, stable over three
+  repeats. The pidfd, `waitid(P_PIDFD)`, flock and `/proc` start-ticks
+  behaviour is real. It includes actual SIGKILLed-supervisor-process restart
+  tests.
+- Pyenv 3.12.11: both modules passed (37 tests, before the review additions).
+- Broker regression groups: 279 + 54 + 3 + 7 passed.
+- Grouped full discovery: **828 run, OK, 4 optional skips**.
+- **Mutation checks.** Each of these, when removed, fails at least one test:
+  - frame MAC check
+  - `recovery_incomplete` guard
+  - argument and recursion handling
+  - read-only classification
+  - first-failure rule
+  - lease-held check
+  - start-ticks check
+  - gate check
+  - journal rollback and latch
+  - instance lock
+  - probe-failure handling
+  - non-running-state blocking
+  - lock-free wait
+
+**Review.** A separately invoked `SynAI Security Reviewer` found no
+critical/high issues. It reported 4 medium and 6 low findings, plus 1 medium
+and 3 low introduced by the first repairs. All fixable findings were repaired
+and covered by tests. The remaining items are accepted, documented
+limitations:
+- descendant containment (needs cgroup);
+- the Broker-supplied clock;
+- same-UID journal/lock tampering;
+- handshake denial of service by a same-UID process without the key;
+- unbounded journal growth.
+
+The reviewer is another invocation of the same model family. It ran no
+commands, so this is **not** independent acceptance review.
+
+**Still required.**
+- Provisioned distinct non-login owner UID with protected socket, key and
+  state custody.
+- Pinned reviewed VFS loaded inside the owner (blocked by the C rebuild).
+- Proof that a hostile Broker or task cannot open, write or truncate the
+  DB/WAL/SHM.
+- Cgroup-contained workers, and reboot/power-loss recovery on the approved VM.
+- Independent review.
+
+Registry production integration and supervisor activation remain **NO-GO**.
 
 ## Storage invariants
 

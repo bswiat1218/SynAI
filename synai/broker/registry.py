@@ -57,8 +57,18 @@ class RegistryTrust(StrEnum):
 class BrokerRegistry:
     """Private durable task, operation, request-replay and ownership ledger."""
 
-    def __init__(self, config: BrokerConfig) -> None:
+    def __init__(self, config: BrokerConfig, *, storage_owner: tuple[int, int] | None = None) -> None:
         self.config = config
+        # Physical file custody may belong to a separate registry-owner identity;
+        # the Broker policy identity (config.service_uid/gid) is unchanged.
+        self.storage_owner = (
+            (config.service_uid, config.service_gid) if storage_owner is None else storage_owner
+        )
+        if (
+            len(self.storage_owner) != 2
+            or any(type(value) is not int or value < 0 for value in self.storage_owner)
+        ):
+            raise ValueError("Registry storage owner must be a (uid, gid) pair")
         self.path = config.state_dir / "broker.sqlite3"
         self.seal_path = config.state_dir / "registry-identity.json"
         self.dirty_path = config.state_dir / "registry-interrupted"
@@ -75,8 +85,8 @@ class BrokerRegistry:
     def _state_directory(self) -> Directory:
         if self._directory is None:
             self._directory = self.directory_factory() if self.directory_factory is not None else Directory(
-                self.config.state_dir, owner_uid=self.config.service_uid,
-                owner_gid=self.config.service_gid, private=True,
+                self.config.state_dir, owner_uid=self.storage_owner[0],
+                owner_gid=self.storage_owner[1], private=True,
             )
         self._directory.revalidate()
         return self._directory
@@ -144,6 +154,10 @@ class BrokerRegistry:
                 "volume_bytes": self.config.quota_volume_bytes,
                 "volume_inodes": self.config.quota_volume_inodes,
             }
+        if self.storage_owner != (self.config.service_uid, self.config.service_gid):
+            # Added only for split custody so historical shared-identity seals
+            # keep their digest; a custody change can never silently re-adopt.
+            policy["storage_owner"] = list(self.storage_owner)
         return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
 
     def _identity(self) -> dict[str, object]:
@@ -232,8 +246,8 @@ class BrokerRegistry:
         try:
             info = os.fstat(descriptor)
             if (
-                not stat.S_ISREG(info.st_mode) or info.st_uid != self.config.service_uid
-                or info.st_gid != self.config.service_gid or info.st_mode & 0o077
+                not stat.S_ISREG(info.st_mode) or info.st_uid != self.storage_owner[0]
+                or info.st_gid != self.storage_owner[1] or info.st_mode & 0o077
                 or mount_identity(descriptor)[2] != mount_identity(directory.fd)[2]
             ):
                 raise BrokerError("registry_identity_mismatch", "SQLite sidecar filesystem identity is unsafe.", 503)
@@ -1216,6 +1230,39 @@ class BrokerRegistry:
                 "WHERE s.state = 'release_pending' ORDER BY s.updated_at, s.slot_id",
             ).fetchall()
         return tuple(rows)
+
+    def finish_incomplete_preparation(self, task_id: str, state: str) -> None:
+        """Fence a preparing/ready task and quarantine its slot in one transaction.
+
+        Guarded states ensure a concurrent lifecycle transition is not rolled
+        back to preparation.
+        """
+        if state not in {"failed", "uncertain"}:
+            raise ValueError("Invalid incomplete-preparation state")
+        now = int(time.time())
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                task = connection.execute(
+                    "SELECT state FROM broker_tasks WHERE task_id = ?", (task_id,),
+                ).fetchone()
+                if task is None:
+                    raise BrokerError("task_not_found", "Task identity was not found.", 404)
+                connection.execute(
+                    "UPDATE broker_tasks SET state = ?, updated_at = ? "
+                    "WHERE task_id = ? AND state IN ('preparing', 'ready')",
+                    (state, now, task_id),
+                )
+                if task["state"] != "removed":
+                    connection.execute(
+                        "UPDATE broker_slots SET state = 'quarantined', updated_at = ? "
+                        "WHERE task_id = ? AND state != 'free'",
+                        (now, task_id),
+                    )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
 
     def task_has_unresolved_operations(self, task_id: str) -> bool:
         with self.connect() as connection:
