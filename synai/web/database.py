@@ -13,7 +13,7 @@ from synai.storage import ConversationStorage, checked_path
 class MetadataDatabase:
     """Private, versioned browser-service metadata, separate from conversation history."""
 
-    SCHEMA_VERSION = 10
+    SCHEMA_VERSION = 11
 
     def __init__(self, data_root: Path) -> None:
         self.storage = ConversationStorage(data_root)
@@ -30,7 +30,7 @@ class MetadataDatabase:
                 raise ValueError("Web metadata must be a private regular file owned by this user")
         with self.connect() as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, self.SCHEMA_VERSION}:
+            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, self.SCHEMA_VERSION}:
                 raise ValueError("Unsupported web metadata schema version")
             if version == 0:
                 connection.executescript(
@@ -128,6 +128,9 @@ class MetadataDatabase:
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version == 9:
                 self._migrate_to_snapshot_commit_journal_v10(connection)
+                current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if current_version == 10:
+                self._migrate_to_snapshot_recovery_v11(connection)
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version != self.SCHEMA_VERSION:
                 raise ValueError("Web metadata migration did not reach the current schema version")
@@ -582,6 +585,22 @@ class MetadataDatabase:
             for statement in statements:
                 connection.execute(statement)
             connection.execute("PRAGMA user_version = 10")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
+    @staticmethod
+    def _migrate_to_snapshot_recovery_v11(connection: sqlite3.Connection) -> None:
+        connection.execute("BEGIN EXCLUSIVE")
+        try:
+            if connection.execute("PRAGMA user_version").fetchone()[0] != 10:
+                connection.commit()
+                return
+            connection.execute(
+                "ALTER TABLE snapshot_commit_journal ADD COLUMN recovery_contents_json TEXT",
+            )
+            connection.execute("PRAGMA user_version = 11")
             connection.commit()
         except BaseException:
             connection.rollback()

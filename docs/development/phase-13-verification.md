@@ -6,6 +6,141 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Snapshot recovery CI correction — 2026-11-28T19:47Z
+
+**Locally verified correction; repository-level verification awaits corrected
+GitHub CI after operator push. Production sandbox remains NO-GO.**
+This addendum supersedes the earlier snapshot recovery description and its
+unqualified next-worker recommendation, not historical test evidence.
+
+### Scope and root cause
+
+Started on clean `main` at `2d2b6231f27401098ea4e09c5a7802a4997dc385`,
+matching local `origin/main`. The operator reports
+[run 46180051806](https://github.com/bswiat1218/SynAI/actions/runs/46180051806)
+ran 954 Python tests with one failure and 31 skips, and passed
+deterministic-native. Those remote logs were not retrieved during this run.
+No push, host change, Broker activation, readiness change or index-worker work.
+
+In [snapshot recovery](../../synai/web/snapshots.py),
+`_check_commit_contents()` previously allowed any shorter recorded file
+without reading its bytes; it applied that staging allowance even in
+`sealed` and `published`. `_owned_storage_entries()` checked entries present
+on disk but allowed missing recorded descendants. Thus a shortened file
+retaining its inode (or a replacement whose inode matched through reuse)
+could pass ownership checks and be deleted without digest validation.
+Incomplete sealed inventories could also be silently deleted and retired.
+
+The original unlink/recreate test passed locally before repair. **Actual inode
+reuse in the failing CI run is not established.** Two deterministic regressions
+against the original production implementation failed: an in-place shortened
+file with asserted unchanged device/inode, and a missing sealed object.
+Neither emitted a quarantine warning. The final tests additionally assert
+retained bytes, journal phase/digest/charges, quarantine, upload state, repeated
+recovery and bounded unrelated admission.
+
+### Correction and adversarial review
+
+- [Recovery](../../synai/web/snapshots.py) requires exact complete inventory,
+  lengths and SHA-256 for sealed/published content, including a tree already
+  sealed before its phase update. Journal content totals, upload manifest and
+  project/device/binding provenance must agree.
+- Staging must be a sequential, durably owned inventory prefix. Only its last
+  file may be partial, and its bytes must match the corresponding prefix of
+  the identity-verified, full-length, digest-verified upload (or the canonical
+  manifest). Unknown entries, even empty expected names, are now quarantined:
+  emptiness and a known parent do not establish descendant ownership.
+- [Schema v11](../../synai/web/database.py) adds nullable
+  `recovery_contents_json`. Before the first deletion, recovery durably records
+  validated file lengths/digests without changing the commit phase. This
+  distinguishes crash-interrupted deletion from an unexpectedly incomplete
+  snapshot. Retries may accept missing entries only after this marker, and
+  remaining files must still match its exact lengths/digests. Legacy v10
+  journals receive no fabricated deletion authorization.
+- Deletion remains descriptor-relative with no-follow identity checks and
+  now rechecks bounded bytes/digests and stable metadata through a file
+  descriptor before unlink. In-process journaled failure cleanup uses the same
+  content validation. Publication ordering, synchronous journal commits,
+  reservations and conservative quarantine charges are preserved.
+- A fresh separate-context `SynAI Security Reviewer` static review found a
+  coupled expiry bug: normal expiry could change a quarantined upload to
+  `expired` and remove the source required for partial recovery. A focused
+  reproduction confirmed the source was deleted. Expiry now excludes uploads
+  referenced by unresolved journals; after successful recovery, normal expiry
+  proceeds and releases their charges. The regression verifies both stages.
+  Final diff inspection and executed tests revalidated the repair.
+- Review covered inode reuse, incomplete/sealed states, descriptor-relative
+  deletion, crash retries and accounting. The reviewer could not independently
+  verify a HEAD diff or model identity. This is separate-context static review,
+  **not verified independent-model or real-runtime acceptance evidence**.
+
+### Executed Python 3.12 verification
+
+Interpreter `.venv-3.12-ubuntu/bin/python`: **3.12.3**, SQLite **3.46.1**,
+extension-loading available; `python -m pip check` passed. No dependencies,
+native workflow or security guards changed.
+
+Commands use this interpreter with `-B`; focused module commands additionally
+use `PYTHONPATH=tests`.
+
+| Command / stage | Result |
+| --- | --- |
+| `-m unittest test_web_snapshot_journal.SnapshotJournalTests.test_substituted_descendant_is_preserved -v`, before repair | 1 OK; not proof of inode reuse |
+| `-m unittest` selecting `test_shortened_sealed_content_retaining_inode_is_preserved` and `test_incomplete_sealed_inventory_is_preserved`, before repair | 2 failures, no expected warnings |
+| Initial `-m unittest test_web_snapshot_journal test_web_distributed -q` | 125 run, 4 failures / 6 errors: newly quarantined unrecorded-empty boundaries still had rollback expectations, causing subsequent capacity/cascade failures; replaced by preservation assertions, not bypasses |
+| Intermediate focused run | 133 OK |
+| Expiry regression, before expiry repair | First invocation exposed the deadline-refusing status API; corrected DB-state assertions then reproduced `FileNotFoundError` for the deleted upload source |
+| Initial all-web discovery | 175 run, 1 directory-move permission error, 3 opt-in skips |
+| Final `-m unittest test_web_snapshot_journal test_web_distributed -q` | **140 OK**: 51 journal + 89 distributed, zero skips |
+| Final `-m unittest discover -s tests -p 'test_web*.py' -q` | **178 run, 175 passed, 3 opt-in skips**, no failures/errors |
+| `-m unittest discover -s tests -q` | **971 run, 634 passed, 36 failures, 261 errors, 4 opt-in skips** |
+| `git diff --check` | Passed |
+
+The full suite's failures/errors are confined to 12 `test_broker*` modules
+and `test_quota_inspector_prototype`: filesystem ownership refusals and Rust
+fixture diagnostics (`parent ancestor is writable or not a real directory`)
+in the existing restricted `/tmp` environment. No affected web/snapshot or
+other module failed. No alternate scratch path, permission change, bypass or
+fixture suppression was attempted. Full corrected verification requires CI.
+Opt-in skips are the Agent container, Core container isolation, container
+memory identity and live Ollama tests (the web subset contains the latter
+three). Expected quarantine warnings and the existing Starlette deprecation
+warning remain visible.
+
+The sandbox denied a test moving a sealed directory from
+`/tmp/<fixture>/data/web-snapshots/committed/` to `/tmp/<fixture>/retained`.
+That denied operation was not retried or worked around. The absent-root
+branch is now tested with a mocked absence observation while asserting real
+retained bytes; it is **not** live directory-removal evidence. Native testing
+of that specific move requires the operator to review/update sandbox policy
+for those fixture paths. Other real child-process crash, unlink, directory
+removal and recovery tests passed.
+
+New deterministic coverage also includes distinct-inode replacement (the old
+inode remains allocated), modeled inode reuse after recreation, same-length
+bad digests, partial object/manifest writes, already-sealed staging, missing
+durable inventory, incomplete published snapshots, altered bytes after durable
+validation, pre-unlink content changes and in-process failure preservation.
+Recovery crash tests cover partial staging, sealed and published states at the
+durable marker, unlink, rmdir and root-removal-before-retirement boundaries.
+
+### Handoff and remaining gates
+
+The local correction commit also contains this report and the
+[checkpoint](agent-run-state.md); its exact SHA is supplied in the handoff.
+The deterministic-native workflow is unchanged and was not rerun locally.
+The operator must push the correction and obtain passing Python and
+deterministic-native jobs before calling the snapshot milestone
+repository-level verified. A legacy journal whose deletion was interrupted
+before v11 has no durable marker and may require operator review.
+
+Private single-owner filesystem assumptions, the final same-UID
+check-to-unlink race, host physical quota/capacity bounds and power-loss
+qualification remain unchanged limitations. No independent-model identity or
+production evidence was established. The next engineering milestone remains
+the supervised, hard-bounded index/context worker **after this correction's
+required verification**; it was not started.
+
 ## Authority, checkout and environment
 
 Reconstructed clean `main` at

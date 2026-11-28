@@ -42,9 +42,9 @@ CRASH_EXIT = 81
 FILES = {"src/a.py": b"print('a')\n", "src/empty.py": b"", "b.py": b"pass\n"}
 
 RECOVERABLE_BOUNDARIES = (
-    "journaled", "unrecorded_objects", "staging_recorded",
-    "unrecorded_file", "entry_recorded", "partial_write", "after_file_sync",
-    "sealed", "before_publication", "published", "metadata_pending",
+    "journaled", "staging_recorded",
+    "entry_recorded", "partial_write", "partial_manifest", "after_file_sync",
+    "tree_sealed", "sealed", "before_publication", "published", "metadata_pending",
 )
 
 
@@ -68,13 +68,29 @@ def _crash_commit_at(data_root, principal, upload_id, boundary) -> None:
             record(entries, key, value)
 
         snapshots_module._JournaledEntries.__setitem__ = crash_before_record
-    elif boundary == "partial_write":
+    elif boundary in {"partial_write", "partial_manifest"}:
+        write_all = store._write_all
+        calls = 0
+
         def partial(descriptor, data):
+            nonlocal calls
+            calls += 1
+            if boundary == "partial_manifest" and calls <= len(FILES):
+                write_all(descriptor, data)
+                return
             os.write(descriptor, data[: max(len(data) // 2, 1)])
             os.fsync(descriptor)
             os._exit(CRASH_EXIT)
 
         store._write_all = partial
+    elif boundary == "tree_sealed":
+        seal = store._seal_owned_directory
+
+        def crash_after_seal(*args, **kwargs):
+            seal(*args, **kwargs)
+            os._exit(CRASH_EXIT)
+
+        store._seal_owned_directory = crash_after_seal
     elif boundary == "after_file_sync":
         write_all = store._write_all
         calls: list[int] = []
@@ -98,14 +114,14 @@ def _crash_commit_at(data_root, principal, upload_id, boundary) -> None:
 
 def _crash_recovery_at(data_root, mode) -> None:
     store = _store(data_root)
-    if mode == "unlink":
-        unlink = os.unlink
+    if mode in {"unlink", "rmdir"}:
+        remove = getattr(os, mode)
 
-        def crash_after_unlink(path, *args, **kwargs):
-            unlink(path, *args, **kwargs)
+        def crash_after_remove(path, *args, **kwargs):
+            remove(path, *args, **kwargs)
             os._exit(CRASH_EXIT)
 
-        os.unlink = crash_after_unlink
+        setattr(os, mode, crash_after_remove)
     else:
         def hook(name):
             if name == mode:
@@ -347,6 +363,22 @@ class SnapshotJournalTests(unittest.TestCase):
         with self.assertRaises(DistributedError):
             restarted.commit(self.principal, upload_id)
 
+    def test_empty_unrecorded_entries_are_quarantined(self) -> None:
+        for boundary in ("unrecorded_objects", "unrecorded_file"):
+            with self.subTest(boundary=boundary):
+                upload_id = self.crash_commit(boundary)
+                row = next(row for row in self.journal_rows() if row["upload_id"] == upload_id)
+                staging = self.snapshots.snapshots / f".{row['snapshot_id']}.tmp"
+                inventory = {path.relative_to(staging) for path in staging.rglob("*")}
+                with self.assertLogs("synai.web.snapshots", level="WARNING"):
+                    restarted = self.restart()
+                self.assertEqual({path.relative_to(staging) for path in staging.rglob("*")}, inventory)
+                with self.assertRaises(DistributedError):
+                    restarted.commit(self.principal, upload_id)
+                self.assertIsNotNone(next(
+                    row for row in self.journal_rows() if row["upload_id"] == upload_id
+                )["quarantined_at"])
+
     def test_recovery_filesystem_error_quarantines_without_blocking(self) -> None:
         upload_id = self.crash_commit("sealed")
         (staging,) = self.snapshots.snapshots.iterdir()
@@ -369,19 +401,21 @@ class SnapshotJournalTests(unittest.TestCase):
         restarted.commit(self.principal, upload_id)
 
     def test_recovery_interrupted_by_second_crash_is_completed(self) -> None:
-        for mode in ("unlink", "recovery_removed"):
-            with self.subTest(mode=mode):
-                upload_id = self.crash_commit("published")
-                _run(_crash_recovery_at, str(self.data_root), mode)
-                self.assertEqual(len(self.journal_rows()), 1)
-                restarted = self.restart()
-                self.assertEqual(self.journal_rows(), [])
-                self.assertEqual(self.committed_entries(), set())
-                snapshot = restarted.commit(self.principal, upload_id)
-                self.assert_snapshot_files(restarted, str(snapshot["snapshot_id"]))
-                with self.database.connect() as connection:
-                    connection.execute("UPDATE immutable_snapshots SET expires_at = 0")
-                restarted.expire(int(time.time()) + 10)
+        for boundary in ("partial_write", "sealed", "metadata_pending"):
+            for mode in ("recovery_validated", "unlink", "rmdir", "recovery_removed"):
+                with self.subTest(boundary=boundary, mode=mode):
+                    upload_id = self.crash_commit(boundary)
+                    _run(_crash_recovery_at, str(self.data_root), mode)
+                    self.assertEqual(len(self.journal_rows()), 1)
+                    self.assertIsNotNone(self.journal_rows()[0]["recovery_contents_json"])
+                    restarted = self.restart()
+                    self.assertEqual(self.journal_rows(), [])
+                    self.assertEqual(self.committed_entries(), set())
+                    snapshot = restarted.commit(self.principal, upload_id)
+                    self.assert_snapshot_files(restarted, str(snapshot["snapshot_id"]))
+                    with self.database.connect() as connection:
+                        connection.execute("UPDATE immutable_snapshots SET expires_at = 0")
+                    restarted.expire(int(time.time()) + 10)
 
     def test_in_process_failures_clean_owned_staging_and_reopen_upload(self) -> None:
         for boundary in ("staging_recorded", "sealed", "published", "metadata_pending"):
@@ -462,19 +496,35 @@ class SnapshotJournalTests(unittest.TestCase):
 
     # Ownership evidence -------------------------------------------------------------
 
-    def _tamper_and_assert_preserved(self, tamper) -> None:
-        upload_id = self.crash_commit("sealed")
+    def _tamper_and_assert_preserved(self, tamper, boundary="sealed") -> None:
+        upload_id = self.crash_commit(boundary)
         (staging,) = self.snapshots.snapshots.iterdir()
+        (original_row,) = self.journal_rows()
         preserved = tamper(staging)
         restarted = SnapshotStore(self.database, self.registry)
-        with self.assertLogs("synai.web.snapshots", level="WARNING"):
-            restarted.initialize()
-        for path, data in preserved.items():
-            self.assertEqual(path.read_bytes(), data)
-        (row,) = self.journal_rows()
-        self.assertIsNotNone(row["quarantined_at"])
+        for _ in range(2):
+            with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+                restarted.initialize()
+                for path, data in preserved.items():
+                    self.assertEqual(path.read_bytes(), data)
+                (row,) = self.journal_rows()
+                self.assertIsNotNone(row["quarantined_at"])
+                self.assertIsNone(row["recovery_contents_json"])
+                for key in ("phase", "manifest_digest", "content_bytes", "charged_bytes", "charged_inodes"):
+                    self.assertEqual(row[key], original_row[key])
+            self.assertTrue(logs.output)
+        self.assertEqual(self.upload_state(restarted, upload_id), "committing")
+        usage = restarted.storage_usage()
+        self.assertEqual(usage["content_bytes"], 2 * original_row["content_bytes"])
+        self.assertEqual(usage["temporary_bytes"], 2 * original_row["content_bytes"])
+        self.assertGreaterEqual(usage["allocated_bytes"], original_row["charged_bytes"])
+        self.assertGreaterEqual(usage["inodes"], original_row["charged_inodes"])
         with self.assertRaises(DistributedError):
             restarted.commit(self.principal, upload_id)
+        other = self.upload({"other.py": b"x = 1\n"}, restarted)
+        restarted.commit(self.principal, other)
+        for path, data in preserved.items():
+            self.assertEqual(path.read_bytes(), data)
 
     def test_unknown_file_in_staging_is_preserved(self) -> None:
         def tamper(staging: Path) -> dict[Path, bytes]:
@@ -510,6 +560,41 @@ class SnapshotJournalTests(unittest.TestCase):
 
         self._tamper_and_assert_preserved(tamper)
 
+    def test_substituted_descendant_with_distinct_inode_is_preserved(self) -> None:
+        def tamper(staging: Path) -> dict[Path, bytes]:
+            objects = staging / "objects"
+            objects.chmod(0o700)
+            target = objects / "0000"
+            original = target.stat()
+            target.rename(self.root / "retained-original")
+            target.write_bytes(b"substitute")
+            self.assertNotEqual(target.stat().st_ino, original.st_ino)
+            target.chmod(0o400)
+            return {target: b"substitute"}
+
+        self._tamper_and_assert_preserved(tamper)
+
+    def test_recreated_file_with_reused_journal_identity_is_preserved(self) -> None:
+        def tamper(staging: Path) -> dict[Path, bytes]:
+            objects = staging / "objects"
+            objects.chmod(0o700)
+            target = objects / "0000"
+            target.unlink()
+            target.write_bytes(b"short")
+            target.chmod(0o400)
+            info = target.stat()
+            (row,) = self.journal_rows()
+            # Model inode reuse deterministically, regardless of allocator behavior.
+            with self.database.connect() as connection:
+                connection.execute(
+                    "UPDATE snapshot_storage_entries SET device = ?, inode = ? "
+                    "WHERE owner_type = 'commit' AND owner_id = ? AND path = 'objects/0000'",
+                    (str(info.st_dev), str(info.st_ino), row["snapshot_id"]),
+                )
+            return {target: b"short"}
+
+        self._tamper_and_assert_preserved(tamper)
+
     def test_root_inode_change_is_preserved(self) -> None:
         def tamper(staging: Path) -> dict[Path, bytes]:
             staging.chmod(0o700)
@@ -531,6 +616,206 @@ class SnapshotJournalTests(unittest.TestCase):
             return {target: data}
 
         self._tamper_and_assert_preserved(tamper)
+
+    def test_shortened_sealed_content_retaining_inode_is_preserved(self) -> None:
+        def tamper(staging: Path) -> dict[Path, bytes]:
+            target = staging / "objects" / "0000"
+            before = target.stat()
+            target.chmod(0o600)
+            target.write_bytes(b"short")
+            target.chmod(0o400)
+            self.assertEqual(
+                (target.stat().st_dev, target.stat().st_ino),
+                (before.st_dev, before.st_ino),
+            )
+            return {target: b"short"}
+
+        self._tamper_and_assert_preserved(tamper)
+
+    def test_incomplete_sealed_inventory_is_preserved(self) -> None:
+        def tamper(staging: Path) -> dict[Path, bytes]:
+            objects = staging / "objects"
+            objects.chmod(0o700)
+            (objects / "0001").unlink()
+            return {objects / "0000": FILES["src/a.py"]}
+
+        self._tamper_and_assert_preserved(tamper)
+
+    def test_shortened_published_content_is_preserved(self) -> None:
+        def tamper(root: Path) -> dict[Path, bytes]:
+            target = root / "objects" / "0000"
+            target.chmod(0o600)
+            target.write_bytes(b"short")
+            target.chmod(0o400)
+            return {target: b"short"}
+
+        self._tamper_and_assert_preserved(tamper, "metadata_pending")
+
+    def test_sealed_tree_before_phase_advance_requires_complete_content(self) -> None:
+        def tamper(root: Path) -> dict[Path, bytes]:
+            target = root / "manifest.json"
+            data = target.read_bytes()[:10]
+            target.chmod(0o600)
+            target.write_bytes(data)
+            target.chmod(0o400)
+            return {target: data}
+
+        self._tamper_and_assert_preserved(tamper, "tree_sealed")
+
+    def test_incomplete_published_inventory_is_preserved(self) -> None:
+        def tamper(root: Path) -> dict[Path, bytes]:
+            root.chmod(0o700)
+            (root / "manifest.json").unlink()
+            return {root / "objects" / "0000": FILES["src/a.py"]}
+
+        self._tamper_and_assert_preserved(tamper, "metadata_pending")
+
+    def test_sealed_inventory_missing_durable_record_is_preserved(self) -> None:
+        def tamper(root: Path) -> dict[Path, bytes]:
+            (row,) = self.journal_rows()
+            root.chmod(0o700)
+            (root / "manifest.json").unlink()
+            with self.database.connect() as connection:
+                connection.execute(
+                    "DELETE FROM snapshot_storage_entries WHERE owner_type = 'commit' "
+                    "AND owner_id = ? AND path = 'manifest.json'", (row["snapshot_id"],),
+                )
+            return {root / "objects" / "0000": FILES["src/a.py"]}
+
+        self._tamper_and_assert_preserved(tamper)
+
+    def test_modified_staging_partial_write_is_preserved(self) -> None:
+        def tamper(root: Path) -> dict[Path, bytes]:
+            target = root / "objects" / "0000"
+            target.chmod(0o600)
+            target.write_bytes(b"wrong")
+            target.chmod(0o400)
+            return {target: b"wrong"}
+
+        self._tamper_and_assert_preserved(tamper, "partial_write")
+
+    def test_staging_partial_with_changed_upload_source_is_preserved(self) -> None:
+        def tamper(root: Path) -> dict[Path, bytes]:
+            (row,) = self.journal_rows()
+            source = self.snapshots.uploads / row["upload_id"] / "file-0000.part"
+            source.write_bytes(b"X" * len(FILES["src/a.py"]))
+            target = root / "objects" / "0000"
+            return {source: source.read_bytes(), target: target.read_bytes()}
+
+        self._tamper_and_assert_preserved(tamper, "partial_write")
+
+    def test_revalidated_partial_write_cannot_be_shortened_again(self) -> None:
+        upload_id = self.crash_commit("partial_write")
+        (root,) = self.snapshots.snapshots.iterdir()
+        target = root / "objects" / "0000"
+        original = target.read_bytes()
+        _run(_crash_recovery_at, str(self.data_root), "recovery_validated")
+        (row,) = self.journal_rows()
+        marker = row["recovery_contents_json"]
+        self.assertIsNotNone(marker)
+        target.chmod(0o600)
+        target.write_bytes(original[:1])
+        target.chmod(0o400)
+        for _ in range(2):
+            with self.assertLogs("synai.web.snapshots", level="WARNING"):
+                restarted = self.restart()
+            self.assertEqual(target.read_bytes(), original[:1])
+            (row,) = self.journal_rows()
+            self.assertEqual(row["recovery_contents_json"], marker)
+            self.assertIsNotNone(row["quarantined_at"])
+            self.assertEqual(self.upload_state(restarted, upload_id), "committing")
+            self.assertGreaterEqual(restarted.storage_usage()["allocated_bytes"], row["charged_bytes"])
+
+    def test_sealed_in_process_failure_preserves_altered_content(self) -> None:
+        upload_id = self.upload()
+        altered: list[Path] = []
+
+        def fail(name):
+            if name == "sealed":
+                (root,) = self.snapshots.snapshots.iterdir()
+                target = root / "objects" / "0000"
+                target.chmod(0o600)
+                target.write_bytes(b"short")
+                target.chmod(0o400)
+                altered.append(target)
+                raise OSError("injected failure after alteration")
+
+        with mock.patch.object(self.snapshots, "_commit_boundary", side_effect=fail):
+            with self.assertRaises(DistributedError) as refused:
+                self.snapshots.commit(self.principal, upload_id)
+        self.assertEqual(refused.exception.code, "snapshot_storage_recovery_required")
+        self.assertEqual(altered[0].read_bytes(), b"short")
+        (row,) = self.journal_rows()
+        self.assertIsNotNone(row["quarantined_at"])
+        self.assertIsNone(row["recovery_contents_json"])
+
+    def test_content_change_between_validation_and_unlink_is_preserved(self) -> None:
+        self.crash_commit("sealed")
+        (root,) = self.snapshots.snapshots.iterdir()
+        target = root / "objects" / "0000"
+
+        def tamper(name):
+            if name == "recovery_validated":
+                target.chmod(0o600)
+                target.write_bytes(b"X" * len(FILES["src/a.py"]))
+                target.chmod(0o400)
+
+        restarted = SnapshotStore(self.database, self.registry)
+        with mock.patch.object(restarted, "_commit_boundary", side_effect=tamper):
+            with self.assertLogs("synai.web.snapshots", level="WARNING"):
+                restarted.initialize()
+        self.assertEqual(target.read_bytes(), b"X" * len(FILES["src/a.py"]))
+        (row,) = self.journal_rows()
+        self.assertIsNotNone(row["quarantined_at"])
+        self.assertIsNotNone(row["recovery_contents_json"])
+
+    def test_missing_sealed_root_requires_operator_review(self) -> None:
+        self.crash_commit("sealed")
+        (root,) = self.snapshots.snapshots.iterdir()
+        original = self.snapshots._entry_info
+
+        def absent(path):
+            if path in {root, self.snapshots.snapshots / self.journal_rows()[0]["snapshot_id"]}:
+                return None
+            return original(path)
+
+        with mock.patch.object(SnapshotStore, "_entry_info", side_effect=absent):
+            with self.assertLogs("synai.web.snapshots", level="WARNING"):
+                self.restart()
+        self.assertEqual((root / "objects" / "0000").read_bytes(), FILES["src/a.py"])
+        self.assertIsNotNone(self.journal_rows()[0]["quarantined_at"])
+
+    def test_quarantine_keeps_upload_source_past_deadline_until_recovery(self) -> None:
+        upload_id = self.crash_commit("partial_write")
+        (root,) = self.snapshots.snapshots.iterdir()
+        target = root / "objects" / "0000"
+        partial = target.read_bytes()
+        uploaded = self.snapshots.uploads / upload_id / "file-0000.part"
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE snapshot_uploads SET deadline = 0 WHERE upload_id = ?", (upload_id,),
+            )
+        with mock.patch.object(
+            self.snapshots, "_check_commit_contents", side_effect=OSError("transient read failure"),
+        ):
+            with self.assertLogs("synai.web.snapshots", level="WARNING"):
+                self.snapshots.cleanup()
+        self.assertEqual(uploaded.read_bytes(), FILES["src/a.py"])
+        self.assertEqual(target.read_bytes(), partial)
+        with self.database.connect() as connection:
+            self.assertEqual(connection.execute(
+                "SELECT state FROM snapshot_uploads WHERE upload_id = ?", (upload_id,),
+            ).fetchone()[0], "committing")
+        self.assertIsNotNone(self.journal_rows()[0]["quarantined_at"])
+        self.snapshots.cleanup()
+        self.assertEqual(self.journal_rows(), [])
+        with self.database.connect() as connection:
+            self.assertEqual(connection.execute(
+                "SELECT state FROM snapshot_uploads WHERE upload_id = ?", (upload_id,),
+            ).fetchone()[0], "expired")
+        self.assertFalse(root.exists())
+        self.assertFalse(uploaded.exists())
+        self.assertEqual(self.snapshots.storage_usage()["inodes"], 0)
 
     def test_forged_journal_identity_cannot_delete_planted_directory(self) -> None:
         upload_id = self.upload()
@@ -815,6 +1100,19 @@ class SnapshotJournalTests(unittest.TestCase):
                 connection.execute("PRAGMA user_version").fetchone()[0],
                 MetadataDatabase.SCHEMA_VERSION,
             )
+
+    def test_v10_pending_commit_requires_fresh_recovery_validation(self) -> None:
+        upload_id = self.crash_commit("sealed")
+        with self.database.connect() as connection:
+            connection.execute("ALTER TABLE snapshot_commit_journal DROP COLUMN recovery_contents_json")
+            connection.execute("PRAGMA user_version = 10")
+        self.database.initialize()
+        self.assertIsNone(self.journal_rows()[0]["recovery_contents_json"])
+        with self.database.connect() as connection:
+            MetadataDatabase._migrate_to_snapshot_recovery_v11(connection)
+        restarted = self.restart()
+        self.assertEqual(self.journal_rows(), [])
+        self.assertEqual(self.upload_state(restarted, upload_id), "receiving")
 
     def test_v9_rows_are_backfilled_with_conservative_charges(self) -> None:
         upload_id = self.upload()

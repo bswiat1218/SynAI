@@ -858,7 +858,32 @@ class SnapshotStore:
                         409,
                     )
                 for path in mine:
-                    self._remove_local_storage(path, staging_info, dict(entries))
+                    row = connection.execute(
+                        "SELECT * FROM snapshot_commit_journal WHERE snapshot_id = ?",
+                        (snapshot_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise DistributedError(
+                            "snapshot_storage_recovery_required", "Snapshot commit journal disappeared.", 409,
+                        )
+                    if row["phase"] != "reserved":
+                        _, files = self._cleanup_manifest(row["manifest_json"])
+                        contents = self._check_commit_contents(
+                            connection, row, path, dict(entries), files,
+                            row["manifest_json"].encode("utf-8"),
+                        )
+                        connection.execute(
+                            "UPDATE snapshot_commit_journal SET recovery_contents_json = ? "
+                            "WHERE snapshot_id = ?",
+                            (canonical_json(contents).decode("utf-8"), snapshot_id),
+                        )
+                        connection.commit()
+                        self._remove_owned_directory(
+                            path, staging_info, dict(entries), view=False, contents=contents,
+                        )
+                        self._fsync_directory(self.snapshots)
+                    else:
+                        self._remove_local_storage(path, staging_info, dict(entries))
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT upload_id FROM snapshot_commit_journal WHERE snapshot_id = ?",
@@ -955,8 +980,22 @@ class SnapshotStore:
         if (
             manifest.get("snapshot_id") != snapshot_id
             or canonical_json(manifest) != manifest_bytes
+            or row["content_bytes"] != manifest["total_bytes"]
         ):
             raise DistributedError(code, "Snapshot commit journal manifest is invalid.", 409)
+        upload = connection.execute(
+            "SELECT * FROM snapshot_uploads WHERE upload_id = ?", (upload_id,),
+        ).fetchone()
+        if upload is None or upload["state"] != "committing":
+            raise DistributedError(code, "Snapshot commit upload provenance is invalid.", 409)
+        _, upload_files = self._cleanup_manifest(upload["manifest_json"])
+        if (
+            upload_files != files or upload["reserved_bytes"] != row["content_bytes"]
+            or manifest.get("project_id") != upload["project_id"]
+            or manifest.get("source_device_id") != upload["device_id"]
+            or manifest.get("workspace_binding_id") != upload["binding_id"]
+        ):
+            raise DistributedError(code, "Snapshot commit upload provenance changed.", 409)
         if connection.execute(
             "SELECT 1 FROM immutable_snapshots WHERE snapshot_id = ?", (snapshot_id,),
         ).fetchone() is not None:
@@ -968,6 +1007,11 @@ class SnapshotStore:
             if (info := self._entry_info(path)) is not None
         ]
         device, inode = row["staging_device"], row["staging_inode"]
+        if (
+            phase != "reserved" and not present
+            and row["recovery_contents_json"] is None
+        ):
+            raise DistributedError(code, "Snapshot commit contents are missing.", 409)
         if device is None or inode is None:
             if phase != "reserved" or present:
                 # No durable identity: a crash between mkdir and recording it is
@@ -989,119 +1033,76 @@ class SnapshotStore:
                     or (str(info.st_dev), str(info.st_ino)) != (device, inode)
                 ):
                     raise DistributedError(code, "Snapshot staging ownership changed.", 409)
-                if phase == "staging":
-                    self._discard_unrecorded_commit_entries(
-                        connection, snapshot_id, path, len(files),
-                    )
                 root_info, recorded = self._owned_storage_entries(
                     connection, "commit", snapshot_id, path,
                 )
-                self._check_commit_contents(path, recorded, files, manifest_bytes)
-                self._remove_owned_directory(path, root_info, recorded, view=False)
+                contents = self._check_commit_contents(
+                    connection, row, path, recorded, files, manifest_bytes,
+                )
+                if row["recovery_contents_json"] is None:
+                    # Full validation must be durable before the first destructive action.
+                    # A later crash may leave a subset of the verified inventory.
+                    connection.execute(
+                        "UPDATE snapshot_commit_journal SET recovery_contents_json = ? "
+                        "WHERE snapshot_id = ?",
+                        (canonical_json(contents).decode("utf-8"), snapshot_id),
+                    )
+                    connection.commit()
+                    connection.execute("BEGIN IMMEDIATE")
+                self._commit_boundary("recovery_validated")
+                self._remove_owned_directory(
+                    path, root_info, recorded, view=False, contents=contents,
+                )
                 self._fsync_directory(self.snapshots)
                 self._commit_boundary("recovery_removed")
         self._retire_commit_journal(connection, snapshot_id, upload_id)
 
-    @staticmethod
-    def _remove_empty_unrecorded(
-        parent: Path | int, name: str, info: os.stat_result, kind: str,
-    ) -> None:
-        """Remove an empty expected entry inside an identity-verified, owned staging root."""
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            return
-        parent_fd = parent if isinstance(parent, int) else os.open(
-            parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
-        )
-        try:
-            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
-                return
-            if kind == "directory" and stat.S_ISDIR(current.st_mode):
-                try:
-                    os.rmdir(name, dir_fd=parent_fd)
-                except OSError as exc:
-                    if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
-                        raise
-            elif (
-                kind == "file" and stat.S_ISREG(current.st_mode)
-                and current.st_size == 0 and current.st_nlink == 1
-            ):
-                os.unlink(name, dir_fd=parent_fd)
-        finally:
-            if not isinstance(parent, int):
-                os.close(parent_fd)
-
-    def _discard_unrecorded_commit_entries(
-        self, connection: sqlite3.Connection, snapshot_id: str, root: Path, file_count: int,
-    ) -> None:
-        """Remove empty expected entries created just before a crash prevented their record.
-
-        Each entry is recorded before any byte is written into it, so an unrecorded entry
-        created by this commit is an empty directory or zero-length file. Removal happens only
-        beneath a root whose durably recorded device/inode matches; the staging root itself
-        is never removed without that evidence. Anything else is left in place, and the
-        following ownership check quarantines it.
-        """
-        recorded = {
-            row["path"]: (row["kind"], row["device"], row["inode"])
-            for row in connection.execute(
-                "SELECT path, kind, device, inode FROM snapshot_storage_entries "
-                "WHERE owner_type = 'commit' AND owner_id = ?",
-                (snapshot_id,),
-            )
-        }
-        expected = {"objects": "directory", "manifest.json": "file"}
-        expected.update({f"objects/{index:04d}": "file" for index in range(file_count)})
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-        root_fd = os.open(root, flags)
-        try:
-            root_record = recorded.get("")
-            info = os.fstat(root_fd)
-            if root_record != ("directory", str(info.st_dev), str(info.st_ino)):
-                return
-            changed = False
-            for name in os.listdir(root_fd):
-                entry = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
-                if name not in recorded and name in expected:
-                    self._remove_empty_unrecorded(root_fd, name, entry, expected[name])
-                    changed = True
-                elif name == "objects" and recorded.get(name) == (
-                    "directory", str(entry.st_dev), str(entry.st_ino),
-                ) and stat.S_ISDIR(entry.st_mode):
-                    objects_fd = os.open(name, flags, dir_fd=root_fd)
-                    try:
-                        if (os.fstat(objects_fd).st_dev, os.fstat(objects_fd).st_ino) != (
-                            entry.st_dev, entry.st_ino,
-                        ):
-                            continue
-                        for child in os.listdir(objects_fd):
-                            relative = f"objects/{child}"
-                            if relative not in recorded and relative in expected:
-                                child_info = os.stat(child, dir_fd=objects_fd, follow_symlinks=False)
-                                self._remove_empty_unrecorded(
-                                    objects_fd, child, child_info, expected[relative],
-                                )
-                                os.fsync(objects_fd)
-                    finally:
-                        os.close(objects_fd)
-            if changed:
-                os.fsync(root_fd)
-        finally:
-            os.close(root_fd)
-
     def _check_commit_contents(
-        self, root: Path, recorded: dict[str, tuple[str, str, str]],
+        self, connection: sqlite3.Connection, row: sqlite3.Row,
+        root: Path, recorded: dict[str, tuple[str, str, str]],
         files: list[dict[str, object]], manifest: bytes,
-    ) -> None:
-        """Bound every recorded staging file; a complete-length file must match its digest."""
+    ) -> dict[str, tuple[int, str]]:
+        """Verify complete snapshots, or the owned sequential prefix of a staging write."""
+        code = "snapshot_storage_recovery_required"
         expected: dict[str, tuple[str, int, str]] = {
             "objects": ("directory", 0, ""),
-            "manifest.json": ("file", len(manifest), hashlib.sha256(manifest).hexdigest()),
         }
         for index, entry in enumerate(files):
             expected[f"objects/{index:04d}"] = (
                 "file", int(entry["size_bytes"]), str(entry["sha256"]),
             )
+        expected["manifest.json"] = (
+            "file", len(manifest), hashlib.sha256(manifest).hexdigest(),
+        )
+        removing = row["recovery_contents_json"] is not None
+        authorized: dict[str, Any] = {}
+        if removing:
+            try:
+                authorized = json.loads(row["recovery_contents_json"])
+                if (
+                    not isinstance(authorized, dict)
+                    or set(authorized) != {path for path, entry in recorded.items() if entry[0] == "file"}
+                    or any(
+                        not isinstance(value, list) or len(value) != 2
+                        or type(value[0]) is not int or value[0] < 0
+                        or not isinstance(value[1], str) or re.fullmatch(r"[0-9a-f]{64}", value[1]) is None
+                        for value in authorized.values()
+                    )
+                ):
+                    raise ValueError("Invalid recovery inventory")
+            except (TypeError, ValueError) as exc:
+                raise DistributedError(code, "Snapshot recovery inventory is invalid.", 409) from exc
+        staging = row["phase"] == "staging" and bool(root.lstat().st_mode & stat.S_IWUSR)
+        ordered = list(expected)
+        if (
+            (not staging and set(recorded) != set(expected))
+            or (staging and set(recorded) != set(ordered[:len(recorded)]))
+        ):
+            raise DistributedError(code, "Snapshot commit inventory is incomplete or invalid.", 409)
+        seen = self._check_recorded_tree(root, recorded, view=False)
+        if not removing and seen != set(recorded):
+            raise DistributedError(code, "Snapshot commit inventory is missing entries.", 409)
+        contents: dict[str, tuple[int, str]] = {}
         for path, identity in recorded.items():
             wanted = expected.get(path)
             if wanted is None or wanted[0] != identity[0]:
@@ -1112,16 +1113,41 @@ class SnapshotStore:
             info = self._entry_info(target)
             if info is None or identity[0] != "file":
                 continue
-            if info.st_size > wanted[1]:
+            partial = staging and path == ordered[len(recorded) - 1]
+            if info.st_size > wanted[1] or (info.st_size != wanted[1] and not partial):
                 raise DistributedError(
-                    "snapshot_storage_recovery_required", "Snapshot staging file exceeds its bound.", 409,
+                    code, "Snapshot commit file length is invalid.", 409,
                 )
+            data = self._read_cleanup_file(target, info.st_size, identity=identity)
+            if removing and [len(data), hashlib.sha256(data).hexdigest()] != authorized[path]:
+                raise DistributedError(code, "Snapshot content changed after recovery validation.", 409)
             if info.st_size == wanted[1]:
-                data = self._read_cleanup_file(target, wanted[1], identity=identity)
                 if hashlib.sha256(data).hexdigest() != wanted[2]:
                     raise DistributedError(
                         "snapshot_storage_recovery_required", "Snapshot staging content changed.", 409,
                     )
+            else:
+                if path == "manifest.json":
+                    source = manifest
+                else:
+                    index = int(path.split("/")[1])
+                    upload_root = self.uploads / self._storage_id(row["upload_id"])
+                    _, upload_entries = self._owned_storage_entries(
+                        connection, "upload", row["upload_id"], upload_root,
+                    )
+                    name = f"file-{index:04d}.part"
+                    source_identity = upload_entries.get(name)
+                    if source_identity is None:
+                        raise DistributedError(code, "Snapshot staging source ownership is missing.", 409)
+                    source = self._read_cleanup_file(
+                        upload_root / name, wanted[1], identity=source_identity,
+                    )
+                    if hashlib.sha256(source).hexdigest() != wanted[2]:
+                        raise DistributedError(code, "Snapshot staging source changed.", 409)
+                if data != source[:len(data)]:
+                    raise DistributedError(code, "Snapshot staging partial content changed.", 409)
+            contents[path] = (len(data), hashlib.sha256(data).hexdigest())
+        return contents
 
     def snapshot_status(
         self,
@@ -1224,7 +1250,9 @@ class SnapshotStore:
                     ).fetchall()
                     connection.execute(
                         "UPDATE snapshot_uploads SET state = 'expired' "
-                        "WHERE state IN ('receiving', 'committing') AND deadline <= ?",
+                        "WHERE state IN ('receiving', 'committing') AND deadline <= ? "
+                        "AND NOT EXISTS (SELECT 1 FROM snapshot_commit_journal j "
+                        "WHERE j.upload_id = snapshot_uploads.upload_id)",
                         (timestamp,),
                     )
                     connection.execute(
@@ -1247,7 +1275,9 @@ class SnapshotStore:
                     connection.commit()
                     expired = connection.execute(
                         "SELECT upload_id, manifest_json, reserved_bytes FROM snapshot_uploads "
-                        "WHERE state = 'expired' AND deadline <= ?",
+                        "WHERE state = 'expired' AND deadline <= ? "
+                        "AND NOT EXISTS (SELECT 1 FROM snapshot_commit_journal j "
+                        "WHERE j.upload_id = snapshot_uploads.upload_id)",
                         (timestamp,),
                     ).fetchall()
                     snapshots = connection.execute(
@@ -2600,6 +2630,7 @@ class SnapshotStore:
     def _remove_owned_directory(
         self, root: Path, identity: os.stat_result,
         recorded: dict[str, tuple[str, str, str]], *, view: bool,
+        contents: dict[str, tuple[int, str]] | None = None,
     ) -> None:
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
         code = "snapshot_view_recovery_required" if view else "snapshot_storage_recovery_required"
@@ -2631,6 +2662,40 @@ class SnapshotStore:
                     )
                     os.rmdir(name, dir_fd=directory_fd)
                 else:
+                    if contents is not None:
+                        wanted = contents.get(relative)
+                        if wanted is None or info.st_size != wanted[0]:
+                            raise DistributedError(code, "Snapshot content changed before removal.", 409)
+                        descriptor = os.open(
+                            name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                            dir_fd=directory_fd,
+                        )
+                        try:
+                            before = os.fstat(descriptor)
+                            self._verify_recorded_entry(before, expected, code)
+                            digest = hashlib.sha256()
+                            remaining = wanted[0]
+                            while remaining:
+                                chunk = os.read(descriptor, min(remaining, 64 * 1024))
+                                if not chunk:
+                                    break
+                                digest.update(chunk)
+                                remaining -= len(chunk)
+                            after = os.fstat(descriptor)
+                            current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                            self._verify_recorded_entry(current, expected, code)
+                            if (
+                                remaining or os.read(descriptor, 1)
+                                or digest.hexdigest() != wanted[1]
+                                or any(
+                                    (entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns)
+                                    != (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                                    for entry in (before, after, current)
+                                )
+                            ):
+                                raise DistributedError(code, "Snapshot content changed before removal.", 409)
+                        finally:
+                            os.close(descriptor)
                     os.unlink(name, dir_fd=directory_fd)
 
         try:

@@ -1,5 +1,56 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Snapshot recovery CI correction — 2026-11-28T19:47Z
+
+- Authority: current user correction request and
+  [verification addendum](phase-13-verification.md#snapshot-recovery-ci-correction--2026-11-28t1947z).
+  Started clean `main`/local `origin/main` at
+  `2d2b6231f27401098ea4e09c5a7802a4997dc385`. Local commit authorized;
+  no push, host mutation, Broker activation, readiness change or index-worker
+  work. This entry supersedes the preceding checkpoint's immediate worker
+  recommendation; historical evidence below is unchanged.
+- Changed: [snapshots](../../synai/web/snapshots.py) (phase-sensitive exact
+  inventory/length/digest checks, verified staging prefixes, quarantine for
+  unrecorded empty entries, durable deletion inventory, descriptor content
+  revalidation, journal-aware upload expiry);
+  [database](../../synai/web/database.py) (v11 nullable
+  `recovery_contents_json`, concurrent-upgrade-safe migration);
+  [journal tests](../../tests/test_web_snapshot_journal.py), this checkpoint
+  and the verification report. The local commit containing this entry is the
+  diff reference; exact SHA is in the user handoff.
+- Root cause established deterministically: shortened same-inode content
+  skipped digest checks regardless of phase; missing sealed entries were
+  accepted. Both new regressions failed before repair. The original
+  unlink/recreate test passed locally; actual CI inode reuse is unproven.
+- Newly executed on `.venv-3.12-ubuntu/bin/python` (3.12.3 / SQLite 3.46.1):
+  `PYTHONPATH=tests ... -B -m unittest test_web_snapshot_journal
+  test_web_distributed -q`: **140 OK**, no skips;
+  `... -B -m unittest discover -s tests -p 'test_web*.py' -q`:
+  **178 run, 3 opt-in skips**, no failures/errors;
+  `... -B -m unittest discover -s tests -q`: **971 run, 36 failures,
+  261 errors, 4 opt-in skips**. All failures/errors are in the 13 documented
+  Broker/quota modules on restricted `/tmp`; none in affected modules.
+  `pip check` and `git diff --check` passed. Exact preliminary failures,
+  crash boundaries, regressions and limitations are in the addendum.
+- Fresh separate-context static security review found journal/upload expiry
+  could destroy partial-write verification sources. Reproduced source
+  deletion, repaired expiry and revalidated recovery/accounting. Independent
+  model identity and independent HEAD diff were not verified; do not claim
+  independently verified model/runtime acceptance.
+- Sandbox denied one sealed-directory move; no retry/workaround. Absent-root
+  observation is mock-tested, not live move evidence. Operator policy review
+  is required for that fixture-path operation. No guards were weakened.
+- Outstanding: corrected GitHub Python + deterministic-native CI after
+  operator push (reported preceding run 46180051806 failed Python);
+  independent-model identity verification; legacy pre-v11 interrupted
+  deletion/operator quarantine resolution; existing physical quota,
+  same-UID race and power-loss/host qualification. Native workflow unchanged.
+- **Next action:** after the operator pushes this local correction, inspect
+  the exact corrected GitHub run and reconcile its evidence. Only after the
+  correction passes required verification may engineering begin the
+  supervised hard-bounded index/context worker. Production sandbox and A.5
+  readiness remain **NO-GO**.
+
 ## Snapshot commit journal and storage accounting — 2026-11-28T19:30Z
 
 - Scope: offline milestone from `37cdcc1` — crash-safe commit journaling,
