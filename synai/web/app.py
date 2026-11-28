@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import json
 import logging
 import sqlite3
@@ -165,10 +166,17 @@ class WebServices:
             await self.device_connections.close_all()
         if self.chat is not None:
             await self.chat.close()
+        cancelled = False
         if self.snapshot_cleanup_task is not None:
-            self.snapshot_cleanup_task.cancel()
+            cleanup_task = self.snapshot_cleanup_task
+            cleanup_task.cancel()
+            while not cleanup_task.done():
+                try:
+                    await asyncio.wait({cleanup_task})
+                except asyncio.CancelledError:
+                    cancelled = True
             try:
-                await self.snapshot_cleanup_task
+                cleanup_task.result()
             except asyncio.CancelledError:
                 pass
             self.snapshot_cleanup_task = None
@@ -178,14 +186,32 @@ class WebServices:
             result = close()
             if asyncio.iscoroutine(result):
                 await result
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def _snapshot_cleanup_loop(self) -> None:
         while True:
             await asyncio.sleep(60)
             assert self.snapshots is not None
+            context = contextvars.copy_context()
+            worker = asyncio.get_running_loop().run_in_executor(
+                None, context.run, self.snapshots.cleanup,
+            )
             try:
-                await asyncio.to_thread(self.snapshots.cleanup)
-            except (OSError, sqlite3.Error, ValueError):
+                await asyncio.wait({worker})
+                worker.result()
+            except asyncio.CancelledError:
+                while not worker.done():
+                    try:
+                        await asyncio.wait({worker})
+                    except asyncio.CancelledError:
+                        continue
+                try:
+                    worker.result()
+                except (OSError, sqlite3.Error, ValueError, DistributedError):
+                    _logger.exception("Distributed snapshot cleanup failed")
+                raise
+            except (OSError, sqlite3.Error, ValueError, DistributedError):
                 _logger.exception("Distributed snapshot cleanup failed")
 
 

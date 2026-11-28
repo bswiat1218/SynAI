@@ -137,13 +137,33 @@ committed immutable objects, and disposable source views are in the dedicated
 private `~/.synai/web-snapshots/` tree, separate from authentication SQLite,
 conversation history, Phase 12 project memory, and any future Broker runtime.
 Temporary directories/files are owner-only; committed objects and manifests
-are read-only and atomically renamed into their final namespace before the
-metadata transaction commits. A crash before metadata commit leaves an
-orphaned directory that startup reconciliation removes. A periodic and
+are read-only and published before the metadata transaction commits. Linux
+`renameat2(RENAME_NOREPLACE)` provides atomic publication without replacing a
+racing destination; if unavailable, publication fails closed. A crash before
+the snapshot commit may leave an unjournaled directory. Startup retains and
+logs it rather than deleting unverified data; new snapshot storage admission
+is refused until the operator reviews the directory. A periodic and
 upload-triggered collector expires abandoned uploads and retention-expired
 snapshots. It preserves snapshots referenced by queued/claimed task records.
 Expired or unavailable snapshot reads return explicit `410` errors; they are
 not replaced with another source.
+
+Source-view materialization, upload admission and expiry share a cross-process
+lock. A durable staging journal records the view root and each created entry's
+device and inode before its content is written. Restart recovery checks those
+identities and the manifest, rechecks expiry, and either adopts the fully
+verified view, removes verified staging, or retains ambiguous entries with a
+warning.
+Published views and new upload/object trees also retain entry identities;
+cleanup verifies ownership and content before descriptor-relative removal.
+Interrupted verified cleanup is retried at restart. A missing, changed,
+legacy, or unconfirmed ownership record is not inferred from a pathname or
+matching hash. Such data is quarantined and logged without blocking unrelated
+service startup. Existing v6-v8 metadata is migrated without deleting its
+records; old files without the new ownership evidence remain untouched and
+may require manual review. A cancelled view request can interrupt lock waiting;
+shutdown holds data-root ownership until an active cleanup thread finishes,
+including when shutdown is cancelled repeatedly.
 
 Upload creation has a device-scoped idempotency key. Repeating an identical
 begin request returns the existing upload; conflicting reuse is rejected.
@@ -187,10 +207,13 @@ index/context worker or equivalent hard limit is still needed before untrusted
 F-B inputs can rely on deadline or cancellation as an availability guarantee.
 
 Snapshot admission and commit count available snapshots retained for active
-tasks even after their nominal expiry, but logical byte accounting does not
-include all view and staging copies. A crash can leave view staging behind,
-and expiry can race view publication. These are unresolved storage/recovery
-gaps, not physical quota enforcement.
+tasks even after their nominal expiry, and retain logical reservations for
+quarantined expired uploads and objects. Unknown upload/commit directories
+block new storage admission rather than being silently ignored. View and
+staging copies, inodes and all other filesystem consumption are still not
+fully charged; these checks are not a physical quota. The journal and locking
+tests establish cooperative process-crash behavior, not power-loss durability
+or protection against a hostile same-UID process racing filesystem operations.
 
 The adapter intentionally preserves Phase 2's assumptions: UTF-8 text,
 allowlisted extensions, 1 MiB/file, 64 MiB/index scan, and existing excluded

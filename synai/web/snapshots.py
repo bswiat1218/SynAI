@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import ctypes
+import errno
+import fcntl
 import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -14,6 +18,8 @@ import time
 import tokenize
 import unicodedata
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -36,6 +42,9 @@ _MAX_SNAPSHOT_SYNTAX_TOKENS = 200_000
 _MAX_SNAPSHOT_SYNTAX_RECORDS = 20_000
 _MAX_SNAPSHOT_SYNTAX_RECORD_CHARS = 8 * 1024 * 1024
 _MAX_SNAPSHOT_IDENTIFIER_CHARS = 512
+_RENAME_NOREPLACE = 1
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -104,6 +113,40 @@ class SnapshotStore:
         self._private_directory(self.views)
         self.cleanup()
 
+    @contextmanager
+    def _view_lifecycle_lock(
+        self, cancellation: threading.Event | None = None,
+    ) -> Iterator[None]:
+        descriptor = os.open(
+            self.views, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+        try:
+            if cancellation is None:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            else:
+                while True:
+                    if cancellation.is_set():
+                        raise InterruptedError("Snapshot source capture cancelled")
+                    try:
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        cancellation.wait(0.05)
+                if cancellation.is_set():
+                    raise InterruptedError("Snapshot source capture cancelled")
+            info, current = os.fstat(descriptor), self.views.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+                or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)
+            ):
+                raise DistributedError(
+                    "snapshot_view_recovery_required", "Source view directory changed.", 409,
+                )
+            yield
+        finally:
+            os.close(descriptor)
+
     def begin(
         self,
         principal: DevicePrincipal,
@@ -143,9 +186,18 @@ class SnapshotStore:
             return self._upload_summary(existing, reused=True)
         upload_id = os.urandom(16).hex()
         directory = self.uploads / upload_id
-        with self._lock:
+        with self._lock, self._view_lifecycle_lock():
             try:
-                self._private_directory(directory)
+                directory.mkdir(mode=0o700)
+            except FileExistsError as exc:
+                raise DistributedError(
+                    "snapshot_storage_recovery_required",
+                    "Snapshot upload directory already exists.",
+                    409,
+                ) from exc
+            directory_info = directory.lstat()
+            entries: dict[str, tuple[str, str, str]] = {}
+            try:
                 for index, _ in enumerate(files):
                     path = directory / f"file-{index:04d}.part"
                     descriptor = os.open(
@@ -153,13 +205,24 @@ class SnapshotStore:
                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
                         0o600,
                     )
-                    os.close(descriptor)
-            except BaseException:
-                self._remove_tree(directory)
+                    try:
+                        info = os.fstat(descriptor)
+                        entries[path.name] = ("file", str(info.st_dev), str(info.st_ino))
+                        os.fsync(descriptor)
+                    finally:
+                        os.close(descriptor)
+                self._fsync_directory(directory)
+                self._fsync_directory(self.uploads)
+            except BaseException as original:
+                try:
+                    self._remove_local_storage(directory, directory_info, entries)
+                except BaseException as cleanup_error:
+                    raise cleanup_error from original
                 raise
             with self.database.connect() as connection:
-                connection.execute("BEGIN IMMEDIATE")
+                commit_attempted = False
                 try:
+                    connection.execute("BEGIN IMMEDIATE")
                     existing = connection.execute(
                         "SELECT * FROM snapshot_uploads WHERE device_id = ? AND idempotency_key_hash = ?",
                         (str(principal.device_id), idempotency_hash),
@@ -171,9 +234,11 @@ class SnapshotStore:
                             or not hmac.compare_digest(existing["manifest_json"], manifest_json)
                         ):
                             raise DistributedError("idempotency_conflict", "Upload idempotency key was already used for different content.", 409)
+                        commit_attempted = True
                         connection.commit()
-                        self._remove_tree(directory)
+                        self._remove_local_storage(directory, directory_info, entries)
                         return self._upload_summary(existing, reused=True)
+                    self._assert_storage_admission(connection, creating_upload=upload_id)
                     active = connection.execute(
                         "SELECT count(*) AS count, coalesce(sum(reserved_bytes), 0) AS bytes "
                         "FROM snapshot_uploads WHERE state IN ('receiving', 'committing') "
@@ -184,6 +249,7 @@ class SnapshotStore:
                         "SELECT coalesce(sum(total_bytes), 0) AS bytes FROM immutable_snapshots "
                         "WHERE state = 'available'",
                     ).fetchone()["bytes"]
+                    quarantined_uploads, quarantined_snapshots = self._quarantined_reservations(connection)
                     own_active = connection.execute(
                         "SELECT count(*) AS count FROM snapshot_uploads "
                         "WHERE device_id = ? AND state IN ('receiving', 'committing') AND deadline > ?",
@@ -193,9 +259,12 @@ class SnapshotStore:
                         raise DistributedError("upload_capacity", "Snapshot upload capacity is full.", 429)
                     if own_active >= self.limits.max_concurrent_uploads_per_device:
                         raise DistributedError("upload_capacity", "Device upload capacity is full.", 429)
-                    if active["bytes"] + total > self.limits.max_temporary_bytes:
+                    if active["bytes"] + quarantined_uploads + total > self.limits.max_temporary_bytes:
                         raise DistributedError("temporary_storage_full", "Temporary snapshot storage quota is full.", 413)
-                    if retained + active["bytes"] + total > self.limits.max_storage_bytes:
+                    if (
+                        retained + quarantined_snapshots + active["bytes"] + quarantined_uploads + total
+                        > self.limits.max_storage_bytes
+                    ):
                         raise DistributedError("snapshot_storage_full", "Snapshot retention storage quota is full.", 413)
                     connection.execute(
                         "INSERT INTO snapshot_uploads(upload_id, project_id, device_id, binding_id, "
@@ -207,10 +276,19 @@ class SnapshotStore:
                             total, timestamp, timestamp + self.limits.upload_deadline_seconds,
                         ),
                     )
+                    self._record_storage_entries(
+                        connection, "upload", upload_id, directory_info, entries,
+                    )
+                    commit_attempted = True
                     connection.commit()
-                except BaseException:
-                    connection.rollback()
-                    self._remove_tree(directory)
+                except BaseException as original:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    if not commit_attempted:
+                        try:
+                            self._remove_local_storage(directory, directory_info, entries)
+                        except BaseException as cleanup_error:
+                            raise cleanup_error from original
                     raise
         return {
             "upload_id": upload_id,
@@ -273,7 +351,13 @@ class SnapshotStore:
                 if chunk_index != (0 if previous is None else previous + 1):
                     raise DistributedError("chunk_out_of_order", "Snapshot chunks must be submitted in order.", 409)
                 path = self.uploads / upload_id / f"file-{file_index:04d}.part"
-                self._write_chunk(path, body, chunk_index * self.limits.max_chunk_bytes)
+                _, entries = self._owned_storage_entries(connection, "upload", upload_id, path.parent)
+                identity = entries.get(path.name)
+                if identity is None:
+                    raise DistributedError(
+                        "snapshot_storage_recovery_required", "Snapshot upload file is unowned.", 409,
+                    )
+                self._write_chunk(path, body, chunk_index * self.limits.max_chunk_bytes, identity)
                 connection.execute(
                     "INSERT INTO snapshot_upload_chunks"
                     "(upload_id, file_index, chunk_index, byte_length, sha256) VALUES (?, ?, ?, ?, ?)",
@@ -293,7 +377,7 @@ class SnapshotStore:
     ) -> dict[str, object]:
         timestamp = int(time.time()) if now is None else now
         _require_id(upload_id)
-        with self._lock:
+        with self._lock, self._view_lifecycle_lock():
             with self.database.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 try:
@@ -303,16 +387,28 @@ class SnapshotStore:
                     ).fetchone()
                     if existing is not None and existing["state"] == "committed":
                         connection.commit()
+                        self._remove_committed_upload(existing)
                         return self.snapshot_status(
                             existing["project_id"], existing["snapshot_id"], now=timestamp,
                         )
+                    self._assert_storage_admission(connection)
                     upload = self._authorized_upload(connection, principal, upload_id, timestamp)
                     files = json.loads(upload["manifest_json"])["files"]
                     directory = self.uploads / upload_id
+                    self._check_expected_tree(
+                        directory, {f"file-{index:04d}.part" for index in range(len(files))},
+                        set(), require_all=True, view=False,
+                    )
+                    _, upload_entries = self._owned_storage_entries(
+                        connection, "upload", upload_id, directory,
+                    )
                     source_files: list[tuple[dict[str, object], bytes]] = []
                     for index, entry in enumerate(files):
                         path = directory / f"file-{index:04d}.part"
-                        data = self._read_private_file(path, self.limits.max_file_bytes)
+                        identity = upload_entries[path.name]
+                        data = self._read_private_file(
+                            path, self.limits.max_file_bytes, identity=identity[1:],
+                        )
                         if len(data) != entry["size_bytes"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
                             raise DistributedError("snapshot_integrity_error", "Uploaded source does not match its declared content digest.", 422)
                         if b"\x00" in data:
@@ -335,13 +431,18 @@ class SnapshotStore:
                         "WHERE state IN ('receiving', 'committing') AND deadline > ?",
                         (timestamp,),
                     ).fetchone()["bytes"]
+                    quarantined_uploads, quarantined_snapshots = self._quarantined_reservations(connection)
+                    temporary += quarantined_uploads
                     if temporary + upload["reserved_bytes"] > self.limits.max_temporary_bytes:
                         raise DistributedError("temporary_storage_full", "Snapshot commit would exceed temporary storage quota.", 413)
                     retained = connection.execute(
                         "SELECT coalesce(sum(total_bytes), 0) AS bytes FROM immutable_snapshots "
                         "WHERE state = 'available'",
                     ).fetchone()["bytes"]
-                    if retained + temporary + upload["reserved_bytes"] > self.limits.max_storage_bytes:
+                    if (
+                        retained + quarantined_snapshots + temporary + upload["reserved_bytes"]
+                        > self.limits.max_storage_bytes
+                    ):
                         raise DistributedError("snapshot_storage_full", "Snapshot commit would exceed storage quota.", 413)
                     snapshot_id = os.urandom(16).hex()
                     key_fingerprint = connection.execute(
@@ -367,10 +468,55 @@ class SnapshotStore:
                     manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
                     staging = self.snapshots / f".{snapshot_id}.tmp"
                     final_dir = self.snapshots / snapshot_id
-                    self._private_directory(staging)
+                    if self._entry_info(final_dir) is not None:
+                        raise DistributedError(
+                            "snapshot_storage_recovery_required",
+                            "Snapshot destination already exists.",
+                            409,
+                        )
                     try:
-                        self._write_snapshot_tree(staging, source_files, manifest_bytes)
-                        os.replace(staging, final_dir)
+                        staging.mkdir(mode=0o700)
+                    except FileExistsError as exc:
+                        raise DistributedError(
+                            "snapshot_storage_recovery_required",
+                            "Snapshot staging already exists.",
+                            409,
+                        ) from exc
+                    staging_info = staging.lstat()
+                    staging_identity = (staging_info.st_dev, staging_info.st_ino)
+                    staging_entries: dict[str, tuple[str, str, str]] = {}
+                    published = False
+                    commit_attempted = False
+                    try:
+                        self._write_snapshot_tree(staging, source_files, manifest_bytes, staging_entries)
+                        current = self._entry_info(staging)
+                        if current is None or (
+                            current.st_dev, current.st_ino,
+                        ) != staging_identity:
+                            raise DistributedError(
+                                "snapshot_storage_recovery_required",
+                                "Snapshot staging ownership changed before publication.",
+                                409,
+                            )
+                        self._check_recorded_tree(staging, staging_entries, view=False)
+                        self._seal_owned_directory(staging, staging_info, staging_entries, view=False)
+                        if self._entry_info(final_dir) is not None:
+                            raise DistributedError(
+                                "snapshot_storage_recovery_required",
+                                "Snapshot destination appeared during publication.",
+                                409,
+                            )
+                        self._publish_directory(staging, final_dir, view=False)
+                        published = True
+                        current = self._entry_info(final_dir)
+                        if current is None or (
+                            current.st_dev, current.st_ino,
+                        ) != staging_identity:
+                            raise DistributedError(
+                                "snapshot_storage_recovery_required",
+                                "Snapshot staging ownership changed during publication.",
+                                409,
+                            )
                         self._fsync_directory(self.snapshots)
                         connection.execute(
                             "INSERT INTO immutable_snapshots(snapshot_id, schema_version, project_id, "
@@ -402,17 +548,32 @@ class SnapshotStore:
                         connection.execute(
                             "DELETE FROM snapshot_upload_chunks WHERE upload_id = ?", (upload_id,),
                         )
+                        self._record_storage_entries(
+                            connection, "snapshot", snapshot_id, staging_info, staging_entries,
+                        )
+                        commit_attempted = True
                         connection.commit()
-                    except BaseException:
-                        connection.rollback()
-                        self._remove_tree(staging)
-                        self._remove_tree(final_dir)
+                    except BaseException as original:
+                        if connection.in_transaction:
+                            connection.rollback()
+                        if commit_attempted:
+                            raise
+                        target = final_dir if published else staging
+                        info = self._entry_info(target)
+                        if info is not None:
+                            if (info.st_dev, info.st_ino) != staging_identity:
+                                raise DistributedError(
+                                    "snapshot_storage_recovery_required",
+                                    "Snapshot staging ownership changed during cleanup.",
+                                    409,
+                                ) from original
+                            self._remove_local_storage(target, staging_info, staging_entries)
                         raise
                 except BaseException:
                     if connection.in_transaction:
                         connection.rollback()
                     raise
-            self._remove_tree(self.uploads / upload_id)
+            self._remove_committed_upload(upload)
         return self.snapshot_status(upload["project_id"], snapshot_id, now=timestamp)
 
     def snapshot_status(
@@ -424,22 +585,24 @@ class SnapshotStore:
         _require_id(snapshot_id)
         timestamp = int(time.time()) if now is None else now
         with self.database.connect() as connection:
-            row = connection.execute(
-                "SELECT snapshot_id, project_id, device_id, binding_id, manifest_json, "
-                "manifest_digest, total_bytes, state, created_at, expires_at FROM immutable_snapshots "
-                "WHERE snapshot_id = ? AND project_id = ?",
-                (snapshot_id, project_id),
-            ).fetchone()
+            return self._snapshot_status(connection, project_id, snapshot_id, timestamp)
+
+    @staticmethod
+    def _snapshot_status(
+        connection: sqlite3.Connection, project_id: str, snapshot_id: str, timestamp: int,
+    ) -> dict[str, object]:
+        row = connection.execute(
+            "SELECT s.snapshot_id, s.project_id, s.device_id, s.binding_id, s.manifest_json, "
+            "s.manifest_digest, s.total_bytes, s.state, s.created_at, s.expires_at, "
+            "EXISTS (SELECT 1 FROM distributed_tasks t WHERE t.snapshot_id = s.snapshot_id "
+            "AND t.state IN ('queued', 'claimed')) AS active_reference "
+            "FROM immutable_snapshots s WHERE s.snapshot_id = ? AND s.project_id = ?",
+            (snapshot_id, project_id),
+        ).fetchone()
         if row is None:
             raise DistributedError("snapshot_not_found", "Snapshot was not found for this project.", 404)
-        with self.database.connect() as connection:
-            active_reference = connection.execute(
-                "SELECT 1 FROM distributed_tasks WHERE snapshot_id = ? "
-                "AND state IN ('queued', 'claimed') LIMIT 1",
-                (snapshot_id,),
-            ).fetchone()
         if row["state"] != "available" or (
-            row["expires_at"] <= timestamp and active_reference is None
+            row["expires_at"] <= timestamp and not row["active_reference"]
         ):
             raise DistributedError("snapshot_expired", "Snapshot is expired or unavailable.", 410)
         return {
@@ -501,60 +664,116 @@ class SnapshotStore:
 
     def expire(self, now: int | None = None) -> int:
         timestamp = int(time.time()) if now is None else now
-        with self._lock, self.database.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                expired_snapshots = connection.execute(
-                    "SELECT snapshot_id, project_id, expires_at FROM immutable_snapshots "
-                    "WHERE state = 'available' AND expires_at <= ? AND NOT EXISTS "
-                    "(SELECT 1 FROM distributed_tasks t WHERE t.snapshot_id = immutable_snapshots.snapshot_id "
-                    "AND t.state IN ('queued', 'claimed')) ORDER BY project_id, snapshot_id",
-                    (timestamp,),
-                ).fetchall()
-                connection.execute(
-                    "UPDATE snapshot_uploads SET state = 'expired' "
-                    "WHERE state IN ('receiving', 'committing') AND deadline <= ?",
-                    (timestamp,),
-                )
-                connection.execute(
-                    "UPDATE immutable_snapshots SET state = 'expired' WHERE state = 'available' "
-                    "AND expires_at <= ? AND NOT EXISTS (SELECT 1 FROM distributed_tasks t "
-                    "WHERE t.snapshot_id = immutable_snapshots.snapshot_id "
-                    "AND t.state IN ('queued', 'claimed'))",
-                    (timestamp,),
-                )
-                for snapshot in expired_snapshots:
-                    append_project_activity(
-                        connection, snapshot["project_id"], "snapshot_expired",
-                        {
-                            "snapshot_id": snapshot["snapshot_id"],
-                            "expired_at": timestamp,
-                            "retention_deadline": snapshot["expires_at"],
-                        },
-                        timestamp,
+        with self._lock, self._view_lifecycle_lock():
+            with self.database.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    expired_snapshots = connection.execute(
+                        "SELECT snapshot_id, project_id, expires_at FROM immutable_snapshots "
+                        "WHERE state = 'available' AND expires_at <= ? AND NOT EXISTS "
+                        "(SELECT 1 FROM distributed_tasks t WHERE t.snapshot_id = immutable_snapshots.snapshot_id "
+                        "AND t.state IN ('queued', 'claimed')) ORDER BY project_id, snapshot_id",
+                        (timestamp,),
+                    ).fetchall()
+                    connection.execute(
+                        "UPDATE snapshot_uploads SET state = 'expired' "
+                        "WHERE state IN ('receiving', 'committing') AND deadline <= ?",
+                        (timestamp,),
                     )
-                connection.commit()
-                expired = connection.execute(
-                    "SELECT upload_id FROM snapshot_uploads WHERE state = 'expired' AND deadline <= ?",
-                    (timestamp,),
-                ).fetchall()
-                snapshots = connection.execute(
-                    "SELECT snapshot_id FROM immutable_snapshots WHERE state = 'expired'",
-                ).fetchall()
-            except BaseException:
-                connection.rollback()
-                raise
-        for row in expired:
-            self._remove_tree(self.uploads / row["upload_id"])
-        for row in snapshots:
-            self._remove_tree(self.snapshots / row["snapshot_id"])
-            self._remove_tree(self.views / row["snapshot_id"])
-        return len(expired) + len(snapshots)
+                    connection.execute(
+                        "UPDATE immutable_snapshots SET state = 'expired' WHERE state = 'available' "
+                        "AND expires_at <= ? AND NOT EXISTS (SELECT 1 FROM distributed_tasks t "
+                        "WHERE t.snapshot_id = immutable_snapshots.snapshot_id "
+                        "AND t.state IN ('queued', 'claimed'))",
+                        (timestamp,),
+                    )
+                    for snapshot in expired_snapshots:
+                        append_project_activity(
+                            connection, snapshot["project_id"], "snapshot_expired",
+                            {
+                                "snapshot_id": snapshot["snapshot_id"],
+                                "expired_at": timestamp,
+                                "retention_deadline": snapshot["expires_at"],
+                            },
+                            timestamp,
+                        )
+                    connection.commit()
+                    expired = connection.execute(
+                        "SELECT upload_id, manifest_json, reserved_bytes FROM snapshot_uploads "
+                        "WHERE state = 'expired' AND deadline <= ?",
+                        (timestamp,),
+                    ).fetchall()
+                    snapshots = connection.execute(
+                        "SELECT snapshot_id, manifest_json, manifest_digest FROM immutable_snapshots "
+                        "WHERE state = 'expired'",
+                    ).fetchall()
+                except BaseException:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    raise
+                removed = 0
+                for row in snapshots:
+                    try:
+                        connection.execute("BEGIN IMMEDIATE")
+                        self._recover_view_staging(connection, snapshot_id=row["snapshot_id"])
+                        self._remove_expired_source_view(connection, row)
+                        connection.commit()
+                        self._remove_expired_snapshot(connection, row)
+                        removed += 1
+                    except DistributedError as exc:
+                        if connection.in_transaction:
+                            connection.rollback()
+                        _logger.warning(
+                            "Expired snapshot %r retained for review (%s).",
+                            row["snapshot_id"], exc.code,
+                        )
+                for row in expired:
+                    try:
+                        self._remove_expired_upload(connection, row)
+                        removed += 1
+                    except DistributedError as exc:
+                        _logger.warning(
+                            "Expired snapshot upload %r retained for review (%s).",
+                            row["upload_id"], exc.code,
+                        )
+        return removed
 
     def cleanup(self, now: int | None = None) -> int:
         removed = self.expire(now)
-        self._remove_orphan_upload_dirs()
-        self._remove_orphaned_snapshot_dirs()
+        with self._lock, self._view_lifecycle_lock(), self.database.connect() as connection:
+            pending = connection.execute(
+                "SELECT snapshot_id FROM snapshot_view_staging ORDER BY snapshot_id",
+            ).fetchall()
+            for row in pending:
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    self._recover_view_staging(connection, snapshot_id=row["snapshot_id"])
+                    connection.commit()
+                except DistributedError as exc:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    _logger.warning(
+                        "Snapshot source view %r retained for review (%s).",
+                        row["snapshot_id"], exc.code,
+                    )
+                except BaseException:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    raise
+            committed_uploads = connection.execute(
+                "SELECT upload_id, manifest_json, reserved_bytes FROM snapshot_uploads "
+                "WHERE state = 'committed'",
+            ).fetchall()
+            for row in committed_uploads:
+                try:
+                    self._remove_committed_upload(row)
+                except DistributedError as exc:
+                    _logger.warning(
+                        "Committed snapshot upload %r retained for review (%s).",
+                        row["upload_id"], exc.code,
+                    )
+            self._remove_orphan_upload_dirs()
+            self._remove_orphaned_snapshot_dirs()
         return removed
 
     def _upload_summary(self, row: sqlite3.Row, *, reused: bool) -> dict[str, object]:
@@ -695,10 +914,26 @@ class SnapshotStore:
         return row
 
     @staticmethod
-    def _write_chunk(path: Path, data: bytes, offset: int) -> None:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW
-        descriptor = os.open(path, flags, 0o600)
+    def _write_chunk(
+        path: Path, data: bytes, offset: int, identity: tuple[str, str, str],
+    ) -> None:
+        flags = os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW
         try:
+            descriptor = os.open(path, flags)
+        except FileNotFoundError as exc:
+            raise DistributedError(
+                "snapshot_storage_recovery_required", "Snapshot upload file is missing.", 409,
+            ) from exc
+        try:
+            info = os.fstat(descriptor)
+            if (
+                identity != ("file", str(info.st_dev), str(info.st_ino))
+                or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1
+            ):
+                raise DistributedError(
+                    "snapshot_storage_recovery_required", "Snapshot upload file changed.", 409,
+                )
             position = offset
             view = memoryview(data)
             while view:
@@ -712,10 +947,16 @@ class SnapshotStore:
             os.close(descriptor)
 
     @staticmethod
-    def _read_private_file(path: Path, maximum: int) -> bytes:
+    def _read_private_file(
+        path: Path, maximum: int, *, identity: tuple[str, str] | None = None,
+    ) -> bytes:
         descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             info = os.fstat(descriptor)
+            if identity is not None and (str(info.st_dev), str(info.st_ino)) != identity:
+                raise DistributedError(
+                    "snapshot_storage_recovery_required", "Snapshot storage file changed.", 409,
+                )
             if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
                 raise DistributedError("snapshot_integrity_error", "Temporary snapshot object is invalid.", 422)
             pieces: list[bytes] = []
@@ -738,9 +979,12 @@ class SnapshotStore:
         staging: Path,
         files: list[tuple[dict[str, object], bytes]],
         manifest: bytes,
+        entries: dict[str, tuple[str, str, str]],
     ) -> None:
         objects = staging / "objects"
         objects.mkdir(mode=0o700)
+        objects_info = objects.lstat()
+        entries["objects"] = ("directory", str(objects_info.st_dev), str(objects_info.st_ino))
         for index, (_, data) in enumerate(files):
             path = objects / f"{index:04d}"
             descriptor = os.open(
@@ -748,9 +992,11 @@ class SnapshotStore:
                 0o400,
             )
             try:
+                info = os.fstat(descriptor)
+                entries[f"objects/{index:04d}"] = ("file", str(info.st_dev), str(info.st_ino))
                 self._write_all(descriptor, data)
-                os.fsync(descriptor)
                 os.fchmod(descriptor, 0o400)
+                os.fsync(descriptor)
             finally:
                 os.close(descriptor)
         manifest_path = staging / "manifest.json"
@@ -759,59 +1005,1013 @@ class SnapshotStore:
             0o400,
         )
         try:
+            info = os.fstat(descriptor)
+            entries["manifest.json"] = ("file", str(info.st_dev), str(info.st_ino))
             self._write_all(descriptor, manifest)
-            os.fsync(descriptor)
             os.fchmod(descriptor, 0o400)
+            os.fsync(descriptor)
         finally:
             os.close(descriptor)
-        os.chmod(objects, 0o500)
-        os.chmod(staging, 0o500)
-        self._fsync_directory(staging)
 
     def _materialize_view(
         self,
         snapshot_id: str,
         manifest: dict[str, Any],
         files: list[tuple[dict[str, object], bytes]],
+        cancellation: threading.Event | None = None,
     ) -> None:
         view = self.views / snapshot_id
-        with self._lock:
-            if view.exists():
-                self._verify_source_view(view, manifest)
-                return
-            staging = self.views / f".{snapshot_id}.tmp"
-            self._private_directory(staging)
+        digest = hashlib.sha256(canonical_json(manifest)).hexdigest()
+        with self._view_lifecycle_lock(cancellation), self.database.connect() as connection:
+            def check_current() -> None:
+                current = self._snapshot_status(
+                    connection, str(manifest["project_id"]), snapshot_id, int(time.time()),
+                )
+                if current["manifest_digest"] != digest:
+                    raise DistributedError(
+                        "snapshot_integrity_error", "Committed snapshot manifest changed.", 410,
+                    )
+
+            def check_after_publication() -> None:
+                try:
+                    check_current()
+                except DistributedError as expired:
+                    if expired.code != "snapshot_expired":
+                        raise
+                    try:
+                        connection.execute("BEGIN IMMEDIATE")
+                        snapshot = connection.execute(
+                            "SELECT snapshot_id, manifest_json, manifest_digest "
+                            "FROM immutable_snapshots WHERE snapshot_id = ? AND project_id = ?",
+                            (snapshot_id, str(manifest["project_id"])),
+                        ).fetchone()
+                        if snapshot is not None:
+                            self._remove_expired_source_view(connection, snapshot)
+                        connection.commit()
+                    except BaseException as cleanup_error:
+                        if connection.in_transaction:
+                            connection.rollback()
+                        raise cleanup_error from expired
+                    raise
+
             try:
+                connection.execute("BEGIN IMMEDIATE")
+                pending = connection.execute(
+                    "SELECT 1 FROM snapshot_view_staging WHERE snapshot_id = ?", (snapshot_id,),
+                ).fetchone()
+                self._recover_view_staging(connection, snapshot_id=snapshot_id)
+                connection.commit()
+                if pending is not None:
+                    check_after_publication()
+                connection.execute("BEGIN IMMEDIATE")
+                check_current()
+                if self._entry_info(view) is not None:
+                    verified = self._verify_source_view(view, manifest, cancellation)
+                    current = self._entry_info(view)
+                    if current is None or (
+                        current.st_dev, current.st_ino,
+                    ) != (verified.st_dev, verified.st_ino):
+                        raise DistributedError(
+                            "snapshot_integrity_error", "Committed source view changed.", 410,
+                        )
+                    connection.commit()
+                    return
+                connection.execute(
+                    "DELETE FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,),
+                )
+                connection.execute(
+                    "DELETE FROM snapshot_view_entries WHERE snapshot_id = ?", (snapshot_id,),
+                )
+                legacy_staging = self.views / f".{snapshot_id}.tmp"
+                if self._entry_info(legacy_staging) is not None:
+                    raise DistributedError(
+                        "snapshot_view_recovery_required",
+                        "Unowned source view staging requires operator review.",
+                        409,
+                    )
+                token = os.urandom(16).hex()
+                staging = self.views / f".{snapshot_id}.{token}.tmp"
+                if self._entry_info(staging) is not None:
+                    raise DistributedError(
+                        "snapshot_view_recovery_required",
+                        "Source view staging name is already in use.",
+                        409,
+                    )
+                connection.execute(
+                    "INSERT INTO snapshot_view_staging(snapshot_id, token, manifest_digest) "
+                    "VALUES (?, ?, ?)",
+                    (snapshot_id, token, digest),
+                )
+                connection.commit()
+            except BaseException:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
+
+            staging_identity: tuple[int, int] | None = None
+            commit_attempted = False
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                record = connection.execute(
+                    "SELECT token FROM snapshot_view_staging WHERE snapshot_id = ?",
+                    (snapshot_id,),
+                ).fetchone()
+                if record is None or record["token"] != token:
+                    raise DistributedError(
+                        "snapshot_view_recovery_required",
+                        "Source view reservation changed before publication.",
+                        409,
+                    )
+                check_current()
+                if cancellation and cancellation.is_set():
+                    raise InterruptedError("Snapshot source capture cancelled")
+                try:
+                    staging.mkdir(mode=0o700)
+                except FileExistsError as exc:
+                    connection.execute(
+                        "DELETE FROM snapshot_view_staging WHERE snapshot_id = ? AND token = ?",
+                        (snapshot_id, token),
+                    )
+                    connection.commit()
+                    raise DistributedError(
+                        "snapshot_view_recovery_required",
+                        "Source view staging already exists and requires recovery.",
+                        409,
+                    ) from exc
+                info = staging.lstat()
+                staging_info = info
+                staging_identity = (info.st_dev, info.st_ino)
+                if (
+                    not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077
+                ):
+                    raise DistributedError(
+                        "snapshot_view_recovery_required", "Source view staging is unsafe.", 409,
+                    )
+                connection.execute(
+                    "UPDATE snapshot_view_staging SET staging_device = ?, staging_inode = ? "
+                    "WHERE snapshot_id = ? AND token = ?",
+                    (str(info.st_dev), str(info.st_ino), snapshot_id, token),
+                )
+                connection.commit()
+                connection.execute("BEGIN IMMEDIATE")
+                record = connection.execute(
+                    "SELECT token, staging_device, staging_inode FROM snapshot_view_staging "
+                    "WHERE snapshot_id = ?",
+                    (snapshot_id,),
+                ).fetchone()
+                if (
+                    record is None or record["token"] != token
+                    or (record["staging_device"], record["staging_inode"])
+                    != (str(info.st_dev), str(info.st_ino))
+                ):
+                    raise DistributedError(
+                        "snapshot_view_recovery_required",
+                        "Source view ownership changed before publication.",
+                        409,
+                    )
+                check_current()
+                created_directories: dict[str, tuple[int, int]] = {}
+
+                def record_entry(path: Path, entry_info: os.stat_result, kind: str) -> None:
+                    relative = path.relative_to(staging).as_posix()
+                    connection.execute(
+                        "INSERT INTO snapshot_view_entries(snapshot_id, path, kind, device, inode) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (snapshot_id, relative, kind, str(entry_info.st_dev), str(entry_info.st_ino)),
+                    )
+                    connection.commit()
+                    connection.execute("BEGIN IMMEDIATE")
+                    current = path.lstat()
+                    if (current.st_dev, current.st_ino) != (entry_info.st_dev, entry_info.st_ino):
+                        raise DistributedError(
+                            "snapshot_view_recovery_required",
+                            "Source view entry changed during creation.",
+                            409,
+                        )
+                    check_current()
+
                 for entry, data in files:
+                    if cancellation and cancellation.is_set():
+                        raise InterruptedError("Snapshot source capture cancelled")
                     components = PurePosixPath(str(entry["path"])).parts
                     parent = staging
                     for component in components[:-1]:
                         parent = parent / component
-                        if not parent.exists():
-                            parent.mkdir(mode=0o700)
-                        info = parent.lstat()
-                        if not stat.S_ISDIR(info.st_mode):
-                            raise DistributedError("snapshot_integrity_error", "Source view contains an unsafe directory.", 500)
+                        relative = parent.relative_to(staging).as_posix()
+                        if relative not in created_directories:
+                            try:
+                                parent.mkdir(mode=0o700)
+                            except FileExistsError as exc:
+                                raise DistributedError(
+                                    "snapshot_view_recovery_required",
+                                    "Source view directory appeared during creation.",
+                                    409,
+                                ) from exc
+                            info = parent.lstat()
+                            if (
+                                not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                                or info.st_mode & 0o077 or info.st_dev != staging_identity[0]
+                            ):
+                                raise DistributedError(
+                                    "snapshot_view_recovery_required",
+                                    "Source view contains an unsafe directory.",
+                                    409,
+                                )
+                            record_entry(parent, info, "directory")
+                            created_directories[relative] = (info.st_dev, info.st_ino)
+                        else:
+                            info = parent.lstat()
+                            if (info.st_dev, info.st_ino) != created_directories[relative]:
+                                raise DistributedError(
+                                    "snapshot_view_recovery_required",
+                                    "Source view directory changed during creation.",
+                                    409,
+                                )
                     target = parent / components[-1]
                     descriptor = os.open(
                         target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
                         0o400,
                     )
                     try:
+                        info = os.fstat(descriptor)
+                        if (
+                            not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                            or info.st_mode & 0o077 or info.st_nlink != 1
+                            or info.st_dev != staging_identity[0]
+                        ):
+                            raise DistributedError(
+                                "snapshot_view_recovery_required",
+                                "Source view contains an unsafe file.",
+                                409,
+                            )
+                        record_entry(target, info, "file")
                         self._write_all(descriptor, data)
-                        os.fsync(descriptor)
                         os.fchmod(descriptor, 0o400)
+                        os.fsync(descriptor)
                     finally:
                         os.close(descriptor)
-                for current, dirs, _ in os.walk(staging, topdown=False):
-                    for directory in dirs:
-                        os.chmod(Path(current) / directory, 0o500)
-                    os.chmod(current, 0o500)
-                os.replace(staging, view)
+                if cancellation and cancellation.is_set():
+                    raise InterruptedError("Snapshot source capture cancelled")
+                check_current()
+                entries = self._check_owned_view_entries(connection, snapshot_id, staging, manifest)
+                self._verify_source_view(staging, manifest, cancellation)
+                self._seal_owned_directory(staging, staging_info, entries, view=True)
+                if self._entry_info(view) is not None:
+                    raise DistributedError(
+                        "snapshot_view_recovery_required", "Source view appeared during publication.", 409,
+                    )
+                self._publish_directory(staging, view, view=True)
                 self._fsync_directory(self.views)
-            except BaseException:
-                self._remove_tree(staging)
+                check_current()
+                if cancellation and cancellation.is_set():
+                    raise InterruptedError("Snapshot source capture cancelled")
+                self._record_source_view(connection, snapshot_id, digest, staging_identity)
+                connection.execute(
+                    "DELETE FROM snapshot_view_staging WHERE snapshot_id = ? AND token = ?",
+                    (snapshot_id, token),
+                )
+                commit_attempted = True
+                connection.commit()
+                check_after_publication()
+            except BaseException as original:
+                if connection.in_transaction:
+                    connection.rollback()
+                if commit_attempted:
+                    raise
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    self._recover_view_staging(
+                        connection, snapshot_id=snapshot_id, token=token, discard=True,
+                    )
+                    connection.commit()
+                except BaseException as cleanup_error:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    raise cleanup_error from original
                 raise
+
+    def _recover_view_staging(
+        self, connection: sqlite3.Connection, *,
+        snapshot_id: str | None = None, token: str | None = None, discard: bool = False,
+    ) -> None:
+        rows = connection.execute(
+            "SELECT v.snapshot_id, v.token, v.manifest_digest AS staging_digest, "
+            "v.staging_device, v.staging_inode, "
+            "s.manifest_json, s.manifest_digest, s.state, s.expires_at, "
+            "EXISTS (SELECT 1 FROM distributed_tasks t WHERE t.snapshot_id = v.snapshot_id "
+            "AND t.state IN ('queued', 'claimed')) AS active_reference "
+            "FROM snapshot_view_staging v "
+            "LEFT JOIN immutable_snapshots s ON s.snapshot_id = v.snapshot_id "
+            "WHERE (? IS NULL OR v.snapshot_id = ?) AND (? IS NULL OR v.token = ?) "
+            "ORDER BY v.snapshot_id",
+            (snapshot_id, snapshot_id, token, token),
+        ).fetchall()
+        for row in rows:
+            stored_id, stored_token = row["snapshot_id"], row["token"]
+            if (
+                not isinstance(stored_id, str) or re.fullmatch(r"[0-9a-f]{32}", stored_id) is None
+                or not isinstance(stored_token, str) or re.fullmatch(r"[0-9a-f]{32}", stored_token) is None
+                or row["manifest_json"] is None
+            ):
+                raise DistributedError(
+                    "snapshot_view_recovery_required", "Source view ownership record is invalid.", 409,
+                )
+            view = self.views / stored_id
+            staging = self.views / f".{stored_id}.{stored_token}.tmp"
+            try:
+                manifest = json.loads(row["manifest_json"])
+            except (TypeError, ValueError) as exc:
+                raise DistributedError(
+                    "snapshot_integrity_error", "Committed snapshot manifest is invalid.", 410,
+                ) from exc
+            digest = hashlib.sha256(canonical_json(manifest)).hexdigest()
+            if digest != row["manifest_digest"] or digest != row["staging_digest"]:
+                raise DistributedError(
+                    "snapshot_integrity_error", "Committed snapshot manifest changed.", 410,
+                )
+            view_info = self._entry_info(view)
+            staging_info = self._entry_info(staging)
+            if view_info is not None and staging_info is not None:
+                raise DistributedError(
+                    "snapshot_view_recovery_required",
+                    "Both source view and staging exist during recovery.",
+                    409,
+                )
+            for info in (view_info, staging_info):
+                if info is not None and (
+                    not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077
+                    or str(info.st_dev) != row["staging_device"]
+                    or str(info.st_ino) != row["staging_inode"]
+                ):
+                    raise DistributedError(
+                        "snapshot_view_recovery_required",
+                        "Source view ownership cannot be verified.",
+                        409,
+                    )
+            if view_info is not None:
+                remove = discard or row["state"] != "available" or (
+                    row["expires_at"] <= int(time.time()) and not row["active_reference"]
+                )
+                entries = self._check_owned_view_entries(
+                    connection, stored_id, view, manifest, verify_content=remove,
+                )
+                if remove:
+                    self._remove_owned_directory(view, view_info, entries, view=True)
+                    self._fsync_directory(self.views)
+                else:
+                    self._verify_source_view(view, manifest)
+                    self._record_source_view(
+                        connection, stored_id, digest, (view_info.st_dev, view_info.st_ino),
+                    )
+            if staging_info is not None:
+                entries = self._check_owned_view_entries(connection, stored_id, staging, manifest)
+                self._remove_owned_directory(staging, staging_info, entries, view=True)
+                self._fsync_directory(self.views)
+            if view_info is None or remove:
+                connection.execute(
+                    "DELETE FROM snapshot_view_entries WHERE snapshot_id = ?", (stored_id,),
+                )
+            connection.execute(
+                "DELETE FROM snapshot_view_staging WHERE snapshot_id = ? AND token = ?",
+                (stored_id, stored_token),
+            )
+
+    @staticmethod
+    def _record_source_view(
+        connection: sqlite3.Connection, snapshot_id: str, digest: str, identity: tuple[int, int],
+    ) -> None:
+        expected = (digest, str(identity[0]), str(identity[1]))
+        row = connection.execute(
+            "SELECT manifest_digest, device, inode FROM snapshot_views WHERE snapshot_id = ?",
+            (snapshot_id,),
+        ).fetchone()
+        if row is not None:
+            if (row["manifest_digest"], row["device"], row["inode"]) != expected:
+                raise DistributedError(
+                    "snapshot_view_recovery_required", "Source view ownership record changed.", 409,
+                )
+            return
+        connection.execute(
+            "INSERT INTO snapshot_views(snapshot_id, manifest_digest, device, inode) "
+            "VALUES (?, ?, ?, ?)",
+            (snapshot_id, *expected),
+        )
+
+    def _remove_expired_source_view(
+        self, connection: sqlite3.Connection, snapshot: sqlite3.Row,
+    ) -> None:
+        snapshot_id = self._storage_id(snapshot["snapshot_id"])
+        row = connection.execute(
+            "SELECT manifest_digest, device, inode FROM snapshot_views WHERE snapshot_id = ?",
+            (snapshot_id,),
+        ).fetchone()
+        view = self.views / snapshot_id
+        info = self._entry_info(view)
+        if info is None:
+            if row is not None:
+                connection.execute("DELETE FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,))
+            connection.execute(
+                "DELETE FROM snapshot_view_entries WHERE snapshot_id = ?", (snapshot_id,),
+            )
+            return
+        if row is None or (
+            not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+            or str(info.st_dev) != row["device"] or str(info.st_ino) != row["inode"]
+            or row["manifest_digest"] != snapshot["manifest_digest"]
+        ):
+            raise DistributedError(
+                "snapshot_view_recovery_required", "Expired source view ownership is unverified.", 409,
+            )
+        try:
+            manifest = json.loads(snapshot["manifest_json"])
+        except (TypeError, ValueError) as exc:
+            raise DistributedError(
+                "snapshot_integrity_error", "Committed snapshot manifest is invalid.", 410,
+            ) from exc
+        if hashlib.sha256(canonical_json(manifest)).hexdigest() != row["manifest_digest"]:
+            raise DistributedError(
+                "snapshot_integrity_error", "Committed snapshot manifest changed.", 410,
+            )
+        entries = self._check_owned_view_entries(
+            connection, snapshot_id, view, manifest, verify_content=True,
+        )
+        current = self._entry_info(view)
+        if current is None or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise DistributedError(
+                "snapshot_view_recovery_required", "Expired source view changed during cleanup.", 409,
+            )
+        self._remove_owned_directory(view, info, entries, view=True)
+        self._fsync_directory(self.views)
+        connection.execute("DELETE FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,))
+        connection.execute("DELETE FROM snapshot_view_entries WHERE snapshot_id = ?", (snapshot_id,))
+
+    @staticmethod
+    def _record_storage_entries(
+        connection: sqlite3.Connection, owner_type: str, owner_id: str,
+        root_info: os.stat_result, entries: dict[str, tuple[str, str, str]],
+    ) -> None:
+        rows = [("", "directory", str(root_info.st_dev), str(root_info.st_ino))]
+        rows.extend((path, *identity) for path, identity in entries.items())
+        connection.executemany(
+            "INSERT INTO snapshot_storage_entries(owner_type, owner_id, path, kind, device, inode) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [(owner_type, owner_id, *row) for row in rows],
+        )
+
+    @staticmethod
+    def _storage_id(value: object) -> str:
+        if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{32}", value) is None:
+            raise DistributedError(
+                "snapshot_storage_recovery_required", "Snapshot storage identifier is invalid.", 409,
+            )
+        return value
+
+    def _assert_storage_admission(
+        self, connection: sqlite3.Connection, *, creating_upload: str | None = None,
+    ) -> None:
+        uploads = {
+            self._storage_id(row["upload_id"])
+            for row in connection.execute("SELECT upload_id FROM snapshot_uploads")
+        }
+        snapshots = {
+            self._storage_id(row["snapshot_id"])
+            for row in connection.execute("SELECT snapshot_id FROM immutable_snapshots")
+        }
+        if creating_upload is not None:
+            uploads.add(self._storage_id(creating_upload))
+        if any(path.name not in uploads for path in self.uploads.iterdir()) or any(
+            path.name not in snapshots for path in self.snapshots.iterdir()
+        ):
+            raise DistributedError(
+                "snapshot_storage_recovery_required",
+                "Unowned snapshot storage must be reviewed before admitting new data.",
+                409,
+            )
+
+    def _quarantined_reservations(self, connection: sqlite3.Connection) -> tuple[int, int]:
+        uploads = 0
+        for row in connection.execute(
+            "SELECT upload_id, reserved_bytes FROM snapshot_uploads "
+            "WHERE state IN ('expired', 'committed')",
+        ):
+            upload_id = self._storage_id(row["upload_id"])
+            if self._entry_info(self.uploads / upload_id) is not None:
+                if type(row["reserved_bytes"]) is not int or row["reserved_bytes"] < 0:
+                    raise DistributedError(
+                        "snapshot_storage_recovery_required", "Snapshot reservation is invalid.", 409,
+                    )
+                uploads += row["reserved_bytes"]
+        snapshots = 0
+        for row in connection.execute(
+            "SELECT snapshot_id, total_bytes FROM immutable_snapshots WHERE state = 'expired'",
+        ):
+            snapshot_id = self._storage_id(row["snapshot_id"])
+            if self._entry_info(self.snapshots / snapshot_id) is not None:
+                if type(row["total_bytes"]) is not int or row["total_bytes"] < 0:
+                    raise DistributedError(
+                        "snapshot_storage_recovery_required", "Snapshot reservation is invalid.", 409,
+                    )
+                snapshots += row["total_bytes"]
+        return uploads, snapshots
+
+    def _owned_storage_entries(
+        self, connection: sqlite3.Connection, owner_type: str, owner_id: str, root: Path,
+    ) -> tuple[os.stat_result, dict[str, tuple[str, str, str]]]:
+        rows = {
+            row["path"]: (row["kind"], row["device"], row["inode"])
+            for row in connection.execute(
+                "SELECT path, kind, device, inode FROM snapshot_storage_entries "
+                "WHERE owner_type = ? AND owner_id = ?",
+                (owner_type, owner_id),
+            )
+        }
+        info = root.lstat()
+        if (
+            rows.pop("", None) != ("directory", str(info.st_dev), str(info.st_ino))
+            or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise DistributedError(
+                "snapshot_storage_recovery_required",
+                "Snapshot directory ownership cannot be verified.",
+                409,
+            )
+        self._check_recorded_tree(root, rows, view=False)
+        return info, rows
+
+    def _remove_local_storage(
+        self, root: Path, identity: os.stat_result, entries: dict[str, tuple[str, str, str]],
+    ) -> None:
+        current = self._entry_info(root)
+        if current is None:
+            return
+        if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
+            raise DistributedError(
+                "snapshot_storage_recovery_required", "Snapshot directory ownership changed.", 409,
+            )
+        self._check_recorded_tree(root, entries, view=False)
+        self._remove_owned_directory(root, identity, entries, view=False)
+        self._fsync_directory(root.parent)
+
+    def _cleanup_manifest(self, value: str) -> tuple[dict[str, Any], list[dict[str, object]]]:
+        try:
+            manifest = json.loads(value)
+            if not isinstance(manifest, dict):
+                raise ValueError("Invalid snapshot manifest")
+            files, total = self._validate_client_manifest(manifest["files"])
+            if manifest.get("total_bytes") != total:
+                raise ValueError("Invalid snapshot byte count")
+            return manifest, files
+        except (DistributedError, KeyError, TypeError, ValueError) as exc:
+            raise DistributedError(
+                "snapshot_storage_recovery_required", "Snapshot storage metadata is invalid.", 409,
+            ) from exc
+
+    def _remove_expired_upload(
+        self, connection: sqlite3.Connection, upload: sqlite3.Row,
+    ) -> None:
+        upload_id = self._storage_id(upload["upload_id"])
+        directory = self.uploads / upload_id
+        if self._entry_info(directory) is None:
+            connection.execute(
+                "DELETE FROM snapshot_storage_entries WHERE owner_type = 'upload' AND owner_id = ?",
+                (upload_id,),
+            )
+            return
+        manifest, files = self._cleanup_manifest(upload["manifest_json"])
+        if manifest["total_bytes"] != upload["reserved_bytes"]:
+            raise DistributedError(
+                "snapshot_storage_recovery_required", "Snapshot upload reservation changed.", 409,
+            )
+        names = {f"file-{index:04d}.part" for index in range(len(files))}
+        self._check_expected_tree(directory, names, set(), require_all=False, view=False)
+        info, entries = self._owned_storage_entries(connection, "upload", upload_id, directory)
+        chunks: dict[int, list[sqlite3.Row]] = {index: [] for index in range(len(files))}
+        for chunk in connection.execute(
+            "SELECT file_index, chunk_index, byte_length, sha256 FROM snapshot_upload_chunks "
+            "WHERE upload_id = ? ORDER BY file_index, chunk_index",
+            (upload["upload_id"],),
+        ):
+            if chunk["file_index"] not in chunks:
+                raise DistributedError(
+                    "snapshot_storage_recovery_required", "Snapshot upload chunks are invalid.", 409,
+                )
+            chunks[chunk["file_index"]].append(chunk)
+        for index, entry in enumerate(files):
+            records = chunks[index]
+            declared_size = entry["size_bytes"]
+            if type(declared_size) is not int or any(
+                record["chunk_index"] != position or type(record["byte_length"]) is not int
+                or record["byte_length"] <= 0
+                for position, record in enumerate(records)
+            ):
+                raise DistributedError(
+                    "snapshot_storage_recovery_required", "Snapshot upload chunks are invalid.", 409,
+                )
+            size = sum(record["byte_length"] for record in records)
+            if size > declared_size:
+                raise DistributedError(
+                    "snapshot_storage_recovery_required", "Snapshot upload chunks are invalid.", 409,
+                )
+            name = f"file-{index:04d}.part"
+            if self._entry_info(directory / name) is None:
+                continue
+            data = self._read_cleanup_file(directory / name, size, identity=entries[name])
+            offset = 0
+            for record in records:
+                end = offset + record["byte_length"]
+                if hashlib.sha256(data[offset:end]).hexdigest() != record["sha256"]:
+                    raise DistributedError(
+                        "snapshot_storage_recovery_required", "Snapshot upload content changed.", 409,
+                    )
+                offset = end
+        self._remove_owned_directory(directory, info, entries, view=False)
+        self._fsync_directory(self.uploads)
+        connection.execute(
+            "DELETE FROM snapshot_storage_entries WHERE owner_type = 'upload' AND owner_id = ?",
+            (upload_id,),
+        )
+
+    def _remove_committed_upload(self, upload: sqlite3.Row) -> None:
+        upload_id = self._storage_id(upload["upload_id"])
+        directory = self.uploads / upload_id
+        with self.database.connect() as connection:
+            if self._entry_info(directory) is None:
+                connection.execute(
+                    "DELETE FROM snapshot_storage_entries "
+                    "WHERE owner_type = 'upload' AND owner_id = ?", (upload_id,),
+                )
+                return
+            manifest, files = self._cleanup_manifest(upload["manifest_json"])
+            if manifest["total_bytes"] != upload["reserved_bytes"]:
+                raise DistributedError(
+                    "snapshot_storage_recovery_required", "Snapshot upload reservation changed.", 409,
+                )
+            names = {f"file-{index:04d}.part" for index in range(len(files))}
+            self._check_expected_tree(directory, names, set(), require_all=False, view=False)
+            info, entries = self._owned_storage_entries(connection, "upload", upload_id, directory)
+            for index, entry in enumerate(files):
+                size = entry["size_bytes"]
+                if type(size) is not int:
+                    raise DistributedError(
+                        "snapshot_storage_recovery_required", "Snapshot upload size is invalid.", 409,
+                    )
+                name = f"file-{index:04d}.part"
+                if self._entry_info(directory / name) is None:
+                    continue
+                data = self._read_cleanup_file(directory / name, size, identity=entries[name])
+                if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                    raise DistributedError(
+                        "snapshot_storage_recovery_required", "Snapshot upload content changed.", 409,
+                    )
+            self._remove_owned_directory(directory, info, entries, view=False)
+            self._fsync_directory(self.uploads)
+            connection.execute(
+                "DELETE FROM snapshot_storage_entries "
+                "WHERE owner_type = 'upload' AND owner_id = ?", (upload_id,),
+            )
+
+    def _remove_expired_snapshot(self, connection: sqlite3.Connection, snapshot: sqlite3.Row) -> None:
+        snapshot_id = self._storage_id(snapshot["snapshot_id"])
+        directory = self.snapshots / snapshot_id
+        if self._entry_info(directory) is None:
+            connection.execute(
+                "DELETE FROM snapshot_storage_entries WHERE owner_type = 'snapshot' AND owner_id = ?",
+                (snapshot_id,),
+            )
+            return
+        manifest, files = self._cleanup_manifest(snapshot["manifest_json"])
+        encoded = canonical_json(manifest)
+        if hashlib.sha256(encoded).hexdigest() != snapshot["manifest_digest"]:
+            raise DistributedError(
+                "snapshot_storage_recovery_required", "Snapshot manifest changed.", 409,
+            )
+        names = {"manifest.json", *(f"objects/{index:04d}" for index in range(len(files)))}
+        self._check_expected_tree(directory, names, {"objects"}, require_all=False, view=False)
+        info, entries = self._owned_storage_entries(connection, "snapshot", snapshot_id, directory)
+        if self._entry_info(directory / "manifest.json") is not None and self._read_cleanup_file(
+            directory / "manifest.json", len(encoded), identity=entries["manifest.json"],
+        ) != encoded:
+            raise DistributedError(
+                "snapshot_storage_recovery_required", "Snapshot manifest file changed.", 409,
+            )
+        for index, entry in enumerate(files):
+            size = entry["size_bytes"]
+            if type(size) is not int:
+                raise DistributedError(
+                    "snapshot_storage_recovery_required", "Snapshot object size is invalid.", 409,
+                )
+            name = f"objects/{index:04d}"
+            if self._entry_info(directory / name) is None:
+                continue
+            data = self._read_cleanup_file(directory / name, size, identity=entries[name])
+            if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                raise DistributedError(
+                    "snapshot_storage_recovery_required", "Snapshot object content changed.", 409,
+                )
+        self._remove_owned_directory(directory, info, entries, view=False)
+        self._fsync_directory(self.snapshots)
+        connection.execute(
+            "DELETE FROM snapshot_storage_entries WHERE owner_type = 'snapshot' AND owner_id = ?",
+            (snapshot_id,),
+        )
+
+    def _read_cleanup_file(
+        self, path: Path, size: int, *, identity: tuple[str, str, str] | None = None,
+    ) -> bytes:
+        try:
+            before = path.lstat()
+            if (
+                not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_mode & 0o077 or before.st_nlink != 1 or before.st_size != size
+                or (
+                    identity is not None
+                    and identity != ("file", str(before.st_dev), str(before.st_ino))
+                )
+            ):
+                raise ValueError("Snapshot storage file is unsafe")
+            expected = (identity[1], identity[2]) if identity is not None else None
+            data = self._read_private_file(path, max(1, size), identity=expected)
+            after = path.lstat()
+            if (
+                (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+                or len(data) != size
+            ):
+                raise ValueError("Snapshot storage file changed")
+            return data
+        except (DistributedError, OSError, ValueError) as exc:
+            raise DistributedError(
+                "snapshot_storage_recovery_required", "Snapshot storage file is unsafe or changed.", 409,
+            ) from exc
+
+    @staticmethod
+    def _check_view_tree(root: Path, manifest: dict[str, Any]) -> None:
+        try:
+            paths = [entry["path"] for entry in manifest["files"]]
+            if not paths or any(
+                not isinstance(path, str) or PurePosixPath(path).is_absolute()
+                or PurePosixPath(path).as_posix() != path or ".." in PurePosixPath(path).parts
+                for path in paths
+            ):
+                raise ValueError("Invalid source view paths")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise DistributedError(
+                "snapshot_integrity_error", "Committed snapshot manifest is invalid.", 410,
+            ) from exc
+        files = set(paths)
+        directories = {
+            "/".join(PurePosixPath(path).parts[:index])
+            for path in paths for index in range(1, len(PurePosixPath(path).parts))
+        }
+        SnapshotStore._check_expected_tree(root, files, directories, require_all=False, view=True)
+
+    def _check_owned_view_entries(
+        self, connection: sqlite3.Connection, snapshot_id: str, root: Path,
+        manifest: dict[str, Any], *, verify_content: bool = False,
+    ) -> dict[str, tuple[str, str, str]]:
+        self._check_view_tree(root, manifest)
+        recorded = {
+            row["path"]: (row["kind"], row["device"], row["inode"])
+            for row in connection.execute(
+                "SELECT path, kind, device, inode FROM snapshot_view_entries WHERE snapshot_id = ?",
+                (snapshot_id,),
+            )
+        }
+        seen = self._check_recorded_tree(root, recorded, view=True)
+        expected_files = {entry["path"]: entry for entry in manifest["files"]}
+        if verify_content:
+            for path in seen:
+                if recorded[path][0] != "file":
+                    continue
+                expected = expected_files[path]
+                data = self._read_cleanup_file(
+                    root / path, expected["size_bytes"], identity=recorded[path],
+                )
+                if hashlib.sha256(data).hexdigest() != expected["sha256"]:
+                    raise DistributedError(
+                        "snapshot_view_recovery_required",
+                        "Source view entry changed before cleanup.",
+                        409,
+                    )
+        return recorded
+
+    @staticmethod
+    def _check_recorded_tree(
+        root: Path, recorded: dict[str, tuple[str, str, str]], *, view: bool,
+    ) -> set[str]:
+        code = "snapshot_view_recovery_required" if view else "snapshot_storage_recovery_required"
+        root_info = root.lstat()
+        pending = [(root, "")]
+        seen: set[str] = set()
+        while pending:
+            directory, prefix = pending.pop()
+            with os.scandir(directory) as children:
+                for child in children:
+                    relative = f"{prefix}/{child.name}" if prefix else child.name
+                    info = child.stat(follow_symlinks=False)
+                    kind = "directory" if stat.S_ISDIR(info.st_mode) else "file"
+                    if (
+                        recorded.get(relative) != (kind, str(info.st_dev), str(info.st_ino))
+                        or info.st_uid != os.getuid() or info.st_mode & 0o077
+                        or info.st_dev != root_info.st_dev
+                        or (kind == "file" and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))
+                    ):
+                        raise DistributedError(code, "Snapshot entry ownership cannot be verified.", 409)
+                    seen.add(relative)
+                    if kind == "directory":
+                        pending.append((Path(child.path), relative))
+        return seen
+
+    @staticmethod
+    def _verify_recorded_entry(
+        info: os.stat_result, expected: tuple[str, str, str], code: str,
+    ) -> None:
+        kind, device, inode = expected
+        if (
+            str(info.st_dev) != device or str(info.st_ino) != inode
+            or info.st_uid != os.getuid() or info.st_mode & 0o077
+            or (kind == "directory" and not stat.S_ISDIR(info.st_mode))
+            or (kind == "file" and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))
+        ):
+            raise DistributedError(code, "Snapshot entry changed.", 409)
+
+    def _seal_owned_directory(
+        self, root: Path, identity: os.stat_result,
+        recorded: dict[str, tuple[str, str, str]], *, view: bool,
+    ) -> None:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        code = "snapshot_view_recovery_required" if view else "snapshot_storage_recovery_required"
+        parent_fd = os.open(root.parent, flags)
+        root_fd: int | None = None
+
+        def seal(directory_fd: int, prefix: str) -> None:
+            for name in os.listdir(directory_fd):
+                relative = f"{prefix}/{name}" if prefix else name
+                expected = recorded.get(relative)
+                if expected is None:
+                    raise DistributedError(code, "Snapshot contains an unowned entry.", 409)
+                self._verify_recorded_entry(
+                    os.stat(name, dir_fd=directory_fd, follow_symlinks=False), expected, code,
+                )
+                if expected[0] == "directory":
+                    child_fd = os.open(name, flags, dir_fd=directory_fd)
+                    try:
+                        self._verify_recorded_entry(os.fstat(child_fd), expected, code)
+                        seal(child_fd, relative)
+                    finally:
+                        os.close(child_fd)
+                    self._verify_recorded_entry(
+                        os.stat(name, dir_fd=directory_fd, follow_symlinks=False), expected, code,
+                    )
+            os.fchmod(directory_fd, 0o500)
+            os.fsync(directory_fd)
+
+        try:
+            root_fd = os.open(root.name, flags, dir_fd=parent_fd)
+            expected_root = ("directory", str(identity.st_dev), str(identity.st_ino))
+            self._verify_recorded_entry(os.fstat(root_fd), expected_root, code)
+            seal(root_fd, "")
+            self._verify_recorded_entry(
+                os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False), expected_root, code,
+            )
+        finally:
+            if root_fd is not None:
+                os.close(root_fd)
+            os.close(parent_fd)
+
+    def _remove_owned_directory(
+        self, root: Path, identity: os.stat_result,
+        recorded: dict[str, tuple[str, str, str]], *, view: bool,
+    ) -> None:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        code = "snapshot_view_recovery_required" if view else "snapshot_storage_recovery_required"
+        parent_fd = os.open(root.parent, flags)
+        root_fd: int | None = None
+
+        def remove_children(directory_fd: int, prefix: str) -> None:
+            os.fchmod(directory_fd, 0o700)
+            for name in os.listdir(directory_fd):
+                relative = f"{prefix}/{name}" if prefix else name
+                expected = recorded.get(relative)
+                if expected is None:
+                    raise DistributedError(
+                        code,
+                        "Snapshot contains an unowned entry.",
+                        409,
+                    )
+                info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                self._verify_recorded_entry(info, expected, code)
+                if expected[0] == "directory":
+                    child_fd = os.open(name, flags, dir_fd=directory_fd)
+                    try:
+                        self._verify_recorded_entry(os.fstat(child_fd), expected, code)
+                        remove_children(child_fd, relative)
+                    finally:
+                        os.close(child_fd)
+                    self._verify_recorded_entry(
+                        os.stat(name, dir_fd=directory_fd, follow_symlinks=False), expected, code,
+                    )
+                    os.rmdir(name, dir_fd=directory_fd)
+                else:
+                    os.unlink(name, dir_fd=directory_fd)
+
+        try:
+            root_fd = os.open(root.name, flags, dir_fd=parent_fd)
+            expected_root = ("directory", str(identity.st_dev), str(identity.st_ino))
+            self._verify_recorded_entry(os.fstat(root_fd), expected_root, code)
+            remove_children(root_fd, "")
+            self._verify_recorded_entry(
+                os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False), expected_root, code,
+            )
+            os.rmdir(root.name, dir_fd=parent_fd)
+        finally:
+            if root_fd is not None:
+                os.close(root_fd)
+            os.close(parent_fd)
+
+    @staticmethod
+    def _check_expected_tree(
+        root: Path, files: set[str], directories: set[str], *, require_all: bool, view: bool,
+    ) -> None:
+        code = "snapshot_view_recovery_required" if view else "snapshot_storage_recovery_required"
+        root_info = root.lstat()
+        if (
+            not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.getuid()
+            or root_info.st_mode & 0o077
+        ):
+            raise DistributedError(code, "Snapshot directory is unsafe.", 409)
+        seen_files: set[str] = set()
+        seen_directories: set[str] = set()
+        pending = [(root, "")]
+        while pending:
+            directory, prefix = pending.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    relative = f"{prefix}/{entry.name}" if prefix else entry.name
+                    info = entry.stat(follow_symlinks=False)
+                    if info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_dev != root_info.st_dev:
+                        raise DistributedError(code, "Snapshot directory contains unsafe entries.", 409)
+                    if relative in directories and stat.S_ISDIR(info.st_mode):
+                        seen_directories.add(relative)
+                        pending.append((Path(entry.path), relative))
+                    elif relative in files and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        seen_files.add(relative)
+                    else:
+                        raise DistributedError(code, "Snapshot directory contains unowned entries.", 409)
+        if require_all and (seen_files != files or seen_directories != directories):
+            raise DistributedError(code, "Snapshot directory is incomplete.", 409)
+        current = root.lstat()
+        if (root_info.st_dev, root_info.st_ino) != (current.st_dev, current.st_ino):
+            raise DistributedError(code, "Snapshot directory changed during cleanup.", 409)
+
+    @staticmethod
+    def _entry_info(path: Path) -> os.stat_result | None:
+        try:
+            return path.lstat()
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def _publish_directory(source: Path, destination: Path, *, view: bool) -> None:
+        if source.parent != destination.parent:
+            raise ValueError("Snapshot publication requires a shared parent directory")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        parent_fd = os.open(source.parent, flags)
+        try:
+            try:
+                rename = ctypes.CDLL(None, use_errno=True).renameat2
+            except AttributeError as exc:
+                raise DistributedError(
+                    "snapshot_publication_unavailable",
+                    "Atomic no-replace snapshot publication is unavailable.",
+                    503,
+                ) from exc
+            rename.argtypes = (
+                ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+            )
+            rename.restype = ctypes.c_int
+            result = rename(
+                parent_fd, os.fsencode(source.name), parent_fd, os.fsencode(destination.name),
+                _RENAME_NOREPLACE,
+            )
+            if result == 0:
+                return
+            error = ctypes.get_errno()
+            if error in {errno.EEXIST, errno.ENOTEMPTY}:
+                code = "snapshot_view_recovery_required" if view else "snapshot_storage_recovery_required"
+                raise DistributedError(code, "Snapshot publication destination already exists.", 409)
+            if error in {errno.ENOSYS, errno.EINVAL, errno.EPERM, errno.EOPNOTSUPP}:
+                raise DistributedError(
+                    "snapshot_publication_unavailable",
+                    "Atomic no-replace snapshot publication is unavailable.",
+                    503,
+                )
+            raise OSError(error, os.strerror(error), destination)
+        finally:
+            os.close(parent_fd)
 
     def _verify_source_view(
         self, view: Path, manifest: dict[str, Any],
@@ -861,21 +2061,17 @@ class SnapshotStore:
             }
         for path in self.snapshots.iterdir():
             if path.name not in known:
-                self._remove_tree(path)
+                _logger.warning("Unowned snapshot data retained for review: %r", path.name)
 
     def _remove_orphan_upload_dirs(self) -> None:
         with self.database.connect() as connection:
             known = {
                 row["upload_id"]
-                for row in connection.execute(
-                    "SELECT upload_id FROM snapshot_uploads WHERE state = 'receiving' "
-                    "AND deadline > ?",
-                    (int(time.time()),),
-                )
+                for row in connection.execute("SELECT upload_id FROM snapshot_uploads")
             }
         for path in self.uploads.iterdir():
             if path.name not in known:
-                self._remove_tree(path)
+                _logger.warning("Unowned upload data retained for review: %r", path.name)
 
     @classmethod
     def _private_directory(cls, path: Path) -> None:
@@ -1241,18 +2437,14 @@ class SnapshotSource:
                 )
             return data
 
+        files: list[tuple[dict[str, object], bytes]] = []
         for index, entry in enumerate(self.manifest["files"]):
             if cancellation and cancellation.is_set():
                 raise InterruptedError("Snapshot source capture cancelled")
-            read_object(index, entry)
-        if not self.root.exists():
-            files: list[tuple[dict[str, object], bytes]] = []
-            for index, entry in enumerate(self.manifest["files"]):
-                if cancellation and cancellation.is_set():
-                    raise InterruptedError("Snapshot source capture cancelled")
-                data = read_object(index, entry)
-                files.append((entry, data))
-            store._materialize_view(str(status["snapshot_id"]), self.manifest, files)
+            files.append((entry, read_object(index, entry)))
+        store._materialize_view(
+            str(status["snapshot_id"]), self.manifest, files, cancellation,
+        )
         if cancellation and cancellation.is_set():
             raise InterruptedError("Snapshot source capture cancelled")
         view_info = store._verify_source_view(self.root, self.manifest, cancellation)

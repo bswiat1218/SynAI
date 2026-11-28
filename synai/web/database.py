@@ -13,7 +13,7 @@ from synai.storage import ConversationStorage, checked_path
 class MetadataDatabase:
     """Private, versioned browser-service metadata, separate from conversation history."""
 
-    SCHEMA_VERSION = 6
+    SCHEMA_VERSION = 9
 
     def __init__(self, data_root: Path) -> None:
         self.storage = ConversationStorage(data_root)
@@ -30,7 +30,7 @@ class MetadataDatabase:
                 raise ValueError("Web metadata must be a private regular file owned by this user")
         with self.connect() as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4, 5, self.SCHEMA_VERSION}:
+            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, self.SCHEMA_VERSION}:
                 raise ValueError("Unsupported web metadata schema version")
             if version == 0:
                 connection.executescript(
@@ -116,7 +116,17 @@ class MetadataDatabase:
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version == 5:
                 self._migrate_to_broker_authority_v6(connection)
-            elif current_version != self.SCHEMA_VERSION:
+                current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if current_version == 6:
+                self._migrate_to_snapshot_staging_v7(connection)
+                current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if current_version == 7:
+                self._migrate_to_snapshot_entries_v8(connection)
+                current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if current_version == 8:
+                self._migrate_to_snapshot_storage_entries_v9(connection)
+                current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if current_version != self.SCHEMA_VERSION:
                 raise ValueError("Web metadata migration did not reach the current schema version")
         os.chmod(self.path, 0o600)
 
@@ -428,6 +438,84 @@ class MetadataDatabase:
                     validated_at INTEGER NOT NULL
                 );
                 PRAGMA user_version = 6;
+                COMMIT;
+                """
+            )
+        except BaseException:
+            connection.rollback()
+            raise
+
+    @staticmethod
+    def _migrate_to_snapshot_staging_v7(connection: sqlite3.Connection) -> None:
+        try:
+            connection.executescript(
+                """
+                BEGIN EXCLUSIVE;
+                CREATE TABLE snapshot_view_staging (
+                    snapshot_id TEXT PRIMARY KEY
+                        REFERENCES immutable_snapshots(snapshot_id) ON DELETE CASCADE,
+                    token TEXT NOT NULL UNIQUE CHECK(length(token) = 32 AND
+                        token NOT GLOB '*[^0-9a-f]*'),
+                    manifest_digest TEXT NOT NULL,
+                    staging_device TEXT,
+                    staging_inode TEXT,
+                    CHECK ((staging_device IS NULL AND staging_inode IS NULL) OR
+                        (staging_device IS NOT NULL AND staging_inode IS NOT NULL))
+                );
+                CREATE TABLE snapshot_views (
+                    snapshot_id TEXT PRIMARY KEY
+                        REFERENCES immutable_snapshots(snapshot_id) ON DELETE CASCADE,
+                    manifest_digest TEXT NOT NULL,
+                    device TEXT NOT NULL,
+                    inode TEXT NOT NULL
+                );
+                PRAGMA user_version = 7;
+                COMMIT;
+                """
+            )
+        except BaseException:
+            connection.rollback()
+            raise
+
+    @staticmethod
+    def _migrate_to_snapshot_entries_v8(connection: sqlite3.Connection) -> None:
+        try:
+            connection.executescript(
+                """
+                BEGIN EXCLUSIVE;
+                CREATE TABLE snapshot_view_entries (
+                    snapshot_id TEXT NOT NULL
+                        REFERENCES immutable_snapshots(snapshot_id) ON DELETE CASCADE,
+                    path TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('directory', 'file')),
+                    device TEXT NOT NULL,
+                    inode TEXT NOT NULL,
+                    PRIMARY KEY(snapshot_id, path)
+                );
+                PRAGMA user_version = 8;
+                COMMIT;
+                """
+            )
+        except BaseException:
+            connection.rollback()
+            raise
+
+    @staticmethod
+    def _migrate_to_snapshot_storage_entries_v9(connection: sqlite3.Connection) -> None:
+        try:
+            connection.executescript(
+                """
+                BEGIN EXCLUSIVE;
+                CREATE TABLE snapshot_storage_entries (
+                    owner_type TEXT NOT NULL CHECK(owner_type IN ('upload', 'snapshot')),
+                    owner_id TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('directory', 'file')),
+                    device TEXT NOT NULL,
+                    inode TEXT NOT NULL,
+                    PRIMARY KEY(owner_type, owner_id, path)
+                );
+                PRAGMA user_version = 9;
                 COMMIT;
                 """
             )

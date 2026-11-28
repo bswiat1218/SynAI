@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fastapi.testclient import TestClient
 
 from synai.models import ModelInfo
 from synai.providers.base import ProviderError
-from synai.web.app import create_app
+from synai.web.app import WebServices, create_app
 from synai.web.config import WebConfig, WorkspaceMountConfig
 from synai.web.database import MetadataDatabase
 
@@ -90,6 +93,96 @@ class WebFoundationTests(unittest.TestCase):
         with TestClient(app):
             self.assertFalse(provider.closed)
         self.assertTrue(provider.closed)
+
+    def test_shutdown_waits_for_snapshot_cleanup_before_releasing_ownership(self) -> None:
+        async def exercise() -> None:
+            started, release = threading.Event(), threading.Event()
+            ownership = mock.Mock()
+            services = WebServices(
+                self.config, FakeProvider(), MetadataDatabase(self.data_root), ownership,
+            )
+            services.snapshots = mock.Mock()
+
+            def cleanup() -> None:
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("Snapshot cleanup was not released")
+
+            services.snapshots.cleanup.side_effect = cleanup
+            actual_sleep = asyncio.sleep
+
+            async def fast_sleep(seconds: float) -> None:
+                await actual_sleep(0 if seconds == 60 else seconds)
+
+            with mock.patch("synai.web.app.asyncio.sleep", side_effect=fast_sleep):
+                services.snapshot_cleanup_task = asyncio.create_task(services._snapshot_cleanup_loop())
+                closing = None
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                    closing = asyncio.create_task(services.close())
+                    await actual_sleep(0.05)
+                    self.assertFalse(closing.done())
+                    ownership.release.assert_not_called()
+                    release.set()
+                    await asyncio.wait_for(closing, timeout=2)
+                    ownership.release.assert_called_once()
+                finally:
+                    release.set()
+                    if closing is not None and not closing.done():
+                        await asyncio.wait_for(closing, timeout=2)
+
+        asyncio.run(exercise())
+
+    def test_repeated_shutdown_cancellation_waits_for_physical_cleanup(self) -> None:
+        async def exercise() -> None:
+            started, release = threading.Event(), threading.Event()
+            ownership = mock.Mock()
+            services = WebServices(
+                self.config, FakeProvider(), MetadataDatabase(self.data_root), ownership,
+            )
+            services.snapshots = mock.Mock()
+
+            def cleanup() -> None:
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("Snapshot cleanup was not released")
+                raise OSError("injected cleanup failure")
+
+            services.snapshots.cleanup.side_effect = cleanup
+            actual_sleep = asyncio.sleep
+
+            async def fast_sleep(seconds: float) -> None:
+                await actual_sleep(0 if seconds == 60 else seconds)
+
+            with mock.patch("synai.web.app.asyncio.sleep", side_effect=fast_sleep):
+                services.snapshot_cleanup_task = asyncio.create_task(services._snapshot_cleanup_loop())
+                closing = None
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                    closing = asyncio.create_task(services.close())
+                    await actual_sleep(0.05)
+                    services.snapshot_cleanup_task.cancel()
+                    closing.cancel()
+                    await actual_sleep(0.05)
+                    closing.cancel()
+                    await actual_sleep(0.05)
+                    self.assertFalse(closing.done())
+                    ownership.release.assert_not_called()
+                    with self.assertLogs("synai.web.app", level="ERROR") as logs:
+                        release.set()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await asyncio.wait_for(closing, timeout=2)
+                    self.assertIn("injected cleanup failure", "\n".join(logs.output))
+                    ownership.release.assert_called_once()
+                finally:
+                    release.set()
+                    if closing is not None and not closing.done():
+                        try:
+                            await asyncio.wait_for(closing, timeout=2)
+                        except asyncio.CancelledError:
+                            pass
+
+        asyncio.run(exercise())
 
     def test_login_failure_rate_limit_and_secret_redaction(self) -> None:
         failed = self.login("wrong password must not be reflected")

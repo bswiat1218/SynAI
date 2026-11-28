@@ -730,3 +730,113 @@ that code. The resulting union is **865 run, 861 passed and four opt-in
 skips**; the Python 3.12 Core results overlap this union. Two initial
 Core/group commands placed `env -u` options after assignments and exited 127
 before running tests; the correctly ordered commands above passed.
+
+### Interrupted snapshot-recovery continuation — 2026-11-28
+
+The starting commit was `cf7e809`; the interrupted worktree was preserved.
+The prior handoff reported an initially misplaced migration assertion and
+passing eight-, 12-, eight- and 64-test selections, but their exact commands
+and complete outputs could not be independently retrieved: the command sandbox
+denied access to the prior session checkpoint. They are not counted as new
+evidence below.
+
+The continuation added v7-v9 metadata migrations, process-coordinated view
+publication/expiry and upload admission, and durable root/descendant
+ownership for new views, uploads and committed objects. Recovery adopts only
+a complete verified view,
+resumes exact-owned cleanup, or logs and retains ambiguous data. Unknown
+upload/commit directories block new storage admission; known quarantined
+uploads/objects keep their logical reservations. Legacy entries are not
+silently adopted. Atomic publication uses the existing Linux libc/kernel
+`renameat2(RENAME_NOREPLACE)` facility and refuses to publish if it is
+unavailable; no new compiled component or host provisioning was added.
+Cancellation while waiting for the lifecycle lock and repeated shutdown
+cancellation while a cleanup thread is active are tested; the thread is
+physically joined before ownership is released.
+
+The following are **all test invocations in this continuation**, including
+failed reproductions. In the first table, prepend the exact prefix
+`env -u TMPDIR PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -B -m unittest -v`;
+expand each `D.name` argument to
+`tests.test_web_distributed.DistributedFoundationTests.test_name` and each
+`F.name` argument to `tests.test_web_foundation.WebFoundationTests.test_name`.
+Comma-separated arguments were passed separately, in the order shown.
+Columns are exit code, tests run, failures, errors and skips.
+
+| Arguments after prefix | Exit / run / fail / error / skip |
+| --- | --- |
+| `D.snapshot_commit_preserves_unknown_upload_entries`, `D.snapshot_commit_preserves_unowned_destination`, `D.snapshot_upload_integrity_privacy_and_index_adapter`, `D.interrupted_upload_restart_concurrent_commit_and_referenced_retention` | 0 / 4 / 0 / 0 / 0 |
+| `D.snapshot_commit_preserves_data_when_commit_result_is_uncertain` | 1 / 1 / 0 / 1 / 0 |
+| `D.snapshot_commit_preserves_data_when_commit_result_is_uncertain`, `D.snapshot_commit_preserves_unowned_destination` | 0 / 2 / 0 / 0 / 0 |
+| `D.source_view_recovery_does_not_publish_after_deadline`, `D.source_view_lock_wait_can_be_cancelled`, `D.expiry_preserves_replaced_expected_view_file`, `D.uncommitted_chunk_quarantine_allows_unrelated_uploads`, `D.unowned_legacy_view_does_not_block_restart` | 1 / 5 / 3 / 2 / 0 |
+| `D.expiry_preserves_replaced_expected_view_file`, `D.unowned_legacy_view_does_not_block_restart` | 1 / 2 / 0 / 2 / 0 |
+| `D.expiry_preserves_replaced_expected_view_file` | 1 / 1 / 1 / 0 / 0 |
+| `F.shutdown_waits_for_snapshot_cleanup_before_releasing_ownership` | 1 / 1 / 1 / 0 / 0 |
+| `D.source_view_lock_wait_can_be_cancelled`, `D.source_view_publication_serializes_expiry_across_processes`, `F.shutdown_waits_for_snapshot_cleanup_before_releasing_ownership` | 0 / 3 / 0 / 0 / 0 |
+| `D.source_view_recovery_does_not_publish_after_deadline`, `D.expiry_preserves_replaced_expected_view_file`, `D.uncommitted_chunk_quarantine_allows_unrelated_uploads`, `D.unowned_legacy_view_does_not_block_restart`, `D.source_view_crash_recovery_removes_only_journaled_staging`, `D.source_view_cancellation_releases_owned_staging`, `D.snapshot_staging_schema_upgrade_preserves_existing_snapshots`, `D.snapshot_entry_schema_upgrade_preserves_v7_view_records` | 1 / 8 / 1 / 0 / 0 |
+| `D.source_view_recovery_does_not_publish_after_deadline`, `D.source_view_crash_recovery_removes_only_journaled_staging`, `D.snapshot_open_rejects_view_replaced_after_verification`, `D.snapshot_staging_schema_upgrade_preserves_existing_snapshots`, `D.snapshot_entry_schema_upgrade_preserves_v7_view_records` | 0 / 5 / 0 / 0 / 0 |
+| `D.source_view_preserved_when_publication_commit_is_uncertain`, `D.view_and_snapshot_directories_are_synced_bottom_up`, `D.source_view_recovery_preserves_replaced_expected_staging_file`, `D.expiry_preserves_replaced_expected_view_file` | 1 / 4 / 1 / 0 / 0 |
+| `D.source_view_recovery_preserves_replaced_expected_staging_file` | 0 / 1 / 0 / 0 / 0 |
+| `tests.test_web_distributed`, `tests.test_web_foundation` | 0 / 81 / 0 / 0 / 0 |
+| `D.upload_begin_preserves_existing_directory_on_collision`, `D.snapshot_commit_preserves_replaced_expected_upload_file`, `D.expiry_preserves_replaced_expected_snapshot_object` | 1 / 3 / 2 / 1 / 0 |
+| `D.upload_begin_preserves_existing_directory_on_collision`, `D.snapshot_commit_preserves_replaced_expected_upload_file`, `D.expiry_preserves_replaced_expected_snapshot_object`, `D.snapshot_upload_integrity_privacy_and_index_adapter`, `D.interrupted_upload_restart_concurrent_commit_and_referenced_retention` | 0 / 5 / 0 / 0 / 0 |
+| `D.interrupted_snapshot_commit_quarantines_unowned_staging`, `D.quarantined_uploads_remain_reserved_for_capacity` | 1 / 2 / 2 / 0 / 0 |
+| `D.interrupted_snapshot_commit_quarantines_unowned_staging`, `D.quarantined_uploads_remain_reserved_for_capacity`, `D.snapshot_commit_preserves_unowned_destination`, `D.upload_begin_preserves_existing_directory_on_collision`, `D.snapshot_commit_preserves_data_when_commit_result_is_uncertain`, `D.snapshot_storage_schema_upgrade_preserves_v8_entries` | 0 / 6 / 0 / 0 / 0 |
+| `D.upload_begin_preserves_data_when_commit_result_is_uncertain`, `D.expiry_resumes_owned_cleanup_after_process_death`, `D.source_view_lock_wait_can_be_cancelled` | 0 / 3 / 0 / 0 / 0 |
+| `D.source_view_publication_preserves_racing_empty_destination` | 1 / 1 / 1 / 0 / 0 |
+| `D.source_view_publication_preserves_racing_empty_destination`, `D.snapshot_commit_preserves_racing_empty_destination`, `D.snapshot_publication_fails_closed_when_no_replace_is_unavailable`, `D.source_view_crash_recovery_removes_only_journaled_staging`, `D.snapshot_upload_integrity_privacy_and_index_adapter` | 0 / 5 / 0 / 0 / 0 |
+| `D.source_view_not_published_if_deadline_passes_during_commit` | 1 / 1 / 1 / 0 / 0 |
+| `D.source_view_not_published_if_deadline_passes_during_commit`, `D.source_view_recovery_does_not_publish_after_deadline`, `D.source_view_expiry_during_materialization_cleans_staging`, `D.source_view_publication_serializes_expiry_across_processes`, `D.source_view_preserved_when_publication_commit_is_uncertain` | 0 / 5 / 0 / 0 / 0 |
+| `D.view_and_snapshot_directories_are_synced_bottom_up`, `D.view_sealing_does_not_follow_replaced_directory`, `D.snapshot_upload_integrity_privacy_and_index_adapter`, `D.source_view_crash_recovery_removes_only_journaled_staging`, `D.missing_owned_upload_file_is_not_recreated` | 0 / 5 / 0 / 0 / 0 |
+| `D.snapshot_view_recovers_at_maximum_file_count` | 0 / 1 / 0 / 0 / 0 |
+| `D.v7_interrupted_staging_without_entry_records_is_preserved`, `D.snapshot_staging_schema_upgrade_preserves_existing_snapshots`, `D.snapshot_entry_schema_upgrade_preserves_v7_view_records`, `D.snapshot_storage_schema_upgrade_preserves_v8_entries` | 0 / 4 / 0 / 0 / 0 |
+| `D.source_view_recovery_preserves_expired_active_task_snapshot` | 0 / 1 / 0 / 0 / 0 |
+| `D.concurrent_upload_admission_waits_for_staged_ownership` | 1 / 1 / 1 / 0 / 0 |
+| `D.concurrent_upload_admission_waits_for_staged_ownership`, `D.upload_begin_preserves_existing_directory_on_collision`, `D.upload_begin_preserves_data_when_commit_result_is_uncertain`, `D.interrupted_upload_restart_concurrent_commit_and_referenced_retention`, `D.snapshot_commit_preserves_data_when_commit_result_is_uncertain` | 0 / 5 / 0 / 0 / 0 |
+| `F.repeated_shutdown_cancellation_waits_for_physical_cleanup` | 1 / 1 / 1 / 0 / 0 |
+| `F.repeated_shutdown_cancellation_waits_for_physical_cleanup`, `F.shutdown_waits_for_snapshot_cleanup_before_releasing_ownership`, `F.shutdown_closes_provider`, `D.concurrent_upload_admission_waits_for_staged_ownership` | 0 / 4 / 0 / 0 / 0 |
+| `F.repeated_shutdown_cancellation_waits_for_physical_cleanup`, `F.shutdown_waits_for_snapshot_cleanup_before_releasing_ownership`, `F.shutdown_closes_provider` | 0 / 3 / 0 / 0 / 0; injected failure produced an asyncio shield diagnostic in the intermediate implementation |
+| `F.repeated_shutdown_cancellation_waits_for_physical_cleanup`, `F.shutdown_waits_for_snapshot_cleanup_before_releasing_ownership`, `F.shutdown_closes_provider`, `D.concurrent_upload_admission_waits_for_staged_ownership` | 0 / 4 / 0 / 0 / 0; physical join uses `asyncio.wait` |
+
+Two expiry reproductions initially used a timestamp before the fixture's
+actual retention deadline; they were corrected and rerun. One later staging
+test expected an empty file although its crash fixture had written one byte;
+the expectation was corrected and the same-content replacement test passed.
+The other failures above reproduced the named defects and were repaired.
+The 500-file boundary case took 0.873 seconds on this sandbox's temporary
+filesystem; it is not a home-host performance or hard-resource guarantee.
+
+Additional complete commands, not using the abbreviated prefix:
+
+| Command | Exit / run / fail / error / skip |
+| --- | --- |
+| `env -u TMPDIR PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -B -m unittest tests.test_web_distributed tests.test_web_foundation tests.test_repository_intelligence tests.test_context_engine tests.test_planner tests.test_client_agent` | 0 / 180 / 0 / 0 / 0 |
+| `env -u TMPDIR PYENV_VERSION=3.12.11 PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3.12 -B -m unittest tests.test_web_distributed tests.test_web_foundation tests.test_repository_intelligence tests.test_context_engine tests.test_planner tests.test_client_agent` | 0 / 180 / 0 / 0 / 0 |
+| `env -u TMPDIR -u SYNAI_RUN_CONTAINER_TESTS -u SYNAI_TEST_CONTAINER_IMAGE -u SYNAI_RUN_OLLAMA_SMOKE -u AGENT_CONTAINER_TESTS PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -B -m unittest discover -s tests -p 'test_web*.py'` | 0 / 110 / 0 / 0 / 3 |
+| `env -u TMPDIR -u SYNAI_RUN_CONTAINER_TESTS -u SYNAI_TEST_CONTAINER_IMAGE -u SYNAI_RUN_OLLAMA_SMOKE PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -B -m unittest -v tests.test_web_container_isolation tests.test_web_container_memory_identity tests.test_web_ollama_smoke` | 0 / 3 / 0 / 0 / 3 |
+| `env -u TMPDIR PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -B -m unittest tests.test_broker_authority` | 0 / 3 / 0 / 0 / 0 |
+| `env -u TMPDIR -u AGENT_CONTAINER_TESTS -u SYNAI_RUN_CONTAINER_TESTS -u SYNAI_TEST_CONTAINER_IMAGE -u SYNAI_RUN_OLLAMA_SMOKE PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -B -m unittest discover -s tests -p 'test_[!bq]*.py'` | 0 / 507 / 0 / 0 / 4 |
+| `env -u TMPDIR PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -B -m unittest -v tests.test_web_distributed.DistributedFoundationTests tests.test_web_foundation.WebFoundationTests -k snapshot -k source_view -k expiry -k schema -k upload -k quarantined -k shutdown` | 0 / 75 / 0 / 0 / 0 |
+| `env -u TMPDIR -u AGENT_CONTAINER_TESTS -u SYNAI_RUN_CONTAINER_TESTS -u SYNAI_TEST_CONTAINER_IMAGE -u SYNAI_RUN_OLLAMA_SMOKE PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -B -m unittest discover -s tests -p 'test_[!bq]*.py'` | 0 / 512 / 0 / 0 / 4; before upload-admission repair |
+| `env -u TMPDIR PYENV_VERSION=3.12.11 PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3.12 -B -m unittest tests.test_web_distributed tests.test_web_foundation tests.test_repository_intelligence tests.test_context_engine tests.test_planner tests.test_client_agent` | 0 / 191 / 0 / 0 / 0; before upload-admission repair |
+| `env -u TMPDIR PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -B -m unittest tests.test_web_distributed tests.test_web_foundation` | 0 / 98 / 0 / 0 / 0; before upload-admission repair |
+| `env -u TMPDIR PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -B -m unittest tests.test_web_distributed tests.test_web_foundation` | 0 / 99 / 0 / 0 / 0; before repeated-cancellation repair |
+| `env -u TMPDIR PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -B -m unittest tests.test_web_distributed tests.test_web_foundation` | **0 / 100 / 0 / 0 / 0**, final code |
+| `env -u TMPDIR PYENV_VERSION=3.12.11 PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3.12 -B -m unittest tests.test_web_distributed tests.test_web_foundation tests.test_repository_intelligence tests.test_context_engine tests.test_planner tests.test_client_agent` | **0 / 193 / 0 / 0 / 0**, final code |
+| `env -u TMPDIR -u AGENT_CONTAINER_TESTS -u SYNAI_RUN_CONTAINER_TESTS -u SYNAI_TEST_CONTAINER_IMAGE -u SYNAI_RUN_OLLAMA_SMOKE PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -B -m unittest discover -s tests -p 'test_[!bq]*.py'` | **0 / 514 / 0 / 0 / 4**, final code |
+
+The three web skips are the opt-in Core container, configured container-image
+identity and configured live-Ollama tests; the broader discovery additionally
+skips the opt-in Agent container fixture. Broker-prefixed and quota-prototype
+modules were excluded from that discovery, except the separately selected
+three Core-authority tests. The runs overlap and must not be added together.
+They include expected injected-error logging and a Python 3.14 SQLite fixture
+`ResourceWarning`; neither is live runtime evidence.
+`.venv/bin/python --version` reported 3.14.4, `pip check` reported no broken
+requirements, and `git diff --check` passed at the last pre-review checkpoint.
+
+A separate focused reviewer returned eight findings that informed these
+repairs, but its follow-up failed with a provider HTTP 422 refusal. Its
+independent model identity was not established and no fresh independent
+re-review of the final code is claimed. Local review also reproduced the
+upload-admission and repeated-shutdown-cancellation races shown above.

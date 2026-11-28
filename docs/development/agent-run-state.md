@@ -76,6 +76,67 @@
   worker/storage design before F-B; obtain read-only host inventory and exact
   authorization before any runtime acceptance. Do not activate F-B or a
   host sandbox.
+- Continuation at 2026-11-28T04:18Z, clean starting HEAD `cf7e809`: reproduced
+  expired-view publication and deletion of an unowned staging directory.
+  Added transactional publication/expiry coordination and fail-closed staging
+  conflict handling; four focused expiry, conflict, timed-expiry and separate
+  process serialization tests passed. A schema-backed staging ownership journal
+  and restart recovery are in progress. Logical view/staging accounting and
+  hard worker bounds remain open; no execution gate or host setting changed.
+  Next: finish and crash-test exact-owned staging recovery, then obtain a
+  focused security review.
+- Recovery continuation at 2026-11-28T06:12Z, HEAD `cf7e809`, with the
+  snapshot/database/app/tests worktree and this checkpoint modified. The
+  interrupted v7 migration assertion was fixed; crash, expiry and staging
+  conflict cases passed before subsequent changes. Four commit ownership/
+  concurrency checks passed after repairing collision and upload cleanup.
+  An injected post-commit exception then reproduced loss of a committed
+  object (one test, exit 1). A focused reviewer identified additional
+  descendant-ownership, quarantined-record availability, commit-crash,
+  expiry-recovery, lock cancellation, shutdown and directory-fsync risks.
+  Review was read-only; separate-model independence was not established.
+  Next: repair and test those directly coupled lifecycle defects, quarantine
+  uncertain ownership without blocking unrelated work, then revalidate and
+  record any remaining physical-accounting and same-UID limits. No host
+  actions or execution activation are authorized.
+- Recovery continuation at 2026-11-28T06:28Z, same HEAD, six modified files:
+  v7-v9 migrations preserve existing records; newly created view, upload and
+  snapshot entries have persisted identities and descriptor-relative cleanup.
+  Expired/unconfirmed entries are quarantined with warnings; unknown root
+  directories block new storage admission rather than permit uncharged crash
+  copies. Known quarantined bytes retain logical reservations. Cancellation
+  interrupts lock waiting, and shutdown waits for active cleanup. Injected
+  ambiguous commits preserve data; process-death tests recover owned cleanup.
+  Before the latest two tests, six focused integration modules ran **180
+  passed** on Python 3.14 and 3.12; all web modules ran **110**, with **3
+  opt-in skips**. Focused new cases subsequently passed. A reviewer follow-up
+  is in progress. Next: incorporate its findings, rerun final-code focused
+  and relevant regression suites, update the verification report and commit.
+  No live sandbox, power-loss, physical quota or hostile-same-UID acceptance
+  has been established.
+- Recovery continuation at 2026-11-28T06:45Z, HEAD `cf7e809`, nine modified
+  files: local review reproduced a cross-process upload-admission race and
+  premature ownership release under repeated shutdown cancellation. Both
+  repairs pass targeted tests; the second logs an injected cleanup failure
+  and propagates cancellation only after physical completion. A reviewer
+  returned the eight earlier findings but its follow-up failed with a
+  provider HTTP 422 refusal, so no fresh independent re-review is claimed.
+  Next: finish local diff review, rerun final-code focused and Core/integration
+  suites, record results and commit. The sandbox denied the earlier session
+  checkpoint; recovering its detailed commands requires policy access.
+- Final-code verification: Python 3.14 snapshot/distributed and web-foundation
+  modules ran **100**, all passed; Core/general discovery ran **514**, with
+  four opt-in container/Ollama skips. Python 3.12 snapshot and related
+  integration modules ran **193**, all passed. Commands, exit codes, prior
+  reproductions and review limitations are in the
+  [verification report](phase-13-verification.md#interrupted-snapshot-recovery-continuation--2026-11-28).
+  Local diff review completed; the fresh independent re-review remains
+  incomplete. Next: check the final diff and create the requested local
+  commit, without pushing. The exact runtime blockers remain: unjournaled
+  snapshot-commit orphans require operator review; view/staging bytes and
+  inodes lack complete physical accounting; the index worker lacks hard
+  cancellation/resource bounds; and the actual host sandbox, protected owner,
+  containment, recovery and power-loss boundaries remain unaccepted.
 
 - Updated UTC: 2026-11-28 (owner IPC/supervisor continuation; earlier update 00:47Z,
   session started 2026-11-27 23:56 UTC).

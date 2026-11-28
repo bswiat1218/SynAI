@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import errno
 import hashlib
 import json
+import multiprocessing
 import os
 import secrets
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -49,6 +53,88 @@ CAPABILITIES = {
     "architecture": "x86_64",
     "features": ["snapshot-v1"],
 }
+
+
+def _expire_in_process(data_root, now, started, finished, result) -> None:
+    database = MetadataDatabase(Path(data_root))
+    store = SnapshotStore(database, DistributedRegistry(database))
+    try:
+        started.set()
+        result.send(("ok", store.expire(now)))
+    except Exception as exc:
+        result.send(("error", type(exc).__name__, str(exc)))
+    finally:
+        finished.set()
+        result.close()
+
+
+def _begin_upload_in_process(
+    data_root, principal, project_id, binding_id, manifest, now, started, finished, result,
+) -> None:
+    database = MetadataDatabase(Path(data_root))
+    store = SnapshotStore(database, DistributedRegistry(database))
+    try:
+        started.set()
+        upload = store.begin(
+            principal, project_id, binding_id, manifest,
+            idempotency_key="concurrent-upload-key-02", now=now,
+        )
+        result.send(("ok", upload["upload_id"]))
+    except Exception as exc:
+        result.send(("error", type(exc).__name__, str(exc)))
+    finally:
+        finished.set()
+        result.close()
+
+
+def _crash_view_in_process(data_root, project_id, snapshot_id, boundary) -> None:
+    database = MetadataDatabase(Path(data_root))
+    store = SnapshotStore(database, DistributedRegistry(database))
+    if boundary == "writing":
+        def crash_write(descriptor, data):
+            os.write(descriptor, data[:1])
+            os.fsync(descriptor)
+            os._exit(71)
+
+        store._write_all = crash_write
+    elif boundary == "renamed":
+        def crash_after_rename(path):
+            if path == store.views:
+                os._exit(72)
+
+        store._fsync_directory = crash_after_rename
+    store.open_source(project_id, snapshot_id)
+    os._exit(70)
+
+
+def _crash_commit_in_process(data_root, principal, upload_id) -> None:
+    database = MetadataDatabase(Path(data_root))
+    store = SnapshotStore(database, DistributedRegistry(database))
+    fsync_directory = store._fsync_directory
+
+    def crash_after_rename(path):
+        if path == store.snapshots:
+            os._exit(73)
+        fsync_directory(path)
+
+    store._fsync_directory = crash_after_rename
+    store.commit(principal, upload_id)
+    os._exit(70)
+
+
+def _crash_expiry_in_process(data_root, target_name) -> None:
+    database = MetadataDatabase(Path(data_root))
+    store = SnapshotStore(database, DistributedRegistry(database))
+    unlink = os.unlink
+
+    def crash_after_unlink(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        if path == target_name:
+            os._exit(74)
+
+    os.unlink = crash_after_unlink
+    store.expire()
+    os._exit(70)
 
 
 class _Provider:
@@ -472,6 +558,1274 @@ class DistributedFoundationTests(unittest.TestCase):
         with self.assertRaises(DistributedError) as expired:
             persisted_store.snapshot_status(str(self.project.project_id), snapshot_id, now=now + 31 * 86400)
         self.assertEqual(expired.exception.code, "snapshot_expired")
+
+    def test_source_view_is_not_published_after_snapshot_expires(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        now = int(time.time())
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                (now + 60, snapshot_id),
+            )
+        other_store = SnapshotStore(self.database, self.registry)
+        materialize = self.snapshots._materialize_view
+
+        def expire_before_publication(*args, **kwargs):
+            other_store.expire(now + 61)
+            return materialize(*args, **kwargs)
+
+        with mock.patch.object(
+            self.snapshots, "_materialize_view", side_effect=expire_before_publication,
+        ):
+            with self.assertRaises(DistributedError) as expired:
+                self.snapshots.open_source(str(self.project.project_id), snapshot_id, now=now)
+        self.assertEqual(expired.exception.code, "snapshot_expired")
+        self.assertFalse(view.exists())
+        self.assertFalse((self.snapshots.views / f".{snapshot_id}.tmp").exists())
+
+    def test_source_view_staging_conflict_preserves_existing_data(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        adapter.close()
+        self.snapshots._remove_tree(adapter.root)
+        staging = self.snapshots.views / f".{snapshot_id}.tmp"
+        staging.mkdir(mode=0o700)
+        (staging / "src").mkdir(mode=0o700)
+        existing = staging / "src" / "safe.py"
+        existing.write_bytes(b"do not delete")
+
+        with self.assertRaises(DistributedError) as conflict:
+            self.snapshots.open_source(str(self.project.project_id), snapshot_id)
+        self.assertEqual(conflict.exception.code, "snapshot_view_recovery_required")
+        self.assertTrue(existing.exists())
+        self.assertEqual(existing.read_bytes(), b"do not delete")
+
+    def test_source_view_publication_preserves_racing_empty_destination(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        publish = self.snapshots._publish_directory
+        created: list[tuple[int, int]] = []
+
+        def collide(source, destination, *, view):
+            destination.mkdir(mode=0o700)
+            info = destination.lstat()
+            created.append((info.st_dev, info.st_ino))
+            publish(source, destination, view=view)
+
+        with mock.patch.object(self.snapshots, "_publish_directory", side_effect=collide):
+            with self.assertRaises(DistributedError):
+                self.snapshots.open_source(str(self.project.project_id), snapshot_id)
+        info = view.lstat()
+        self.assertEqual((info.st_dev, info.st_ino), created[0])
+
+    def test_snapshot_publication_fails_closed_when_no_replace_is_unavailable(self) -> None:
+        source = self.snapshots.views / ".stage"
+        destination = self.snapshots.views / "destination"
+        source.mkdir(mode=0o700)
+        library = mock.Mock()
+        library.renameat2.return_value = -1
+        with (
+            mock.patch("synai.web.snapshots.ctypes.CDLL", return_value=library),
+            mock.patch("synai.web.snapshots.ctypes.get_errno", return_value=errno.ENOSYS),
+        ):
+            with self.assertRaises(DistributedError) as unavailable:
+                self.snapshots._publish_directory(source, destination, view=True)
+        self.assertEqual(unavailable.exception.code, "snapshot_publication_unavailable")
+        self.assertTrue(source.exists())
+        self.assertFalse(destination.exists())
+
+    def test_source_view_expiry_during_materialization_cleans_staging(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        now = int(time.time())
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                (now + 60, snapshot_id),
+            )
+        clock = now
+        write = self.snapshots._write_all
+
+        def write_and_expire(descriptor, data):
+            nonlocal clock
+            write(descriptor, data)
+            clock = now + 61
+
+        with (
+            mock.patch("synai.web.snapshots.time.time", side_effect=lambda: clock),
+            mock.patch.object(self.snapshots, "_write_all", side_effect=write_and_expire),
+        ):
+            with self.assertRaises(DistributedError) as expired:
+                self.snapshots.open_source(str(self.project.project_id), snapshot_id, now=now)
+        self.assertEqual(expired.exception.code, "snapshot_expired")
+        self.assertFalse(view.exists())
+        self.assertFalse((self.snapshots.views / f".{snapshot_id}.tmp").exists())
+
+    def test_source_view_publication_serializes_expiry_across_processes(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        now = int(time.time())
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                (now + 60, snapshot_id),
+            )
+        context = multiprocessing.get_context("spawn")
+        started, finished = context.Event(), context.Event()
+        receiver, sender = context.Pipe(duplex=False)
+        process = context.Process(
+            target=_expire_in_process,
+            args=(str(self.database.storage.root), now + 61, started, finished, sender),
+        )
+        writing, release = threading.Event(), threading.Event()
+        write = self.snapshots._write_all
+
+        def pause_write(descriptor, data):
+            writing.set()
+            if not release.wait(5):
+                raise TimeoutError("Source view write was not released")
+            write(descriptor, data)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                with mock.patch.object(self.snapshots, "_write_all", side_effect=pause_write):
+                    opening = executor.submit(
+                        self.snapshots.open_source, str(self.project.project_id), snapshot_id,
+                    )
+                    self.assertTrue(writing.wait(5))
+                    process.start()
+                    sender.close()
+                    self.assertTrue(started.wait(5))
+                    self.assertFalse(finished.wait(0.2))
+                    release.set()
+                    try:
+                        source = opening.result(timeout=5)
+                    except DistributedError as exc:
+                        self.assertIn(exc.code, {"snapshot_expired", "snapshot_integrity_error"})
+                    else:
+                        source.close()
+                self.assertTrue(receiver.poll(5))
+                self.assertEqual(receiver.recv()[0], "ok")
+                process.join(5)
+                self.assertEqual(process.exitcode, 0)
+                self.assertFalse(view.exists())
+            finally:
+                release.set()
+                if process.is_alive():
+                    process.terminate()
+                    process.join(5)
+                receiver.close()
+
+    def test_source_view_crash_recovery_removes_only_journaled_staging(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        for boundary, exit_code in (("writing", 71), ("renamed", 72)):
+            with self.subTest(boundary=boundary):
+                adapter = self.open_test_snapshot(b"pass")
+                snapshot_id = str(adapter.status["snapshot_id"])
+                view = adapter.root
+                adapter.close()
+                self.snapshots._remove_tree(view)
+                unrelated = self.snapshots.views / f"unrelated-{boundary}"
+                unrelated.write_bytes(b"preserve")
+                process = context.Process(
+                    target=_crash_view_in_process,
+                    args=(str(self.database.storage.root), str(self.project.project_id), snapshot_id, boundary),
+                )
+                try:
+                    process.start()
+                    process.join(10)
+                    self.assertEqual(process.exitcode, exit_code)
+                finally:
+                    if process.is_alive():
+                        process.terminate()
+                        process.join(5)
+                with self.database.connect() as connection:
+                    row = connection.execute(
+                        "SELECT token FROM snapshot_view_staging WHERE snapshot_id = ?",
+                        (snapshot_id,),
+                    ).fetchone()
+                self.assertIsNotNone(row)
+                staging = self.snapshots.views / f".{snapshot_id}.{row['token']}.tmp"
+                self.assertEqual(staging.exists(), boundary == "writing")
+                self.assertEqual(view.exists(), boundary == "renamed")
+
+                restarted = SnapshotStore(self.database, self.registry)
+                restarted.initialize()
+                self.assertFalse(staging.exists())
+                self.assertEqual(unrelated.read_bytes(), b"preserve")
+                with self.database.connect() as connection:
+                    self.assertIsNone(connection.execute(
+                        "SELECT token FROM snapshot_view_staging WHERE snapshot_id = ?",
+                        (snapshot_id,),
+                    ).fetchone())
+                with restarted.open_source(str(self.project.project_id), snapshot_id) as recovered:
+                    self.assertEqual(recovered.index.read_source("src/safe.py").text, "pass")
+
+    def test_source_view_recovery_preserves_replaced_staging(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        process = multiprocessing.get_context("spawn").Process(
+            target=_crash_view_in_process,
+            args=(str(self.database.storage.root), str(self.project.project_id), snapshot_id, "writing"),
+        )
+        try:
+            process.start()
+            process.join(10)
+            self.assertEqual(process.exitcode, 71)
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT token FROM snapshot_view_staging WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        staging = self.snapshots.views / f".{snapshot_id}.{row['token']}.tmp"
+        original = self.snapshots.views / f"preserved-{snapshot_id}"
+        staging.rename(original)
+        staging.mkdir(mode=0o700)
+        sentinel = staging / "unowned.txt"
+        sentinel.write_bytes(b"preserve")
+
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            self.snapshots.cleanup()
+        self.assertIn("snapshot_view_recovery_required", "\n".join(logs.output))
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
+        self.assertTrue(original.exists())
+
+    def test_source_view_recovery_preserves_unknown_staging_entries(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        process = multiprocessing.get_context("spawn").Process(
+            target=_crash_view_in_process,
+            args=(str(self.database.storage.root), str(self.project.project_id), snapshot_id, "writing"),
+        )
+        try:
+            process.start()
+            process.join(10)
+            self.assertEqual(process.exitcode, 71)
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT token FROM snapshot_view_staging WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        staging = self.snapshots.views / f".{snapshot_id}.{row['token']}.tmp"
+        sentinel = staging / "unowned.txt"
+        sentinel.write_bytes(b"preserve")
+
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            self.snapshots.cleanup()
+        self.assertIn("snapshot_view_recovery_required", "\n".join(logs.output))
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
+
+    def test_source_view_recovery_does_not_publish_after_deadline(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        digest = str(adapter.status["manifest_digest"])
+        view = adapter.root
+        adapter.close()
+        info = view.lstat()
+        now = int(time.time())
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                (now + 1, snapshot_id),
+            )
+            connection.execute("DELETE FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,))
+            connection.execute(
+                "INSERT INTO snapshot_view_staging "
+                "(snapshot_id, token, manifest_digest, staging_device, staging_inode) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (snapshot_id, "a" * 32, digest, str(info.st_dev), str(info.st_ino)),
+            )
+        with mock.patch("synai.web.snapshots.time.time", return_value=now + 2):
+            with self.assertRaises(DistributedError) as expired:
+                self.snapshots.open_source(str(self.project.project_id), snapshot_id, now=now)
+        self.assertEqual(expired.exception.code, "snapshot_expired")
+        self.assertFalse(view.exists())
+        with self.database.connect() as connection:
+            self.assertIsNone(connection.execute(
+                "SELECT 1 FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchone())
+
+    def test_source_view_recovery_preserves_expired_active_task_snapshot(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        contract = self.registry.create_disabled_task_contract(
+            str(self.project.project_id), snapshot_id, ("repository-index",),
+        )
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = 0 WHERE snapshot_id = ?", (snapshot_id,),
+            )
+            connection.execute(
+                "UPDATE distributed_tasks SET state = 'claimed', execution_target = ?, "
+                "execution_claim = ?, fencing_generation = 4 WHERE task_id = ?",
+                ("test-target", "test-claim", str(contract.task_id)),
+            )
+        process = multiprocessing.get_context("spawn").Process(
+            target=_crash_view_in_process,
+            args=(str(self.database.storage.root), str(self.project.project_id), snapshot_id, "renamed"),
+        )
+        try:
+            process.start()
+            process.join(10)
+            self.assertEqual(process.exitcode, 72)
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+        restarted = SnapshotStore(self.database, self.registry)
+        restarted.initialize()
+        with restarted.open_source(str(self.project.project_id), snapshot_id) as recovered:
+            self.assertEqual(recovered.index.read_source("src/safe.py").text, "pass")
+        with self.database.connect() as connection:
+            self.assertIsNone(connection.execute(
+                "SELECT 1 FROM snapshot_view_staging WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchone())
+
+    def test_source_view_preserved_when_publication_commit_is_uncertain(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        original_connect = self.database.connect
+
+        @contextlib.contextmanager
+        def uncertain_connect():
+            with original_connect() as connection:
+                class ConnectionProxy:
+                    def __getattr__(self, name):
+                        return getattr(connection, name)
+
+                    def commit(self):
+                        connection.commit()
+                        if view.exists() and connection.execute(
+                            "SELECT 1 FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,),
+                        ).fetchone() and not connection.execute(
+                            "SELECT 1 FROM snapshot_view_staging WHERE snapshot_id = ?", (snapshot_id,),
+                        ).fetchone():
+                            raise sqlite3.OperationalError("injected post-commit uncertainty")
+
+                yield ConnectionProxy()
+
+        with mock.patch.object(self.database, "connect", side_effect=uncertain_connect):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.snapshots.open_source(str(self.project.project_id), snapshot_id)
+        self.assertEqual((view / "src" / "safe.py").read_bytes(), b"pass")
+        with self.snapshots.open_source(str(self.project.project_id), snapshot_id) as recovered:
+            self.assertEqual(recovered.index.read_source("src/safe.py").text, "pass")
+
+    def test_source_view_not_published_if_deadline_passes_during_commit(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        now = int(time.time())
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                (now + 1, snapshot_id),
+            )
+        clock = now
+        original_connect = self.database.connect
+
+        @contextlib.contextmanager
+        def delayed_commit():
+            with original_connect() as connection:
+                class ConnectionProxy:
+                    def __getattr__(self, name):
+                        return getattr(connection, name)
+
+                    def commit(self):
+                        nonlocal clock
+                        connection.commit()
+                        if view.exists() and connection.execute(
+                            "SELECT 1 FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,),
+                        ).fetchone() and not connection.execute(
+                            "SELECT 1 FROM snapshot_view_staging WHERE snapshot_id = ?", (snapshot_id,),
+                        ).fetchone():
+                            clock = now + 2
+
+                yield ConnectionProxy()
+
+        with (
+            mock.patch.object(self.database, "connect", side_effect=delayed_commit),
+            mock.patch("synai.web.snapshots.time.time", side_effect=lambda: clock),
+        ):
+            with self.assertRaises(DistributedError) as expired:
+                self.snapshots.open_source(str(self.project.project_id), snapshot_id, now=now)
+        self.assertEqual(expired.exception.code, "snapshot_expired")
+        self.assertFalse(view.exists())
+        with self.database.connect() as connection:
+            self.assertIsNone(connection.execute(
+                "SELECT 1 FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchone())
+
+    def test_view_and_snapshot_directories_are_synced_bottom_up(self) -> None:
+        synced: list[tuple[int, int]] = []
+        fsync = os.fsync
+
+        def capture(descriptor):
+            info = os.fstat(descriptor)
+            if stat.S_ISDIR(info.st_mode):
+                synced.append((info.st_dev, info.st_ino))
+            fsync(descriptor)
+
+        with mock.patch("synai.web.snapshots.os.fsync", side_effect=capture):
+            adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        adapter.close()
+        with self.database.connect() as connection:
+            view_root = connection.execute(
+                "SELECT device, inode FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchone()
+            view_child = connection.execute(
+                "SELECT device, inode FROM snapshot_view_entries "
+                "WHERE snapshot_id = ? AND path = 'src'", (snapshot_id,),
+            ).fetchone()
+            snapshot_rows = {
+                row["path"]: row for row in connection.execute(
+                    "SELECT path, device, inode FROM snapshot_storage_entries "
+                    "WHERE owner_type = 'snapshot' AND owner_id = ?", (snapshot_id,),
+                )
+            }
+
+        def position(row):
+            return synced.index((int(row["device"]), int(row["inode"])))
+
+        self.assertLess(position(view_child), position(view_root))
+        self.assertLess(position(snapshot_rows["objects"]), position(snapshot_rows[""]))
+
+    def test_snapshot_view_recovers_at_maximum_file_count(self) -> None:
+        digest = hashlib.sha256(b"").hexdigest()
+        manifest = [
+            {"path": f"src/{index:04d}.txt", "file_type": "regular", "size_bytes": 0, "sha256": digest}
+            for index in range(self.snapshots.limits.max_files)
+        ]
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id), manifest,
+        )
+        snapshot = self.snapshots.commit(self.principal, str(upload["upload_id"]))
+        snapshot_id = str(snapshot["snapshot_id"])
+        with self.snapshots.open_source(str(self.project.project_id), snapshot_id) as source:
+            self.assertEqual(source.index.read_file_bytes("src/0499.txt"), b"")
+        with self.database.connect() as connection:
+            count = connection.execute(
+                "SELECT count(*) FROM snapshot_view_entries WHERE snapshot_id = ? AND kind = 'file'",
+                (snapshot_id,),
+            ).fetchone()[0]
+            self.assertEqual(count, self.snapshots.limits.max_files)
+        restarted = SnapshotStore(self.database, self.registry)
+        restarted.initialize()
+        with restarted.open_source(str(self.project.project_id), snapshot_id) as recovered:
+            self.assertEqual(recovered.index.read_file_bytes("src/0499.txt"), b"")
+
+    def test_view_sealing_does_not_follow_replaced_directory(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        outside = self.root / "outside"
+        outside.mkdir(mode=0o700)
+        sentinel = outside / "sentinel"
+        sentinel.write_bytes(b"preserve")
+        verify = self.snapshots._verify_source_view
+
+        def replace_after_verification(root, manifest, cancellation=None):
+            result = verify(root, manifest, cancellation)
+            if root.name.startswith("."):
+                directory = root / "src"
+                directory.rename(self.root / "saved-view-directory")
+                directory.symlink_to(outside, target_is_directory=True)
+            return result
+
+        with mock.patch.object(
+            self.snapshots, "_verify_source_view", side_effect=replace_after_verification,
+        ):
+            with self.assertRaises(DistributedError):
+                self.snapshots.open_source(str(self.project.project_id), snapshot_id)
+        self.assertFalse(view.exists())
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o700)
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
+
+    def test_source_view_recovery_preserves_replaced_expected_staging_file(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        process = multiprocessing.get_context("spawn").Process(
+            target=_crash_view_in_process,
+            args=(str(self.database.storage.root), str(self.project.project_id), snapshot_id, "writing"),
+        )
+        try:
+            process.start()
+            process.join(10)
+            self.assertEqual(process.exitcode, 71)
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+        with self.database.connect() as connection:
+            token = connection.execute(
+                "SELECT token FROM snapshot_view_staging WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchone()["token"]
+        staging = self.snapshots.views / f".{snapshot_id}.{token}.tmp"
+        source = staging / "src" / "safe.py"
+        original = self.root / "original-staging-source.py"
+        source.rename(original)
+        source.write_bytes(b"p")
+        source.chmod(0o600)
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            self.snapshots.cleanup()
+        self.assertIn("snapshot_view_recovery_required", "\n".join(logs.output))
+        self.assertEqual(source.read_bytes(), b"p")
+        self.assertEqual(original.read_bytes(), b"p")
+
+    def test_source_view_lock_wait_can_be_cancelled(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        other = SnapshotStore(self.database, self.registry)
+        for store in (self.snapshots, other):
+            with self.subTest(same_store=store is self.snapshots):
+                entered, cancelled = threading.Event(), threading.Event()
+                acquire = store._view_lifecycle_lock
+
+                def announced(*args, **kwargs):
+                    entered.set()
+                    return acquire(*args, **kwargs)
+
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    with self.snapshots._view_lifecycle_lock(), mock.patch.object(
+                        store, "_view_lifecycle_lock", side_effect=announced,
+                    ):
+                        opening = executor.submit(
+                            store.open_source, str(self.project.project_id), snapshot_id,
+                            cancellation=cancelled,
+                        )
+                        self.assertTrue(entered.wait(2))
+                        cancelled.set()
+                        with self.assertRaises(InterruptedError):
+                            opening.result(timeout=1)
+
+    def test_expiry_preserves_replaced_expected_view_file(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        view = adapter.root
+        adapter.close()
+        source = view / "src" / "safe.py"
+        source.parent.chmod(0o700)
+        original = self.root / "original-source.py"
+        source.rename(original)
+        source.write_bytes(b"pass")
+        source.chmod(0o600)
+        with self.assertLogs("synai.web.snapshots", level="WARNING"):
+            self.snapshots.expire(now=int(time.time()) + self.snapshots.limits.retention_seconds + 10)
+        self.assertEqual(source.read_bytes(), b"pass")
+        self.assertEqual(original.read_bytes(), b"pass")
+
+    def test_uncommitted_chunk_quarantine_allows_unrelated_uploads(self) -> None:
+        now = int(time.time())
+        manifest = [{
+            "path": "pending.py", "file_type": "regular", "size_bytes": 4,
+            "sha256": hashlib.sha256(b"pass").hexdigest(),
+        }]
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            manifest, now=now,
+        )
+        upload_id = str(upload["upload_id"])
+        write = self.snapshots._write_chunk
+
+        def write_then_fail(path, data, offset, identity):
+            write(path, data, offset, identity)
+            raise OSError("injected crash after chunk fsync")
+
+        with mock.patch.object(self.snapshots, "_write_chunk", side_effect=write_then_fail):
+            with self.assertRaises(OSError):
+                self.snapshots.accept_chunk(self.principal, upload_id, 0, 0, b"pass", now=now)
+        later = now + self.snapshots.limits.upload_deadline_seconds + 1
+        with self.assertLogs("synai.web.snapshots", level="WARNING"):
+            self.snapshots.cleanup(now=later)
+        self.assertEqual(
+            (self.snapshots.uploads / upload_id / "file-0000.part").read_bytes(), b"pass",
+        )
+        with self.assertLogs("synai.web.snapshots", level="WARNING"):
+            later = self.snapshots.begin(
+                self.principal, str(self.project.project_id), str(self.binding.binding_id),
+                manifest, now=later,
+            )
+        self.assertNotEqual(later["upload_id"], upload_id)
+
+    def test_unowned_legacy_view_does_not_block_restart(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        with self.database.connect() as connection:
+            connection.execute("DELETE FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,))
+        now = int(time.time()) + self.snapshots.limits.retention_seconds + 10
+        with mock.patch("synai.web.snapshots.time.time", return_value=now):
+            with self.assertLogs("synai.web.snapshots", level="WARNING"):
+                SnapshotStore(self.database, self.registry).initialize()
+        self.assertEqual((view / "src" / "safe.py").read_bytes(), b"pass")
+
+    def test_source_view_reservation_is_not_recovered_while_active(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        other_database = MetadataDatabase(self.database.storage.root)
+        other_store = SnapshotStore(other_database, DistributedRegistry(other_database))
+        reserved, release, cleanup_started, cleanup_finished = (
+            threading.Event() for _ in range(4)
+        )
+        original_connect = self.database.connect
+
+        @contextlib.contextmanager
+        def delayed_connect():
+            with original_connect() as connection:
+                class ConnectionProxy:
+                    def __getattr__(self, name):
+                        return getattr(connection, name)
+
+                    def commit(self):
+                        connection.commit()
+                        if not reserved.is_set() and connection.execute(
+                            "SELECT 1 FROM snapshot_view_staging WHERE snapshot_id = ?", (snapshot_id,),
+                        ).fetchone():
+                            reserved.set()
+                            if not release.wait(5):
+                                raise TimeoutError("Source view reservation was not released")
+
+                yield ConnectionProxy()
+
+        def cleanup_other():
+            cleanup_started.set()
+            try:
+                other_store.cleanup()
+            finally:
+                cleanup_finished.set()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            try:
+                with mock.patch.object(self.database, "connect", side_effect=delayed_connect):
+                    opening = executor.submit(
+                        self.snapshots.open_source, str(self.project.project_id), snapshot_id,
+                    )
+                    self.assertTrue(reserved.wait(5))
+                    cleanup = executor.submit(cleanup_other)
+                    self.assertTrue(cleanup_started.wait(5))
+                    self.assertFalse(cleanup_finished.wait(0.2))
+                    release.set()
+                    source = opening.result(timeout=5)
+                    source.close()
+                    cleanup.result(timeout=5)
+            finally:
+                release.set()
+
+    def test_source_view_recovery_preserves_unconfirmed_staging(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        digest = str(adapter.status["manifest_digest"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        token = "a" * 32
+        with self.database.connect() as connection:
+            connection.execute(
+                "INSERT INTO snapshot_view_staging(snapshot_id, token, manifest_digest) VALUES (?, ?, ?)",
+                (snapshot_id, token, digest),
+            )
+        staging = self.snapshots.views / f".{snapshot_id}.{token}.tmp"
+        staging.mkdir(mode=0o700)
+        sentinel = staging / "unowned.txt"
+        sentinel.write_bytes(b"preserve")
+
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            self.snapshots.cleanup()
+        self.assertIn("snapshot_view_recovery_required", "\n".join(logs.output))
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
+
+    def test_cleanup_preserves_unrecorded_snapshot_storage(self) -> None:
+        sentinels = []
+        for root in (self.snapshots.uploads, self.snapshots.snapshots):
+            unknown = root / "operator-data"
+            unknown.mkdir(mode=0o700)
+            sentinel = unknown / "keep.txt"
+            sentinel.write_bytes(b"preserve")
+            sentinels.append(sentinel)
+        self.snapshots.cleanup()
+        for sentinel in sentinels:
+            self.assertEqual(sentinel.read_bytes(), b"preserve")
+
+    def test_expiry_preserves_replaced_source_view(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        original = self.snapshots.views / f"preserved-{snapshot_id}"
+        view.rename(original)
+        view.mkdir(mode=0o700)
+        sentinel = view / "unowned.txt"
+        sentinel.write_bytes(b"preserve")
+        now = int(time.time())
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                (now - 1, snapshot_id),
+            )
+
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            self.snapshots.expire(now)
+        self.assertIn("snapshot_view_recovery_required", "\n".join(logs.output))
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
+        self.assertTrue(original.exists())
+
+    def test_expiry_reclaims_verified_source_view(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        now = int(time.time())
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                (now - 1, snapshot_id),
+            )
+        self.snapshots.expire(now)
+        self.assertFalse(view.exists())
+        with self.database.connect() as connection:
+            self.assertIsNone(connection.execute(
+                "SELECT 1 FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchone())
+
+    def test_expiry_preserves_unknown_files_in_source_view(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        view.chmod(0o700)
+        sentinel = view / "unowned.txt"
+        sentinel.write_bytes(b"preserve")
+        now = int(time.time())
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                (now - 1, snapshot_id),
+            )
+
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            self.snapshots.expire(now)
+        self.assertIn("snapshot_view_recovery_required", "\n".join(logs.output))
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
+
+    def test_expiry_preserves_unknown_upload_entries(self) -> None:
+        now = int(time.time())
+        data = b"pass"
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            [{
+                "path": "pending.py", "file_type": "regular", "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }],
+            now=now,
+        )
+        directory = self.snapshots.uploads / str(upload["upload_id"])
+        sentinel = directory / "unowned.txt"
+        sentinel.write_bytes(b"preserve")
+
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            self.snapshots.expire(now + self.snapshots.limits.upload_deadline_seconds + 1)
+        self.assertIn("snapshot_storage_recovery_required", "\n".join(logs.output))
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
+
+    def test_snapshot_commit_preserves_unknown_upload_entries(self) -> None:
+        now = int(time.time())
+        data = b"pass"
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            [{
+                "path": "pending.py", "file_type": "regular", "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }],
+            now=now,
+        )
+        upload_id = str(upload["upload_id"])
+        self.snapshots.accept_chunk(self.principal, upload_id, 0, 0, data, now=now)
+        sentinel = self.snapshots.uploads / upload_id / "unowned.txt"
+        sentinel.write_bytes(b"preserve")
+        with self.assertRaises(DistributedError) as conflict:
+            self.snapshots.commit(self.principal, upload_id, now=now)
+        self.assertEqual(conflict.exception.code, "snapshot_storage_recovery_required")
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
+        self.assertEqual(self.snapshots.upload_status(self.principal, upload_id, now=now)["state"], "receiving")
+
+    def test_upload_begin_preserves_existing_directory_on_collision(self) -> None:
+        upload_id = "b" * 32
+        directory = self.snapshots.uploads / upload_id
+        directory.mkdir(mode=0o700)
+        sentinel = directory / "file-0000.part"
+        sentinel.write_bytes(b"preserve")
+        sentinel.chmod(0o600)
+        with mock.patch("synai.web.snapshots.os.urandom", return_value=bytes.fromhex(upload_id)):
+            with self.assertRaises(DistributedError):
+                self.snapshots.begin(
+                    self.principal, str(self.project.project_id), str(self.binding.binding_id),
+                    [{
+                        "path": "pending.py", "file_type": "regular", "size_bytes": 4,
+                        "sha256": hashlib.sha256(b"pass").hexdigest(),
+                    }],
+                    idempotency_key="unique-test-key-0001",
+                )
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
+
+    def test_upload_begin_preserves_data_when_commit_result_is_uncertain(self) -> None:
+        upload_id = "c" * 32
+        original_connect = self.database.connect
+
+        @contextlib.contextmanager
+        def uncertain_connect():
+            with original_connect() as connection:
+                class ConnectionProxy:
+                    def __getattr__(self, name):
+                        return getattr(connection, name)
+
+                    def commit(self):
+                        connection.commit()
+                        if connection.execute(
+                            "SELECT 1 FROM snapshot_uploads WHERE upload_id = ?", (upload_id,),
+                        ).fetchone():
+                            raise sqlite3.OperationalError("injected post-commit uncertainty")
+
+                yield ConnectionProxy()
+
+        manifest = [{
+            "path": "pending.py", "file_type": "regular", "size_bytes": 4,
+            "sha256": hashlib.sha256(b"pass").hexdigest(),
+        }]
+        key = "uncertain-upload-key"
+        with (
+            mock.patch.object(self.database, "connect", side_effect=uncertain_connect),
+            mock.patch("synai.web.snapshots.os.urandom", return_value=bytes.fromhex(upload_id)),
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.snapshots.begin(
+                    self.principal, str(self.project.project_id), str(self.binding.binding_id),
+                    manifest, idempotency_key=key,
+                )
+        self.assertTrue((self.snapshots.uploads / upload_id / "file-0000.part").exists())
+        retried = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            manifest, idempotency_key=key,
+        )
+        self.assertEqual(retried["upload_id"], upload_id)
+        self.snapshots.accept_chunk(self.principal, upload_id, 0, 0, b"pass")
+        committed = self.snapshots.commit(self.principal, upload_id)
+        self.assertEqual(committed["state"], "available")
+
+    def test_snapshot_commit_preserves_replaced_expected_upload_file(self) -> None:
+        now = int(time.time())
+        data = b"pass"
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            [{
+                "path": "pending.py", "file_type": "regular", "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }],
+            now=now,
+        )
+        upload_id = str(upload["upload_id"])
+        self.snapshots.accept_chunk(self.principal, upload_id, 0, 0, data, now=now)
+        path = self.snapshots.uploads / upload_id / "file-0000.part"
+        original = self.root / "original-upload.part"
+        path.rename(original)
+        path.write_bytes(data)
+        path.chmod(0o600)
+        with self.assertRaises(DistributedError) as conflict:
+            self.snapshots.commit(self.principal, upload_id, now=now)
+        self.assertEqual(conflict.exception.code, "snapshot_storage_recovery_required")
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(original.read_bytes(), data)
+
+    def test_missing_owned_upload_file_is_not_recreated(self) -> None:
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            [{
+                "path": "pending.py", "file_type": "regular", "size_bytes": 4,
+                "sha256": hashlib.sha256(b"pass").hexdigest(),
+            }],
+        )
+        upload_id = str(upload["upload_id"])
+        path = self.snapshots.uploads / upload_id / "file-0000.part"
+        path.unlink()
+        with self.assertRaises(DistributedError) as conflict:
+            self.snapshots.accept_chunk(self.principal, upload_id, 0, 0, b"pass")
+        self.assertEqual(conflict.exception.code, "snapshot_storage_recovery_required")
+        self.assertFalse(path.exists())
+
+    def test_snapshot_commit_preserves_unowned_destination(self) -> None:
+        now = int(time.time())
+        data = b"pass"
+        for kind, snapshot_id in (("staging", "a" * 32), ("final", "b" * 32)):
+            with self.subTest(kind=kind):
+                upload = self.snapshots.begin(
+                    self.principal, str(self.project.project_id), str(self.binding.binding_id),
+                    [{
+                        "path": f"{kind}.py", "file_type": "regular", "size_bytes": len(data),
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                    }],
+                    now=now,
+                )
+                upload_id = str(upload["upload_id"])
+                self.snapshots.accept_chunk(self.principal, upload_id, 0, 0, data, now=now)
+                name = f".{snapshot_id}.tmp" if kind == "staging" else snapshot_id
+                directory = self.snapshots.snapshots / name
+                directory.mkdir(mode=0o700)
+                sentinel = directory / "unowned.txt"
+                sentinel.write_bytes(b"preserve")
+                with mock.patch("synai.web.snapshots.os.urandom", return_value=bytes.fromhex(snapshot_id)):
+                    with self.assertRaises(DistributedError) as conflict:
+                        self.snapshots.commit(self.principal, upload_id, now=now)
+                self.assertEqual(conflict.exception.code, "snapshot_storage_recovery_required")
+                self.assertEqual(sentinel.read_bytes(), b"preserve")
+                self.assertEqual(
+                    self.snapshots.upload_status(self.principal, upload_id, now=now)["state"],
+                    "receiving",
+                )
+                directory.rename(self.root / f"preserved-{kind}")
+
+    def test_snapshot_commit_preserves_racing_empty_destination(self) -> None:
+        now = int(time.time())
+        data = b"pass"
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            [{
+                "path": "pending.py", "file_type": "regular", "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }],
+            now=now,
+        )
+        upload_id = str(upload["upload_id"])
+        self.snapshots.accept_chunk(self.principal, upload_id, 0, 0, data, now=now)
+        publish = self.snapshots._publish_directory
+        created: list[tuple[Path, int, int]] = []
+
+        def collide(source, destination, *, view):
+            destination.mkdir(mode=0o700)
+            info = destination.lstat()
+            created.append((destination, info.st_dev, info.st_ino))
+            publish(source, destination, view=view)
+
+        with mock.patch.object(self.snapshots, "_publish_directory", side_effect=collide):
+            with self.assertRaises(DistributedError) as conflict:
+                self.snapshots.commit(self.principal, upload_id, now=now)
+        self.assertEqual(conflict.exception.code, "snapshot_storage_recovery_required")
+        destination, device, inode = created[0]
+        info = destination.lstat()
+        self.assertEqual((info.st_dev, info.st_ino), (device, inode))
+        self.assertEqual(self.snapshots.upload_status(self.principal, upload_id, now=now)["state"], "receiving")
+
+    def test_snapshot_commit_preserves_data_when_commit_result_is_uncertain(self) -> None:
+        now = int(time.time())
+        data = b"pass"
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            [{
+                "path": "pending.py", "file_type": "regular", "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }],
+            now=now,
+        )
+        upload_id = str(upload["upload_id"])
+        self.snapshots.accept_chunk(self.principal, upload_id, 0, 0, data, now=now)
+        original_connect = self.database.connect
+
+        @contextlib.contextmanager
+        def uncertain_connect():
+            with original_connect() as connection:
+                class ConnectionProxy:
+                    def __getattr__(self, name):
+                        return getattr(connection, name)
+
+                    def commit(self):
+                        connection.commit()
+                        row = connection.execute(
+                            "SELECT state FROM snapshot_uploads WHERE upload_id = ?", (upload_id,),
+                        ).fetchone()
+                        if row is not None and row["state"] == "committed":
+                            raise sqlite3.OperationalError("injected post-commit uncertainty")
+
+                yield ConnectionProxy()
+
+        with mock.patch.object(self.database, "connect", side_effect=uncertain_connect):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.snapshots.commit(self.principal, upload_id, now=now)
+        status = self.snapshots.upload_status(self.principal, upload_id, now=now)
+        self.assertEqual(status["state"], "committed")
+        snapshot_id = str(status["snapshot_id"])
+        self.assertEqual(
+            (self.snapshots.snapshots / snapshot_id / "objects" / "0000").read_bytes(), data,
+        )
+        committed = self.snapshots.commit(self.principal, upload_id, now=now)
+        self.assertEqual(committed["snapshot_id"], snapshot_id)
+
+    def test_interrupted_snapshot_commit_quarantines_unowned_staging(self) -> None:
+        now = int(time.time())
+        data = b"pass"
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            [{
+                "path": "pending.py", "file_type": "regular", "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }],
+            now=now,
+        )
+        upload_id = str(upload["upload_id"])
+        self.snapshots.accept_chunk(self.principal, upload_id, 0, 0, data, now=now)
+        process = multiprocessing.get_context("spawn").Process(
+            target=_crash_commit_in_process,
+            args=(str(self.database.storage.root), self.principal, upload_id),
+        )
+        try:
+            process.start()
+            process.join(10)
+            self.assertEqual(process.exitcode, 73)
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+        orphan = next(self.snapshots.snapshots.iterdir())
+        self.assertEqual((orphan / "objects" / "0000").read_bytes(), data)
+        restarted = SnapshotStore(self.database, self.registry)
+        with self.assertLogs("synai.web.snapshots", level="WARNING"):
+            restarted.initialize()
+        with self.assertRaises(DistributedError) as conflict:
+            restarted.commit(self.principal, upload_id, now=now)
+        self.assertEqual(conflict.exception.code, "snapshot_storage_recovery_required")
+        self.assertEqual((orphan / "objects" / "0000").read_bytes(), data)
+        self.assertEqual(restarted.upload_status(self.principal, upload_id, now=now)["state"], "receiving")
+
+    def test_quarantined_uploads_remain_reserved_for_capacity(self) -> None:
+        self.snapshots.limits = replace(
+            self.snapshots.limits, max_temporary_bytes=8, max_storage_bytes=16,
+        )
+        now = int(time.time())
+        manifest = [{
+            "path": "pending.py", "file_type": "regular", "size_bytes": 4,
+            "sha256": hashlib.sha256(b"pass").hexdigest(),
+        }]
+        first = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            manifest, now=now,
+        )
+        upload_id = str(first["upload_id"])
+        path = self.snapshots.uploads / upload_id / "file-0000.part"
+        path.write_bytes(b"pass")
+        later = now + self.snapshots.limits.upload_deadline_seconds + 1
+        with self.assertLogs("synai.web.snapshots", level="WARNING"):
+            second = self.snapshots.begin(
+                self.principal, str(self.project.project_id), str(self.binding.binding_id),
+                manifest, now=later,
+            )
+        self.assertNotEqual(second["upload_id"], upload_id)
+        with self.assertLogs("synai.web.snapshots", level="WARNING"):
+            with self.assertRaises(DistributedError) as full:
+                self.snapshots.begin(
+                    self.principal, str(self.project.project_id), str(self.binding.binding_id),
+                    [{
+                        "path": "tiny.py", "file_type": "regular", "size_bytes": 1,
+                        "sha256": hashlib.sha256(b"x").hexdigest(),
+                    }],
+                    now=later,
+                )
+        self.assertEqual(full.exception.code, "temporary_storage_full")
+        self.assertEqual(path.read_bytes(), b"pass")
+
+    def test_expiry_checks_partial_upload_bytes_before_removal(self) -> None:
+        now = int(time.time())
+        self.snapshots.limits = replace(self.snapshots.limits, max_chunk_bytes=4)
+        data = b"abcdefgh"
+        manifest = [{
+            "path": "pending.py", "file_type": "regular", "size_bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }]
+        first = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            manifest, now=now,
+        )
+        self.snapshots.accept_chunk(self.principal, str(first["upload_id"]), 0, 0, data[:4], now=now)
+        first_path = self.snapshots.uploads / str(first["upload_id"])
+        later = now + self.snapshots.limits.upload_deadline_seconds + 1
+        self.snapshots.expire(later)
+        self.assertFalse(first_path.exists())
+
+        second = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            manifest, now=later,
+        )
+        self.snapshots.accept_chunk(self.principal, str(second["upload_id"]), 0, 0, data[:4], now=later)
+        changed = self.snapshots.uploads / str(second["upload_id"]) / "file-0000.part"
+        changed.write_bytes(b"xxxx")
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            self.snapshots.expire(later + self.snapshots.limits.upload_deadline_seconds + 1)
+        self.assertIn("snapshot_storage_recovery_required", "\n".join(logs.output))
+        self.assertEqual(changed.read_bytes(), b"xxxx")
+
+    def test_expiry_preserves_unknown_snapshot_entries(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        adapter.close()
+        directory = self.snapshots.snapshots / snapshot_id
+        directory.chmod(0o700)
+        sentinel = directory / "unowned.txt"
+        sentinel.write_bytes(b"preserve")
+        now = int(time.time())
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                (now - 1, snapshot_id),
+            )
+
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            self.snapshots.expire(now)
+        self.assertIn("snapshot_storage_recovery_required", "\n".join(logs.output))
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
+
+    def test_expiry_preserves_changed_snapshot_object(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        adapter.close()
+        stored = self.snapshots.snapshots / snapshot_id / "objects" / "0000"
+        stored.chmod(0o600)
+        stored.write_bytes(b"xxxx")
+        now = int(time.time())
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                (now - 1, snapshot_id),
+            )
+
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            self.snapshots.expire(now)
+        self.assertIn("snapshot_storage_recovery_required", "\n".join(logs.output))
+        self.assertEqual(stored.read_bytes(), b"xxxx")
+
+    def test_expiry_preserves_replaced_expected_snapshot_object(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        adapter.close()
+        stored = self.snapshots.snapshots / snapshot_id / "objects" / "0000"
+        stored.parent.chmod(0o700)
+        original = self.root / "original-object"
+        stored.rename(original)
+        stored.write_bytes(b"pass")
+        stored.chmod(0o600)
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = 0 WHERE snapshot_id = ?",
+                (snapshot_id,),
+            )
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            self.snapshots.expire()
+        self.assertIn("snapshot_storage_recovery_required", "\n".join(logs.output))
+        self.assertEqual(stored.read_bytes(), b"pass")
+        self.assertEqual(original.read_bytes(), b"pass")
+
+    def test_expiry_resumes_owned_cleanup_after_process_death(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        for boundary in ("safe.py", "0000"):
+            with self.subTest(boundary=boundary):
+                adapter = self.open_test_snapshot(b"pass")
+                snapshot_id = str(adapter.status["snapshot_id"])
+                view = adapter.root
+                committed = self.snapshots.snapshots / snapshot_id
+                adapter.close()
+                with self.database.connect() as connection:
+                    connection.execute(
+                        "UPDATE immutable_snapshots SET expires_at = 0 WHERE snapshot_id = ?",
+                        (snapshot_id,),
+                    )
+                process = context.Process(
+                    target=_crash_expiry_in_process,
+                    args=(str(self.database.storage.root), boundary),
+                )
+                try:
+                    process.start()
+                    process.join(10)
+                    self.assertEqual(process.exitcode, 74)
+                finally:
+                    if process.is_alive():
+                        process.terminate()
+                        process.join(5)
+                restarted = SnapshotStore(self.database, self.registry)
+                restarted.initialize()
+                self.assertFalse(view.exists())
+                self.assertFalse(committed.exists())
+                with self.database.connect() as connection:
+                    self.assertEqual(connection.execute(
+                        "SELECT state FROM immutable_snapshots WHERE snapshot_id = ?", (snapshot_id,),
+                    ).fetchone()["state"], "expired")
+
+    def test_source_view_cancellation_releases_owned_staging(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        cancelled = threading.Event()
+        write = self.snapshots._write_all
+
+        def cancel_after_write(descriptor, data):
+            write(descriptor, data)
+            cancelled.set()
+
+        with mock.patch.object(self.snapshots, "_write_all", side_effect=cancel_after_write):
+            with self.assertRaises(InterruptedError):
+                self.snapshots.open_source(
+                    str(self.project.project_id), snapshot_id, cancellation=cancelled,
+                )
+        self.assertFalse(view.exists())
+        self.assertEqual(list(self.snapshots.views.glob(f".{snapshot_id}.*.tmp")), [])
+        with self.database.connect() as connection:
+            self.assertIsNone(connection.execute(
+                "SELECT token FROM snapshot_view_staging WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone())
 
     def test_source_adapter_rejects_symlinked_source_view(self) -> None:
         now = int(time.time())
@@ -1076,6 +2430,61 @@ class DistributedFoundationTests(unittest.TestCase):
             restarted.upload_status(self.principal, abandoned["upload_id"], now=now + 51)
         self.assertEqual(upload_expired.exception.code, "upload_expired")
 
+    def test_concurrent_upload_admission_waits_for_staged_ownership(self) -> None:
+        now = int(time.time())
+        manifest = [{
+            "path": "readme.txt", "file_type": "regular", "size_bytes": 4,
+            "sha256": hashlib.sha256(b"test").hexdigest(),
+        }]
+        context = multiprocessing.get_context("spawn")
+        started, finished = context.Event(), context.Event()
+        receiver, sender = context.Pipe(duplex=False)
+        process = context.Process(
+            target=_begin_upload_in_process,
+            args=(
+                str(self.database.storage.root), self.principal, str(self.project.project_id),
+                str(self.binding.binding_id), manifest, now, started, finished, sender,
+            ),
+        )
+        staged, release = threading.Event(), threading.Event()
+        fsync_directory = self.snapshots._fsync_directory
+
+        def pause_after_staging(path):
+            fsync_directory(path)
+            if path == self.snapshots.uploads:
+                staged.set()
+                if not release.wait(5):
+                    raise TimeoutError("Snapshot upload staging was not released")
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                with mock.patch.object(
+                    self.snapshots, "_fsync_directory", side_effect=pause_after_staging,
+                ):
+                    first = executor.submit(
+                        self.snapshots.begin, self.principal, str(self.project.project_id),
+                        str(self.binding.binding_id), manifest, "concurrent-upload-key-01", now,
+                    )
+                    self.assertTrue(staged.wait(5))
+                    process.start()
+                    sender.close()
+                    self.assertTrue(started.wait(5))
+                    self.assertFalse(finished.wait(1))
+                    release.set()
+                    first_upload = first.result(timeout=5)
+                self.assertTrue(receiver.poll(5))
+                second_upload = receiver.recv()
+                self.assertEqual(second_upload[0], "ok", second_upload)
+                self.assertNotEqual(first_upload["upload_id"], second_upload[1])
+                process.join(5)
+                self.assertEqual(process.exitcode, 0)
+            finally:
+                release.set()
+                if process.is_alive():
+                    process.terminate()
+                    process.join(5)
+                receiver.close()
+
     def test_snapshot_listing_isolates_expired_records_and_retains_task_sources(self) -> None:
         now = int(time.time())
         snapshot_ids: list[str] = []
@@ -1162,7 +2571,10 @@ class DistributedFoundationTests(unittest.TestCase):
         os.chmod(path, 0o600)
         legacy_database.initialize()
         with legacy_database.connect() as migrated:
-            self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(
+                migrated.execute("PRAGMA user_version").fetchone()[0],
+                MetadataDatabase.SCHEMA_VERSION,
+            )
             self.assertIn(
                 "project_activity_events",
                 {
@@ -1174,6 +2586,142 @@ class DistributedFoundationTests(unittest.TestCase):
             self.assertEqual(migrated.execute("SELECT project_id FROM projects").fetchone()[0], "legacy-project")
             self.assertEqual(migrated.execute("SELECT token_hash FROM sessions").fetchone()[0], "session-hash")
             self.assertEqual(migrated.execute("SELECT count(*) FROM logical_projects").fetchone()[0], 0)
+
+    def test_snapshot_staging_schema_upgrade_preserves_existing_snapshots(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        adapter.close()
+        with self.database.connect() as connection:
+            connection.execute("DROP TABLE snapshot_storage_entries")
+            connection.execute("DROP TABLE snapshot_view_entries")
+            connection.execute("DROP TABLE snapshot_view_staging")
+            connection.execute("DROP TABLE snapshot_views")
+            connection.execute("PRAGMA user_version = 6")
+        self.database.initialize()
+        with self.database.connect() as connection:
+            self.assertEqual(
+                connection.execute("PRAGMA user_version").fetchone()[0],
+                MetadataDatabase.SCHEMA_VERSION,
+            )
+            self.assertEqual(connection.execute(
+                "SELECT snapshot_id FROM immutable_snapshots WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()["snapshot_id"], snapshot_id)
+        with self.snapshots.open_source(str(self.project.project_id), snapshot_id) as restored:
+            self.assertEqual(restored.index.read_source("src/safe.py").text, "pass")
+            legacy_view = restored.root
+        now = int(time.time())
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                (now - 1, snapshot_id),
+            )
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            self.snapshots.expire(now)
+        self.assertIn("snapshot_view_recovery_required", "\n".join(logs.output))
+        self.assertEqual((legacy_view / "src" / "safe.py").read_bytes(), b"pass")
+
+    def test_snapshot_entry_schema_upgrade_preserves_v7_view_records(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        view = adapter.root
+        adapter.close()
+        with self.database.connect() as connection:
+            before = tuple(connection.execute(
+                "SELECT manifest_digest, device, inode FROM snapshot_views WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone())
+            connection.execute("DROP TABLE snapshot_storage_entries")
+            connection.execute("DROP TABLE snapshot_view_entries")
+            connection.execute("PRAGMA user_version = 7")
+        self.database.initialize()
+        with self.database.connect() as connection:
+            self.assertEqual(
+                connection.execute("PRAGMA user_version").fetchone()[0],
+                MetadataDatabase.SCHEMA_VERSION,
+            )
+            self.assertEqual(tuple(connection.execute(
+                "SELECT manifest_digest, device, inode FROM snapshot_views WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()), before)
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM snapshot_view_entries",
+            ).fetchone()[0], 0)
+        with self.snapshots.open_source(str(self.project.project_id), snapshot_id) as restored:
+            self.assertEqual(restored.index.read_source("src/safe.py").text, "pass")
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = 0 WHERE snapshot_id = ?",
+                (snapshot_id,),
+            )
+        with self.assertLogs("synai.web.snapshots", level="WARNING"):
+            self.snapshots.expire()
+        self.assertEqual((view / "src" / "safe.py").read_bytes(), b"pass")
+
+    def test_snapshot_storage_schema_upgrade_preserves_v8_entries(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        adapter.close()
+        with self.database.connect() as connection:
+            before = [tuple(row) for row in connection.execute(
+                "SELECT path, kind, device, inode FROM snapshot_view_entries WHERE snapshot_id = ? "
+                "ORDER BY path", (snapshot_id,),
+            )]
+            connection.execute("DROP TABLE snapshot_storage_entries")
+            connection.execute("PRAGMA user_version = 8")
+        self.database.initialize()
+        with self.database.connect() as connection:
+            after = [tuple(row) for row in connection.execute(
+                "SELECT path, kind, device, inode FROM snapshot_view_entries WHERE snapshot_id = ? "
+                "ORDER BY path", (snapshot_id,),
+            )]
+            self.assertEqual(before, after)
+            self.assertEqual(
+                connection.execute("PRAGMA user_version").fetchone()[0],
+                MetadataDatabase.SCHEMA_VERSION,
+            )
+        with self.snapshots.open_source(str(self.project.project_id), snapshot_id) as restored:
+            self.assertEqual(restored.index.read_source("src/safe.py").text, "pass")
+
+    def test_v7_interrupted_staging_without_entry_records_is_preserved(self) -> None:
+        adapter = self.open_test_snapshot(b"pass")
+        snapshot_id = str(adapter.status["snapshot_id"])
+        digest = str(adapter.status["manifest_digest"])
+        view = adapter.root
+        adapter.close()
+        self.snapshots._remove_tree(view)
+        token = "d" * 32
+        staging = self.snapshots.views / f".{snapshot_id}.{token}.tmp"
+        staging.mkdir(mode=0o700)
+        (staging / "src").mkdir(mode=0o700)
+        source = staging / "src" / "safe.py"
+        source.write_bytes(b"pass")
+        source.chmod(0o600)
+        info = staging.lstat()
+        with self.database.connect() as connection:
+            connection.execute("DELETE FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,))
+            connection.execute(
+                "INSERT INTO snapshot_view_staging"
+                "(snapshot_id, token, manifest_digest, staging_device, staging_inode) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (snapshot_id, token, digest, str(info.st_dev), str(info.st_ino)),
+            )
+            connection.execute("DROP TABLE snapshot_storage_entries")
+            connection.execute("DROP TABLE snapshot_view_entries")
+            connection.execute("PRAGMA user_version = 7")
+        self.database.initialize()
+        restarted = SnapshotStore(self.database, self.registry)
+        with self.assertLogs("synai.web.snapshots", level="WARNING") as logs:
+            restarted.initialize()
+        self.assertIn("snapshot_view_recovery_required", "\n".join(logs.output))
+        self.assertEqual(source.read_bytes(), b"pass")
+        with self.database.connect() as connection:
+            self.assertEqual(connection.execute(
+                "SELECT token FROM snapshot_view_staging WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchone()["token"], token)
+        with self.assertRaises(DistributedError) as conflict:
+            restarted.open_source(str(self.project.project_id), snapshot_id)
+        self.assertEqual(conflict.exception.code, "snapshot_view_recovery_required")
 
 
 class DistributedApiTests(unittest.TestCase):
