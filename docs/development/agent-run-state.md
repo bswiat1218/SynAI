@@ -148,7 +148,42 @@
   diagnostics, milestone inventory and evidence paths are in the consolidated
   report. No new acceptance ledger. CI recipe inspected, not executed remotely.
 
+## Continuation from published `1c87b0e` (2026-11-28)
+
+- Started from clean `main` at `1c87b0e`, equal to `origin/main`. Assisted mode,
+  Class A only. Local commits only; publishing is left to the user.
+- CI run 46095600898 (applies only to `1c87b0e`): all four jobs succeeded. The
+  reconciliation is in the
+  [verification report](phase-13-verification.md#ci-reconciliation-and-pinned-vfs-owner-addendum-2026-11-28).
+- `d94bd60`:
+  - VFS `munmap`-failure fix and fault build (allocation, unlock, `munmap`,
+    fsync), plus CI wiring.
+  - Pinned-VFS binding in `RegistryOwnerServer`, with sealed memfd loading and
+    fail-closed behaviour.
+  - Evidence and review are in
+    [A.5](../security/phase-13f-a5-acceptance.md#pinned-vfs-inside-the-owner-and-native-fault-coverage-class-a).
+  - Local results: 11 owner-VFS, 82 focused and 841 discovery tests, OK
+    (4 opt-in skips).
+  - The C changes are IMPLEMENTED_UNTESTED until CI runs on a pushed commit.
+- Campaign 1 Stage A: the first missing prerequisite is the operator's
+  interactive, read-only P1A on `home-server`, plus a recapture of P1B, with
+  raw output retained and hashed. See the note under the A.5 incident section.
+
 ## Next action after resuming
+
+Once a commit at or after `d94bd60` is published, inspect its CI run. Confirm
+that the `deterministic-native` steps compiled `dirfd_vfs.c` and
+`test_faults.c` and ran the fault probe and suite, the analyzer, ASan/UBSan and
+the owner-VFS tests with `SYNAI_REQUIRE_DIRFD_VFS=1`. Then update the A.5
+section's status. Repair any compile, analyzer or assumption failure in the
+fault tests.
+
+Owner/supervisor activation needs an approved distinct owner UID and
+cgroup/VM evidence. Campaign 1 needs the operator's P1A evidence. Re-read this
+checkpoint, Git state and the authoritative documents. Neither this checkpoint
+nor passing fixture tests supplies VM consent.
+
+## Earlier "next action" (superseded)
 
 Restore the permitted Class A native-build environment, then force-build and
 fault-test the changed VFS/probe. After that, load the pinned VFS inside

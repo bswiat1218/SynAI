@@ -16,6 +16,55 @@ P1A previously failed at non-interactive sudo authentication without inspecting
 protected state; it was not retried. Campaign 1 Stage A is not accepted, and no
 LXD removal, host security mutation or VM preparation is authorized by this entry.
 
+**Stage A first missing prerequisite (assessed 2026-11-28; the note above is
+unchanged).** No later decision is recorded.
+
+Stage A review needs both P1A protected-state inventory and retained raw P1B
+output. P1A comes first in dependency order: it inspected nothing. Neither
+P1A's exact command set nor any P1A/P1B output is retained in this repository
+or its agent refs; a search of all refs found only this note and later
+citations of it.
+
+**Required operator action.** Run P1A once, read-only. It has to be performed
+by the operator directly on `home-server`, which is this workstation, as
+`luser`, in the operator's own interactive terminal, entering sudo
+authentication interactively. It must not be run through Copilot: the agent
+sandbox blocks sudo, and the agent must not hold credentials.
+
+- Use the original P1A command set without modification. If it is no longer
+  available, recording that exact command set for review becomes the first
+  prerequisite, before anything runs.
+- In the same session, rerun P1B unprivileged, so that both outputs share one
+  boot ID.
+- No mutation, retry with alternate privilege, or LXD/snap/network/security
+  change is included.
+
+**Evidence to retain**, outside the repository in an operator-only directory
+(mode 0700):
+
+- The exact P1A and P1B scripts.
+- Complete raw stdout/stderr and the exit status of each.
+- UTC start and end times.
+- `hostname`, `/proc/sys/kernel/random/boot_id`, `uname -r` and the sudo
+  identity.
+- A SHA-256 of every file.
+
+Record only the paths and hashes in this ledger.
+
+**What it unlocks.** Only a Stage A acceptance review of the six unresolved
+items:
+- network managed status;
+- external consumers;
+- snap/service dependencies;
+- residual data custody;
+- removal-hook effects;
+- host-security restoration.
+
+Any item the output does not answer stays open. It does not unlock LXD
+removal, host-security mutation, VM target selection or provisioning
+(qualification Campaign 1 below). Each of those needs separate explicit
+approval after the review.
+
 This is the authoritative A.5 acceptance matrix. Offline code, test models,
 independently acquired native evidence and production acceptance are different
 states. No row can be promoted by a mock, policy value, successful parser, quota
@@ -78,7 +127,7 @@ ledger. No row is production accepted.
 | Descriptor/mount/namespace/UUID | Native owned descriptors/pre/post checks; Broker Directory/openat2 | Current: COMPLETE_VERIFIED Broker deterministic resolution; IMPLEMENTATION_MISSING native storage identity acquisition. Broker path-resolution checks exist; source loader pins only the fixed policy file. It does not acquire storage-root descriptors or assert filesystem UUID/mount/namespace/project identity | Qualified storage FD/namespace correspondence, project identity, replacement/remount detection | Native filesystem identity acquisition unavailable |
 | Existing-file charging | Native listed-file checks; Broker bounded recursive per-file verification | Current: COMPLETE_VERIFIED deterministic traversal/project-refusal semantics; inode-reuse ambiguity in one test repaired without weakening checks. Existing tests reused; acquisition/traversal contract below; no redundant native enumerator | Actual project attributes/charging of all existing files | Kernel charging not accepted |
 | Configuration / write denial | Checked counters, explicit configuration state, exact caps | Current: COMPLETE_VERIFIED decoder/model negatives only; LIVE_EVIDENCE_REQUIRED. Decoder reused; acceptance-test campaign specified below, not executed | Independent active enforcement and separately approved destructive sparse/concurrent byte/inode exhaustion | No empirical enforcement evidence |
-| SQLite VFS | Single registry ledger, DB/sidecar/seal/marker pins and lifecycle checks | Current: IMPLEMENTED_UNTESTED SHM allocation/terminal-unlock source repairs; BLOCKED C rebuild, sanitizer/analyzer/fault injection; OFFLINE_VERIFIED (not activated) protected-owner domain IPC and storage-owner/policy identity split ([evidence](#protected-registry-owner-ipc-and-crash-surviving-supervision-class-a)); LIVE_EVIDENCE_REQUIRED / EXTERNAL_APPROVAL_REQUIRED actual distinct owner UID, socket/key custody and pinned-VFS engine inside the owner. Earlier status: IMPLEMENTATION_MISSING complete protected owner IPC/identity split. Actual write-failure/rollback/crash tests passed on retained old binary; 7 behavioral production-schema owner prerequisite tests passed, not service acceptance. OFFLINE_PROTOTYPE only: same-engine CPython registration; descriptor-relative DB/journal/WAL/SHM, OFD locks, multiple connections/processes, transactions, checkpoints and process-crash recovery. Independent review confirms a HIGH-severity authority-boundary defect under hostile same-UID access: name replacement races and direct DB/SHM mutation/truncation (including possible SIGBUS) are not blocked by inode checks or OFD locks. No VFS code check can constrain a process with the same filesystem authority. Prototype remains disconnected; no production adapter. Smallest target is the same pinned SQLite/VFS inside an independently protected registry-owner process, with domain-specific authenticated Broker IPC and exclusive owner access; the actual owner UID/MAC boundary must be independently enforced before any use. | OS-enforced distinct non-login owner identity and protected ancestry/ACL/mount custody; complete owner-side registry RPC preserving schema/transaction/replay/recovery behavior; hostile Broker/task cannot write/open/truncate DB/WAL/SHM; power-loss, callback/concurrency, filesystem identity and quota evidence | NO-GO until identity separation is actually provisioned and independently verified; ordinary SQLite or extra VFS checks under a shared UID do not remediate |
+| SQLite VFS | Single registry ledger, DB/sidecar/seal/marker pins and lifecycle checks | Current (2026-11-28, `d94bd60`): OFFLINE_VERIFIED (not activated) explicit pinned-VFS binding inside `RegistryOwnerServer`'s registry, exercised through owner IPC on the retained Oct 14 binary only; IMPLEMENTED_UNTESTED munmap-failure repair and allocation/unlock/munmap/fsync fault build, awaiting a CI run of that commit ([evidence](#pinned-vfs-inside-the-owner-and-native-fault-coverage-class-a)). Prior: IMPLEMENTED_UNTESTED SHM allocation/terminal-unlock source repairs; BLOCKED C rebuild, sanitizer/analyzer/fault injection; OFFLINE_VERIFIED (not activated) protected-owner domain IPC and storage-owner/policy identity split ([evidence](#protected-registry-owner-ipc-and-crash-surviving-supervision-class-a)); LIVE_EVIDENCE_REQUIRED / EXTERNAL_APPROVAL_REQUIRED actual distinct owner UID, socket/key custody and pinned-VFS engine inside the owner. Earlier status: IMPLEMENTATION_MISSING complete protected owner IPC/identity split. Actual write-failure/rollback/crash tests passed on retained old binary; 7 behavioral production-schema owner prerequisite tests passed, not service acceptance. OFFLINE_PROTOTYPE only: same-engine CPython registration; descriptor-relative DB/journal/WAL/SHM, OFD locks, multiple connections/processes, transactions, checkpoints and process-crash recovery. Independent review confirms a HIGH-severity authority-boundary defect under hostile same-UID access: name replacement races and direct DB/SHM mutation/truncation (including possible SIGBUS) are not blocked by inode checks or OFD locks. No VFS code check can constrain a process with the same filesystem authority. Prototype remains disconnected; no production adapter. Smallest target is the same pinned SQLite/VFS inside an independently protected registry-owner process, with domain-specific authenticated Broker IPC and exclusive owner access; the actual owner UID/MAC boundary must be independently enforced before any use. | OS-enforced distinct non-login owner identity and protected ancestry/ACL/mount custody; complete owner-side registry RPC preserving schema/transaction/replay/recovery behavior; hostile Broker/task cannot write/open/truncate DB/WAL/SHM; power-loss, callback/concurrency, filesystem identity and quota evidence | NO-GO until identity separation is actually provisioned and independently verified; ordinary SQLite or extra VFS checks under a shared UID do not remediate |
 | Runtime workspace source and rootfs identity | Descriptor/allocation checks and unconditional refusal | Current: COMPLETE_VERIFIED tested publication/collision/deadline/500-change semantics; SECURITY_REVIEW_REQUIRED final exceptional ownership repairs; live adapter BLOCKED. OFFLINE_VERIFIED for tested importer/exporter semantics: exact snapshot/project/task/snapshot-digest/lease-generation provenance; bounded descriptor-relative import into separate immutable and writable trees; private publication only after verification; partial imports remain unpublished; bounded provenance-bearing changed-file artifacts; collection requires durable completion, exact recorded container ownership and verified termination. Fake lifecycle model permits only ordered evidence and never authorizes execution. A distinct live project-generation claim is not supplied by the current snapshot contract. Podman 5.7.0 manuals leave created-state `cp` and pre-start rootfs continuity unproven. See [workspace design](phase-13f-a5-workspace-architecture-decision.md) | Authenticated source snapshot and generation freshness at real authority boundary; created-but-never-started copy semantics; independently observed container-rootfs identity, upper/work and all writable-domain quota attribution; identity continuity through start; real termination and bounded export | Runtime launch refusal remains; fake adapter evidence is never sufficient; any identity/storage uncertainty is NO-GO |
 | Podman storage | Strict TOML/digests/environment/report/layer/path policy | Current: COMPLETE_VERIFIED deterministic policy/rejections; IMPLEMENTATION_MISSING qualified observer; live runtime BLOCKED. Existing parsers/rejections reused; offline design requires per-task graph/run roots or equivalently proved isolation, project quota ID/inheritance, and accounting for every writable path. No runtime invocation or storage reconfiguration authorized | Version-qualified graph/run/overlay/layer/scratch/tmpfs/log/config observer; actual filesystem UUID/mount/project-ID/inheritance and byte/inode quota enforcement | runtime_storage_acceptance_pending; shared/unattributed writable storage is NO-GO |
 | Aggregate storage | Unique domain accounting, remaining entitlement, watchdog reserves | Current: COMPLETE_VERIFIED exact-threshold/domain/remaining-entitlement tests; policy values unchanged | Continuous observed capacity under complete workload and metadata pressure | Trusted live capacity/enforcement missing |
@@ -566,12 +615,148 @@ commands, so this is **not** independent acceptance review.
 - Provisioned distinct non-login owner UID with protected socket, key and
   state custody.
 - Pinned reviewed VFS loaded inside the owner (blocked by the C rebuild).
+  *2026-11-28:* the explicit offline binding is implemented and exercised;
+  see the next section. A current-source build still has to pass CI, and
+  live/independent acceptance is still required.
 - Proof that a hostile Broker or task cannot open, write or truncate the
   DB/WAL/SHM.
 - Cgroup-contained workers, and reboot/power-loss recovery on the approved VM.
 - Independent review.
 
 Registry production integration and supervisor activation remain **NO-GO**.
+
+### Pinned VFS inside the owner and native fault coverage (Class A)
+
+Added on 2026-11-28 in local commit `d94bd60`, which builds on published
+`1c87b0e`. Nothing here is activated or approved: the defaults
+`connection_factory=None` and `pinned_vfs=None` keep the existing code path
+unchanged. This section records offline evidence at the scope it was
+demonstrated. It is not live acceptance.
+
+**Owner over the pinned VFS.**
+[`registry_vfs.py`](../../synai/broker/registry_vfs.py) provides
+`PinnedVfsConfig` and `PinnedDirfdVfs`. The configuration requires an absolute
+extension path, a lowercase SHA-256 digest, an exact SQLite version, and
+identifier-only VFS and entry-point names. `bind()` is permitted only before
+`initialize()` and only once. It proceeds in this order:
+
+1. Read the extension with `O_NOFOLLOW`. It must be a regular file, not group-
+   or world-writable, owned by root or the effective UID, and at most 16 MiB.
+2. Hash the bytes that were read.
+3. Copy them into a sealed `memfd` (write, grow, shrink and seal seals), check
+   the seals and size, and re-hash the sealed copy.
+4. Load that copy through `/proc/self/fd`.
+5. Require an executable `/proc/self/maps` mapping of the memfd's device and
+   inode.
+6. Bind the registry directory descriptor as the VFS root.
+
+The process-wide state accepts only the same build and the same root.
+
+`connect()` rechecks the root's device and inode, validates the name, opens
+with `vfs=dirfd_prototype`, and requires `PRAGMA database_list` to equal
+`(0, 'main', name)`.
+
+Every failure installs a refusing connection factory and returns
+`registry_vfs_unavailable` (503). There is never a fallback to the default VFS.
+A failure after native loading begins poisons the process until restart.
+`RegistryOwnerServer(pinned_vfs=...)` refuses a registry that is not bound to
+that binding, with `registry_owner_custody_mismatch`.
+
+[`test_broker_registry_owner_vfs.py`](../../tests/test_broker_registry_owner_vfs.py)
+contains 11 tests in two groups:
+
+- **Child process (3 tests).** A spawned child binds a fresh registry, provisions
+  it, and runs authorize/complete/transition/task_slot through the real owner
+  framing, HMAC handshake and serialization. It then checks:
+  - Every connection the owner opens shows the root-relative `broker.sqlite3`
+    in `database_list` and refuses an absolute-path `ATTACH`. A default-VFS
+    control behaves differently on both discriminators.
+  - The executable mapping comes from the sealed memfd, not the source inode.
+    Rewriting the source after binding leaves `quick_check` at `ok`.
+  - There are no WAL/SHM/interrupted leftovers.
+  - A same-process restart rebinds and verifies the sealed ledger.
+  - A different root, a different entry point, a wrong-root `connect()` and
+    path-traversal names are refused.
+- **In-process fail-closed (8 tests).** Missing file, digest mismatch, version
+  mismatch, group-writable file, symlink, an unloadable file with a matching
+  digest (poisons the process), bind after initialization or a rebind, an
+  owner given an unbound registry while the default constructor still works,
+  sealing semantics, the maps predicate, and configuration validation.
+
+**Native fault coverage.**
+[`dirfd_vfs.c`](../../prototypes/sqlite-dirfd-vfs/dirfd_vfs.c) changed: a failed
+`munmap` in `xShmUnmap` now keeps the region, latches `SQLITE_IOERR_SHMMAP`,
+and is retried by later unmap/close calls instead of being reported as
+released.
+
+The test-only `dirfd_vfs_faults.so` links the unmodified VFS source with
+`--wrap` libc shims ([`test_faults.c`](../../prototypes/sqlite-dirfd-vfs/test_faults.c)).
+Its C probe and [SQL suite](../../prototypes/sqlite-dirfd-vfs/test_dirfd_vfs_faults.py)
+cover these cases:
+
+| Required case | Test | Assertion |
+|---|---|---|
+| SHM allocation (`fallocate` ENOSPC/EDQUOT) | probe 1; `test_shm_allocation_failure_on_open_is_reported_and_retryable`, `test_shm_growth_allocation_failure_rejects_transaction_and_retries` | `SQLITE_IOERR_SHMSIZE`, no pointer and no new mapping; existing region data intact; retry succeeds; transaction rejected and committed count unchanged; later growth past 32 KiB commits 4301 rows |
+| Growth-lock unlock failure | probe 2; `test_growth_unlock_failure_latches_the_connection_until_close` | `SQLITE_IOERR_SHMLOCK` latched on later map and lock calls; the peer gets `SQLITE_BUSY` until the latched connection unmaps; committed data unchanged |
+| Unlock plus `munmap` failure | probe 3 | Tentative mapping retained (counted in maps, including deleted files) and released by the next unmap |
+| Repeated `munmap` failure | probe 4 | `SQLITE_IOERR_SHMMAP` on every attempt; no re-map; release after disarm; reopen succeeds |
+| File `fsync`/`fdatasync`, directory fsync | probe 5; journal, directory and WAL commit tests | `SQLITE_IOERR_FSYNC` or `SQLITE_IOERR_DIR_FSYNC`; a failed directory sync stays owed until it succeeds; a delete reports `DIR_FSYNC` after unlinking; rollback-journal commits do not become visible; WAL keeps prior data (replay of the reported frame is allowed) |
+| Database lock-release failure | probe 6 | `SQLITE_IOERR_UNLOCK` keeps exclusion until a full unlock |
+
+The CI job `deterministic-native` now forces a build of the fault extension. It
+runs both suites under `make test`, runs the GCC analyzer on `test_faults.c`,
+runs both suites under ASan/UBSan, and runs the owner-VFS tests with
+`SYNAI_REQUIRE_DIRFD_VFS=1` against the freshly built `dirfd_vfs.so`.
+
+**Status: IMPLEMENTED_UNTESTED until a CI run of `d94bd60` or later.** The
+local sandbox has no `/usr/include`, so the changed C code and `test_faults.c`
+have not been compiled anywhere. CI run 46095600898 covers only `1c87b0e`.
+
+**Newly executed locally**, against working-tree content identical to
+`d94bd60`. Environment: Ubuntu 26.04, `.venv/bin/python` 3.14.4,
+SQLite 3.46.1, `TMPDIR=/home/luser/synai`, `-B`, Bubblewrap.
+
+- Owner-VFS module: 11 passed. The child used the retained October 14
+  `dirfd_vfs.so` (SHA-256 `d7f4d4c9…22c5`), copied to a private 0500 file. It
+  therefore verifies the Python binding and owner path, not the changed C code.
+- Focused owner, owner-VFS, supervision and safety-transition modules:
+  82 passed. This includes a rerun of the 23-test baseline.
+- The fault suite locally: 8 skipped (no build). With
+  `SYNAI_REQUIRE_DIRFD_VFS=1` it fails at class setup, as designed.
+- Mutation check: loading the unsealed source instead of the memfd fails the
+  child test.
+- Grouped full discovery results are in the
+  [verification report](../development/phase-13-verification.md).
+
+**Review.** Two `SynAI Security Reviewer` rounds (read-only, same model family;
+the reviewer ran no commands).
+
+- Round 1 findings:
+  - MEDIUM: the extension's bytes could be rewritten between hashing and
+    `dlopen` by a same-UID writer.
+  - LOW: `dlopen` could reuse an object already loaded under the same name.
+  - LOW: the maps check missed mappings of deleted files.
+  - LOW: a test name overclaimed what it checked.
+- All four were repaired with the sealed memfd, the post-load mapping check,
+  deleted-file matching and the rename.
+- Round 2 found no new or remaining high-confidence issue. Two caveats remain:
+  - The mapping check detects a reused object only after its init code has run.
+    The result is still poisoned and refused.
+  - Behaviour under `vm.memfd_noexec=1` is unconfirmed. It is an availability
+    risk only: the binding still fails closed.
+
+This is not independent acceptance review.
+
+**Not established:**
+- A distinct owner UID, or socket/key/state custody.
+- Protection against a hostile same-UID process (ptrace, or direct
+  DB/WAL/SHM mutation or truncation) — still HIGH.
+- Memory safety of the native VFS beyond the pending CI sanitizer run.
+- Real `ENOSPC`/`EDQUOT`, SIGBUS or power-loss behaviour. All faults here are
+  libc-wrapper injections.
+- Campaign 6 evidence.
+
+Registry production integration remains **NO-GO**.
 
 ## Storage invariants
 

@@ -499,3 +499,45 @@ Still unimplemented:
 
 The tests simulate the Broker identity in a single UID. They are protocol and
 compatibility evidence only, never isolation evidence.
+
+## Fault build and owner binding (Class A, local commit `d94bd60`)
+
+**Fault build.** `make faults` builds the test-only `dirfd_vfs_faults.so`
+(ignored by Git). It links the unmodified `dirfd_vfs.c` with `test_faults.c`
+using `-Wl,--wrap` for these libc calls:
+- `fallocate`/`fallocate64`;
+- `fsync` and `fdatasync`;
+- `fcntl`/`fcntl64`, intercepting only OFD unlocks;
+- `munmap`.
+
+It registers SQL controls (`dirfd_fault_arm`, `dirfd_fault_disarm`,
+`dirfd_fault_hits`) and the C probe `dirfd_vfs_fault_probe(root_fd)`, all
+direct-only.
+
+`make test` runs `test_dirfd_vfs.py` and `test_dirfd_vfs_faults.py` in separate
+processes, because VFS registration is process-wide. The fault suite skips
+unless the build exists. With `SYNAI_REQUIRE_DIRFD_VFS=1` it fails instead of
+skipping.
+
+**Fix in `dirfd_vfs.c`.** A failed `munmap` in `xShmUnmap` now keeps the region
+and latches `SQLITE_IOERR_SHMMAP`, so later unmap/close calls retry it. It is
+never reported as released or reissued. Before this fix, the pointer was
+cleared even when the unmap failed.
+
+**Binding into the registry owner.**
+[`synai/broker/registry_vfs.py`](../../synai/broker/registry_vfs.py) loads a
+digest- and version-pinned build of this extension from a sealed memfd into
+`RegistryOwnerServer`'s registry. The binding is explicit; nothing uses it by
+default. The test
+[`tests/test_broker_registry_owner_vfs.py`](../../tests/test_broker_registry_owner_vfs.py)
+copies the built `.so` to a private 0500 file and pins its digest.
+
+**Verification status.**
+- The changed C code and `test_faults.c` are **not compiled locally**, because
+  the sandbox has no `/usr/include`. They are first exercised by the CI
+  `deterministic-native` job on a pushed commit.
+- The owner path was verified locally only against the retained October 14
+  binary.
+
+The fault-case table, evidence and limits are in the
+[A.5 acceptance section](../../docs/security/phase-13f-a5-acceptance.md#pinned-vfs-inside-the-owner-and-native-fault-coverage-class-a).

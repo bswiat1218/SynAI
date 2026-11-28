@@ -434,3 +434,94 @@ Broker **NO-GO**; owner and supervisor activation **NO-GO** until OS identity,
 custody, cgroup and VM evidence exist.
 
 Final-code rerun after re-review repairs (this session): the grouped full discovery ran 830 tests, OK, 4 skipped, in 291.6s. The focused `test_broker_supervision`, `test_broker_registry_owner` and `test_broker_safety_transitions` modules ran 71 tests, OK; this includes the 23-test safety-transition baseline, which was rerun.
+
+## CI reconciliation and pinned-VFS owner addendum (2026-11-28)
+
+### GitHub Actions run 46095600898 (applies only to `1c87b0e`)
+
+The run was inspected through the GitHub API. The agent did not execute it.
+
+- Trigger: push of `1c87b0eb553fcc083ed07fa4f7fe0ffd19c5d1d5`.
+- Workflow: `.github/workflows/ci.yml`.
+- Attempt 1, created 2026-11-28T01:56:39Z, concluded success.
+
+| Job | Job ID | Runner | Conclusion |
+| --- | --- | --- | --- |
+| tests (3.12) | 140826101244 | ubuntu-latest | success |
+| tests (3.13) | 140826100938 | ubuntu-latest | success |
+| tests (3.14) | 140826101121 | ubuntu-latest | success |
+| deterministic-native | 140826101160 | ubuntu-24.04 | success |
+
+**What the `deterministic-native` job exercised at `1c87b0e`**, with every step
+succeeding:
+
+- A dependency check with SQLite 3.45.1 and development headers.
+- Rust 1.99.0 for the `abi`, `native`, `quota-inspector` and `protocol` crates:
+  `cargo test` (debug and release), builds, `fmt --check` and
+  `clippy -D warnings`.
+- `make -B test`: a forced current-source build of `dirfd_vfs.so` and
+  `test_probe.so`, plus `test_dirfd_vfs.py`. This includes the native
+  allocation probe and the SHM `fallocate`/terminal-unlock repairs.
+- `test_owner.py` in a venv built from `/usr/bin/python3`.
+- `gcc -fanalyzer -Werror` on `dirfd_vfs.c` and `test_probe.c`.
+- An ASan/UBSan rebuild plus `test_dirfd_vfs.py`.
+
+The three Python jobs ran `pip install -e .` and `unittest discover -s tests -v`.
+
+**What the run does not show.**
+- Job logs return HTTP 403 (admin rights required), so per-test counts and
+  CI-side skips cannot be observed; only step conclusions are visible.
+- It does not cover the allocation, unlock, `munmap` or fsync fault injection,
+  which did not exist at `1c87b0e`.
+
+**How the run relates to local results.**
+- It changes the earlier "current-source native build/analyzer/sanitizer
+  BLOCKED" status for `1c87b0e`'s C sources to CI-executed. The local blocker
+  remains: there is no `/usr/include`.
+- The local Python skips (4 opt-in container/Ollama tests) belong to the local
+  grouped-discovery command and environment.
+- The four local Rust `InventoryAuthorityUnavailable` failures belong to the
+  local sandbox, where the ancestry is not root-owned. The success of CI's
+  Rust step is not evidence about those local failures, and vice versa.
+
+### This continuation (local commit `d94bd60`)
+
+Implementation, the fault-case table and the review are in the
+[A.5 section](../security/phase-13f-a5-acceptance.md#pinned-vfs-inside-the-owner-and-native-fault-coverage-class-a).
+Campaign 1 Stage A's first missing prerequisite is recorded under the A.5
+incident note.
+
+Newly executed against `d94bd6093fb3424ce3e9f245f9ceeb5222e4d558`, or against a
+working tree identical to it. Environment: Ubuntu 26.04, `.venv/bin/python`
+3.14.4, SQLite 3.46.1, Bubblewrap.
+
+| Command (repository root) | Result |
+| --- | --- |
+| `TMPDIR=/home/luser/synai PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B -m unittest tests.test_broker_registry_owner_vfs` | 11 passed; the child process ran 3 of them on the retained Oct 14 `.so` |
+| `... -m unittest tests.test_broker_registry_owner tests.test_broker_registry_owner_vfs tests.test_broker_supervision tests.test_broker_safety_transitions` | 82 passed, including a rerun of the 23-test baseline |
+| `env -u TMPDIR PYTHONPATH=tests .venv/bin/python -B <session>/files/phase13/run_discovery.py` | **841 run, OK, 4 opt-in skips**, 289.7 s (log `discovery-d94bd60.log`) |
+| `... -m unittest discover -s prototypes/sqlite-dirfd-vfs -p test_dirfd_vfs_faults.py` | 8 skipped (no fault build); fails at class setup when `SYNAI_REQUIRE_DIRFD_VFS=1`, as designed |
+| Mutation: load the unsealed source instead of the memfd | Child test fails; the source was restored |
+| `git diff --check`; AST parse of changed Python; YAML parse of `ci.yml` | passed |
+
+**A rejected run.** An earlier grouped discovery, before the memfd repair,
+inherited `TMPDIR=/home/luser/synai` for its default group. Its result (839 run,
+16 failures, 139 errors) comes from the source-tree storage guard in non-Broker
+modules. It is a harness invocation error and does not count. Its log is kept as
+`discovery-vfs-owner-inherited-tmpdir-FAILED.log`. The correctly invoked rerun
+before the repair gave 839 run, OK, 4 skipped.
+
+**Still requires a push.**
+- The first compilation of the changed `dirfd_vfs.c` and of `test_faults.c`.
+- The native fault probe and the SQL fault suite.
+- The analyzer and ASan/UBSan runs over both.
+- The owner-VFS tests against a freshly built `.so`.
+- The Python 3.12 and 3.13 matrix for the new modules.
+- A Rust rerun at the new SHA.
+
+None of these is claimed until a CI run of `d94bd60` or later is observed.
+
+GO/NO-GO is unchanged:
+- Isolated VM: **NO-GO** (no manifest; Campaign 1 Stage A is unaccepted).
+- Production Broker and registry activation: **NO-GO**.
+- Continuing authorized offline work: **GO**.
