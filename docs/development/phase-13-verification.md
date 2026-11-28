@@ -93,8 +93,30 @@ use `PYTHONPATH=tests`.
 | Initial all-web discovery | 175 run, 1 directory-move permission error, 3 opt-in skips |
 | Final `-m unittest test_web_snapshot_journal test_web_distributed -q` | **140 OK**: 51 journal + 89 distributed, zero skips |
 | Final `-m unittest discover -s tests -p 'test_web*.py' -q` | **178 run, 175 passed, 3 opt-in skips**, no failures/errors |
-| `-m unittest discover -s tests -q` | **971 run, 634 passed, 36 failures, 261 errors, 4 opt-in skips** |
+| `-m unittest discover -s tests -q` | **971 run, 670 passed, 36 failures, 261 errors, 4 opt-in skips** |
 | `git diff --check` | Passed |
+
+Re-verification of commit `ca53ec05411b938cb63a3862ce71e22b08d251c5` with
+`python3.12` **3.12.11** (no `PYTHONPATH`, module form `tests.<module>`):
+journal module **51 OK**; journal + distributed **140 OK**; original
+`test_substituted_descendant_is_preserved` **1 OK**; all nine `test_web*`
+modules **178 run, OK, 3 skips**; full discovery **971 run, 36 failures,
+261 errors, 4 skips**, every failure/error in `test_broker*` or
+`test_quota_inspector_prototype` (261 `Filesystem ancestor is untrusted`,
+19 Rust fixture readiness, remaining ownership-code mismatches). `synai/broker`
+does not import `synai.web` and was not changed. Running the new journal tests
+against the `2d2b623` sources (exported to a temporary directory) gave 5
+failures and 30 errors. Several errors come only from the absent v11 column.
+However, the behavioral regressions
+`test_shortened_sealed_content_retaining_inode_is_preserved`,
+`test_incomplete_sealed_inventory_is_preserved` and
+`test_recreated_file_with_reused_journal_identity_is_preserved` failed because
+the old recovery **deleted** the tampered `objects/0000` (`FileNotFoundError`
+on the retained-bytes assertion). The original CI test's substitute
+(`b"substitute"`, 10 bytes) is shorter than the expected object
+(`b"print('a')\n"`, 11 bytes), so the old digest skip applies exactly if the CI
+filesystem reused the unlinked inode. This is consistent with, but does not
+prove, inode reuse in run 46180051806.
 
 The full suite's failures/errors are confined to 12 `test_broker*` modules
 and `test_quota_inspector_prototype`: filesystem ownership refusals and Rust

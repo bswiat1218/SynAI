@@ -27,8 +27,9 @@
   test_web_distributed -q`: **140 OK**, no skips;
   `... -B -m unittest discover -s tests -p 'test_web*.py' -q`:
   **178 run, 3 opt-in skips**, no failures/errors;
-  `... -B -m unittest discover -s tests -q`: **971 run, 36 failures,
-  261 errors, 4 opt-in skips**. All failures/errors are in the 13 documented
+  `... -B -m unittest discover -s tests -q`: **971 run, 670 passed, 36 failures,
+  261 errors, 4 opt-in skips**. Re-verified on system `python3.12` 3.12.11
+  with identical counts; old-source regression evidence is in the addendum. All failures/errors are in the 13 documented
   Broker/quota modules on restricted `/tmp`; none in affected modules.
   `pip check` and `git diff --check` passed. Exact preliminary failures,
   crash boundaries, regressions and limitations are in the addendum.
