@@ -1037,7 +1037,8 @@ the historical A.5 and host sandbox remain **NO-GO**.
 
 ## Python 3.12-only policy migration — 2026-11-28
 
-**Policy implemented; full acceptance remains blocked by the current sandbox.**
+**Repository-level CI verification passed; separate host/runtime acceptance
+remains blocked.**
 This work started from clean `main` at
 `ca3c2a1cb1ff57fdba1c453f1531a4084294c26c`. The user reported that GitHub
 Actions run 46167679282 passed four jobs, including 918 Python 3.12 tests
@@ -1050,6 +1051,60 @@ compiler-analysis, sanitizer and cross-language checks. The maintained Core
 fixture and Playwright image use Python 3.12. The legacy sandbox image probe
 still checks a minimum Python version inside user-provided task images; its
 readiness and isolation checks were not changed.
+
+### GitHub CI reconciliation — run 46171604995
+
+The public GitHub Actions API reports that
+[run 46171604995](https://github.com/bswiat1218/SynAI/actions/runs/46171604995)
+completed **successfully** for the pushed commit
+`ba02f679a83ca612b14620b28cc2397be817b04e` on `main`. Both jobs started
+2026-11-28T17:39:02Z:
+
+| Job | Conclusion | Verified steps |
+| --- | --- | --- |
+| [`tests` 141061044350](https://github.com/bswiat1218/SynAI/actions/runs/46171604995/job/141061044350) | Success, completed 17:41:04Z | CPython **3.12.16**, dependencies installed; full `unittest discover -s tests -v` ran **919 tests, 31 skipped**, in 109.466 s. |
+| [`deterministic-native` 141061044108](https://github.com/bswiat1218/SynAI/actions/runs/46171604995/job/141061044108) | Success, completed 17:41:06Z | CPython **3.12.3**, SQLite **3.45.1**; all four Rust crates' debug/release tests, builds, formatting and clippy; VFS **20**, fault injection **8**, protected-owner **7+11**, cross-language **26**, GCC analyzer and ASan/UBSan **20+8**. Those Python native selections had no skips. |
+
+Of the Python job's 31 skips, **25** required the Rust fixture harness,
+**1** required the native integration executable, and **1** required the
+VFS extension; all 27 were exercised by the successful cross-language and
+protected-owner native steps. The other four were explicitly opt-in: three
+container integration cases and the live Ollama smoke test. The historical
+918-test/31-skip user report above refers to a different run.
+
+Both public check-run annotations reported a non-failing Node.js 20 action
+deprecation warning: GitHub forced the pinned actions to Node.js 24. No
+Node.js tooling was changed as part of this migration.
+
+Public run/job metadata was retrieved without credentials or repository
+mutation:
+
+```sh
+curl -fsS -H 'Accept: application/vnd.github+json' \
+  -H 'X-GitHub-Api-Version: 2022-11-28' \
+  https://api.github.com/repos/bswiat1218/SynAI/actions/runs/46171604995
+curl -fsS -H 'Accept: application/vnd.github+json' \
+  -H 'X-GitHub-Api-Version: 2022-11-28' \
+  'https://api.github.com/repos/bswiat1218/SynAI/actions/runs/46171604995/jobs?per_page=10'
+git ls-remote origin refs/heads/main
+```
+
+Unauthenticated requests to `/actions/jobs/141061044350/logs` and
+`/actions/jobs/141061044108/logs` returned HTTP 403. Existing environment
+authorization then retrieved both logs successfully; no credential is
+recorded here. The downloaded job-log SHA-256 values were:
+
+| Job | SHA-256 |
+| --- | --- |
+| `tests` | `a507ba99eb8b2d4591282f28f4746c6f429dc11404c46c79e7d427453fc5dd89` |
+| `deterministic-native` | `37107cf5c8b06a8968db18691722b33bab25a9004008ac7f683c017d427587c7` |
+
+GitHub CI establishes repository-level Python and deterministic-native
+verification; it does not qualify the actual host, deployed identity,
+container runtime, physical storage enforcement, protected registry owner,
+recovery or power-loss behavior. The local sandbox results below are retained
+as environment-specific evidence and do not require a local rerun to accept
+this Python policy.
 
 ### Interpreter and dependencies
 
@@ -1106,8 +1161,8 @@ passed **20 VFS and 8 fault tests**. An ASan/UBSan build of the same native
 sources passed **20 and 8**, with no skips and `detect_leaks=0`; GCC
 `-fanalyzer` passed all three C sources. Owner prerequisite and pinned-owner
 tests passed **7 and 11** without skips. These executions predate the final
-CI count/skip guard and do not establish that the revised workflow has passed
-on its pinned SQLite 3.45.1 runner.
+CI count/skip guard and do not by themselves establish that the revised
+workflow passed; the later GitHub CI run above supplies that evidence.
 
 An earlier focused run of 355 tests had one Broker watchdog call-count
 timeout while Rust builds were competing for resources; the same test passed
@@ -1123,8 +1178,11 @@ finding, but independent model identity and an independent HEAD comparison
 could not be verified. No container was executed, no host package installed,
 and no Broker or sandbox readiness gate changed.
 
-**Next:** rerun full Python discovery, the native sanitizer block and the
-26-test cross-language gate in an authorized environment providing a trusted
-ext-family scratch path and the required root-owned ancestry for native
-inventory fixtures. Run the revised GitHub workflow after separate push
-authorization. Existing A.5 and host acceptance remain **NO-GO**.
+**Next offline milestone:** make Core snapshot storage crash-recoverable and
+bounded. Journal ownership of snapshot-commit staging across publication and
+crashes, retain or quarantine unknown objects, and account for bytes and
+inodes in uploads, committed objects, staging, source views and retained
+quarantined data. Add deterministic crash, concurrency and exhaustion cases;
+physical enforcement still requires separately authorized host evidence.
+Then provide a supervised index/context worker with hard resource and
+cancellation bounds. Existing A.5 and host acceptance remain **NO-GO**.

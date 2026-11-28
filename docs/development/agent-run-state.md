@@ -1,5 +1,41 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Python 3.12 CI reconciliation — 2026-11-28T17:44Z
+
+- Scope: reconcile the pushed Python 3.12 migration and identify the next
+  offline milestone. At reconstruction, clean `main` and remote
+  `origin/main` both pointed to
+  `ba02f679a83ca612b14620b28cc2397be817b04e`. Documentation-only local
+  commit authorized; no push, sandbox reconfiguration, host mutation or
+  Broker activation.
+- GitHub Actions [run 46171604995](https://github.com/bswiat1218/SynAI/actions/runs/46171604995)
+  completed successfully for that exact commit. The Python 3.12 `tests` job
+  used Python **3.12.16** and ran **919 tests with 31 skips**. Authenticated
+  logs show 27 native-fixture skips in that job were exercised by the
+  deterministic-native job; the other four were opt-in container/Ollama
+  tests.
+- Every `deterministic-native` step passed with Python **3.12.3** and SQLite
+  **3.45.1**: all Rust crates, VFS/fault **20+8**, protected-owner **7+11**,
+  cross-language **26**, GCC analysis and ASan/UBSan **20+8**, without skips
+  in those Python native selections. An unauthenticated log request returned
+  HTTP 403; existing authorized access provided both raw job logs.
+- Python 3.12 standardization is **verified at repository CI level**.
+  Earlier local `/tmp` ownership/tmpfs failures remain historical sandbox
+  limitations, not a reason to require another local run. Both jobs emitted
+  non-failing Node.js 20 action deprecation warnings. CI is not evidence of
+  the real host, protected-owner deployment or production readiness.
+- Next offline milestone: make Core snapshot storage crash-recoverable and
+  bounded by accounting for committed objects, uploads, staging and source
+  views, including bytes, inodes and quarantined data. Start with a durable
+  ownership journal and crash tests for interrupted snapshot publication;
+  preserve unknown objects and existing fail-closed admission. Follow with
+  a supervised index/context worker that has hard resource and cancellation
+  bounds. Actual storage enforcement, runtime isolation, recovery and
+  power-loss qualification require separately authorized host evidence.
+- The [verification report](phase-13-verification.md#github-ci-reconciliation--run-46171604995)
+  records sources and distinctions. The existing A.5 and host readiness
+  decisions remain **NO-GO**.
+
 ## Python 3.12-only policy — 2026-11-28T17:32Z
 
 - Scope: the requested Python 3.12 policy, CI and maintained development
@@ -45,14 +81,13 @@
   storage inside the source checkout; the missing build capabilities above
   caused additional failures. A trusted sibling temp path and the dynamic
   interpreter passed 14 representative regressions plus all 21 supervision
-  tests. Full discovery will run from the isolated source copy.
+  tests. The later local full-discovery result is recorded below.
 - Rust's ABI crate passed its debug/release tests and checks. The native
   crate's debug run twice reported **54 passed, 4 failed**: its inventory
   fixture requires UID/GID 0 ancestors, but this sandbox exposes `/home`,
   `/home/luser` and the checkout as UID/GID 1000 and `/tmp` as 65534.
-  No permissions, identities or trust checks were changed. Continue the
-  independent Rust and cross-language checks; a root-owned-ancestor
-  environment is required to rerun those four tests.
+  No permissions, identities or trust checks were changed. The later GitHub
+  CI run passed the required Rust and cross-language checks.
 - GCC `-fanalyzer` passed for all three VFS C sources. The ASan/UBSan build
   passed **20 VFS and 8 fault tests** with leak detection disabled, then the
   ordinary native binaries were rebuilt in scratch. One fixture-harness
@@ -77,12 +112,10 @@
   insufficient-count, skipped and missing-extension controls passed. A
   focused read-only review found no further actionable issue; independent
   model identity and an independent HEAD comparison were not verified.
-- Next: after the requested local commit, rerun full Python, native sanitizer,
-  cross-language and the four Rust inventory tests in an authorized
-  environment with trusted ext-family scratch and root-owned ancestry.
-  Obtain separate push authorization before remote CI. Detailed commands,
-  skips and limitations are in the
-  [verification report](phase-13-verification.md#python-312-only-policy-migration--2026-11-28);
+- The former repository-verification rerun request is superseded by the
+  passing GitHub CI reconciliation above; local constraints remain recorded
+  as historical observations. Detailed commands, skips and limitations are
+  in the [verification report](phase-13-verification.md#python-312-only-policy-migration--2026-11-28);
   historical results and the A.5 NO-GO remain unchanged.
 
 ## CI regression at db3a51b — 2026-11-28T16:53Z
