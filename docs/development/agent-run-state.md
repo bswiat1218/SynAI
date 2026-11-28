@@ -1,5 +1,39 @@
 # Phase 13 autonomous engineering checkpoint
 
+## CI regression at db3a51b — 2026-11-28T16:53Z
+
+- Scope: repair the publication-sync test only, from clean `main` at
+  `db3a51b82c489f4959b7ae5aa541f643bafe6492`. No production snapshot change,
+  native-check removal, host mutation, execution activation or push.
+- Public API confirmed run 46160277665 failed its three Python jobs and
+  passed deterministic-native. Raw logs returned HTTP 403; the operator's
+  916/one-failure/31-skip counts are attributed, not newly retrieved.
+- Reproduced the wrong first-sync lookup with an additional real staging-root
+  fsync. The test now checks the sealing-to-publication interval and post-rename
+  parent sync. Added positive earlier-sync and negative root-first controls;
+  the latter checks both view and snapshot publication.
+- Targeted three-test selections and full affected modules (102 tests) passed
+  on Python 3.12.11, 3.13.5 and 3.14.4. The initial 3.13 selection had three
+  import errors because `cryptography` was missing; a disposable venv with
+  declared dependencies was created only after that failure.
+- Full grouped discovery on 3.14 ran 918 tests, no failures/errors, four
+  explicit container/Ollama skips. Full 3.12 and 3.13 each ran 918 with
+  three failures, zero errors and four skips. Their unchanged Broker tests
+  require SQLite extension loading (absent on both pyenv builds) and one
+  two-second fixture failed its entry wait. All Core/general tests passed.
+  Commands and results are in the
+  [verification report](phase-13-verification.md#ci-publication-sync-regression-at-db3a51b--2026-11-28).
+- Final diff review and whitespace check passed. The local commit containing
+  this checkpoint is titled "Check snapshot sync ordering at publication";
+  its SHA is in the user handoff. No push. Disposable validation scratch
+  artifacts are cleaned after evidence recording.
+- Next: after operator push authorization, run `git push origin HEAD:main`
+  and verify all three remote Python jobs plus deterministic-native. Do not
+  replace missing interpreter support with test skips or runtime bypasses.
+  The snapshot-commit orphan review,
+  physical accounting, hard worker bounds, independent review and real host
+  runtime/power-loss acceptance blockers remain unchanged. A.5 remains NO-GO.
+
 ## Single-host reassessment — 2026-11-28T03:02Z
 
 - Scope: the user's single-host completion request; clean `main` at

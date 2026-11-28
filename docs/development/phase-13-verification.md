@@ -840,3 +840,197 @@ repairs, but its follow-up failed with a provider HTTP 422 refusal. Its
 independent model identity was not established and no fresh independent
 re-review of the final code is claimed. Local review also reproduced the
 upload-admission and repeated-shutdown-cancellation races shown above.
+
+### CI publication-sync regression at db3a51b — 2026-11-28
+
+Started from clean `main` at `db3a51b82c489f4959b7ae5aa541f643bafe6492`,
+equal to local `origin/main`. Public GitHub API metadata independently
+confirmed [run 46160277665](https://github.com/bswiat1218/SynAI/actions/runs/46160277665)
+used this SHA, failed all three Python matrix jobs, and passed
+`deterministic-native`. The operator reported 916 tests, one failure and
+31 skips in each Python job, with `6 not less than 0` in the bottom-up sync
+test. The unauthenticated job-log request returned HTTP 403 (curl exit 22);
+raw CI counts and stack traces were not newly retrieved.
+
+**Root cause:** the test searched the first matching device/inode in all
+directory syncs since upload creation. That is not the final sealing
+boundary. Upload directories are synced and later removed before views are
+created; their inode numbers may be reused. An earlier sync of the same
+directory is also legitimate. The reported view-root position 0 is consistent
+with reuse of the first upload-directory inode; CI inode reuse itself was
+not independently observed. A deterministic local reproduction added a real
+staging-root fsync before `_write_snapshot_tree`: the old assertion failed
+with `3 not less than 2`, even though final bottom-up sealing was unchanged.
+The unmodified standalone test passed locally.
+
+Production `_seal_owned_directory` recursively seals/fsyncs children before
+fsyncing their root. Both commit and view materialization call it before
+no-replace publication, then fsync the publication parent before recording
+metadata readiness. Those functions, `_fsync_directory`, native checks,
+durability and execution gates are unchanged.
+
+The test now captures only syncs from each sealing boundary up to publication,
+asserts that every fixture child directory precedes its root, and requires a
+parent sync after rename for both snapshot and source view. A positive
+regression supplies an earlier staging-root sync. A negative regression
+performs a real root-first fsync and suppresses the late root sync; it proves
+the same assertion rejects this violation for both publication types.
+
+Verification command notation for this addendum:
+
+- `E` is `env -u TMPDIR PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost`.
+- `P14` is `.venv/bin/python -B` (3.14.4).
+- `P12` is `env PYENV_VERSION=3.12.11 python3.12 -B`.
+- `P13` is `/tmp/synai-ci-db3a51b-313.gcLjVe/venv/bin/python -B` (3.13.5).
+- `T` is the three separate unittest arguments
+  `tests.test_web_distributed.DistributedFoundationTests.test_view_and_snapshot_directories_are_synced_bottom_up`,
+  `tests.test_web_distributed.DistributedFoundationTests.test_publication_sync_order_ignores_earlier_root_sync`,
+  `tests.test_web_distributed.DistributedFoundationTests.test_publication_sync_order_detects_parent_before_child`.
+- `M` is `tests.test_web_distributed tests.test_web_foundation`.
+
+| Command | Exit / run / fail / error / skip |
+| --- | --- |
+| `E P14 -m unittest -v` followed by the original failing selector only, before changes | 0 / 1 / 0 / 0 / 0 |
+| `env -u TMPDIR PYTHONDONTWRITEBYTECODE=1 P14 -` with the old test and the real pre-sealing root-fsync injection described above | 1 / 1 / 1 / 0 / 0 |
+| `E P14 -m unittest -v T` | 0 / 3 / 0 / 0 / 0 |
+| `E P12 -m unittest -v T` | 0 / 3 / 0 / 0 / 0 |
+| `E env PYENV_VERSION=3.13.5 python3.13 -B -m unittest -v T`, before dependency restoration | 1 / 3 / 0 / 3 / 0; missing `cryptography` |
+| `E P13 -m unittest -v T`, after dependency restoration | 0 / 3 / 0 / 0 / 0 |
+| `E P14 -m unittest M` | 0 / 102 / 0 / 0 / 0 |
+| `E P12 -m unittest M` | 0 / 102 / 0 / 0 / 0 |
+| `E P13 -m unittest M` | 0 / 102 / 0 / 0 / 0 |
+| `E P14 -m unittest -v` followed by the original failing selector only, after changes | 0 / 1 / 0 / 0 / 0 |
+
+Python 3.12/3.13 shims initially required their explicit `PYENV_VERSION`.
+The existing 3.13 interpreter lacked declared dependencies. Only after that
+import failure, a disposable venv was created using
+`env PYENV_VERSION=3.13.5 python3.13 -m venv /tmp/synai-ci-db3a51b-313.gcLjVe/venv`
+and populated with its `python -m pip install -e .` (exit 0). No host
+installation, dependency-manifest edit or existing environment replacement.
+The 3.14 and original 3.13 `pip check` commands passed; the latter did not
+prove the missing project dependencies existed.
+
+Full-suite command prefix `G` is
+`env -u TMPDIR -u AGENT_CONTAINER_TESTS -u SYNAI_RUN_CONTAINER_TESTS -u SYNAI_TEST_CONTAINER_IMAGE -u SYNAI_RUN_OLLAMA_SMOKE PYTHONPATH=.:tests PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost`.
+The commands were `G P14 /tmp/synai-ci-regression-discovery.py`,
+`G P12 /tmp/synai-ci-regression-discovery.py` and
+`G P13 /tmp/synai-ci-regression-discovery.py`, redirected respectively to
+`/tmp/synai-ci-db3a51b-{314,312,313}.log`; the shell retained the Python exit
+code after printing the final 18 lines.
+
+The disposable runner discovers the **entire** standard suite, validates the
+repository fixture root using production `Directory.revalidate()`, and
+partitions by module using the same previously documented grouping. Core
+must use default `/tmp`; Broker fixtures use the trusted repository root
+because the sandbox's `/tmp` ancestry is untrusted to Broker. Each discovered
+test runs once; no filter discards tests. The reproduction logic is:
+
+```python
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from synai.broker.filesystem import Directory
+
+def flatten(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from flatten(test)
+        else:
+            yield test
+
+def main():
+    root = Path.cwd()
+    authority = Directory(root)
+    authority.revalidate()
+    authority.close()
+    cases = list(flatten(unittest.defaultTestLoader.discover("tests")))
+    groups = {False: [], True: []}
+    for test in cases:
+        module = type(test).__module__.rsplit(".", 1)[-1]
+        broker = (
+            module.startswith("test_broker") and module != "test_broker_authority"
+        ) or module == "test_quota_inspector_prototype"
+        groups[broker].append(test)
+    results = []
+    for broker, tests in groups.items():
+        if broker:
+            os.environ["TMPDIR"] = str(root)
+        else:
+            os.environ.pop("TMPDIR", None)
+        tempfile.tempdir = None
+        results.append(unittest.TextTestRunner(verbosity=1).run(unittest.TestSuite(tests)))
+    return 0 if all(result.wasSuccessful() for result in results) else 1
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+```
+
+The executed runner additionally prints group sizes, exact skip reasons and
+aggregate counts. Keeping the main guard allows process-spawn fixtures.
+This grouping changes only test fixture roots, not production permission
+checks or test coverage.
+
+| Complete-discovery command | Exit / run / fail / error / skip |
+| --- | --- |
+| `G P14 /tmp/synai-ci-regression-discovery.py` | **0 / 918 / 0 / 0 / 4** |
+| `G P12 /tmp/synai-ci-regression-discovery.py` | **1 / 918 / 3 / 0 / 4** |
+| `G P13 /tmp/synai-ci-regression-discovery.py` | **1 / 918 / 3 / 0 / 4** |
+
+All three Core/general groups ran 519 tests, with no failures/errors and four
+opt-in skips. The Broker/fixture groups ran 399 tests: all passed on 3.14;
+3.12 and 3.13 each failed the same three unchanged tests:
+
+- `test_broker_registry_owner_vfs.PinnedVfsProcessTests.test_owner_registry_through_pinned_vfs_in_child_process`:
+  the child cannot load the VFS and fails class setup (zero child tests).
+- `test_broker_registry_owner_vfs.PinnedVfsFailClosedTests.test_unloadable_extension_with_matching_digest_poisons_the_process`:
+  refusal occurs before the expected load attempt/process-poison latch.
+- `test_broker_authority_lifetimes.AuthorityLatchTests.test_failure_during_successful_verification_cannot_repopulate_slots`:
+  the two-second `entered.wait(2)` fixture assertion fails.
+
+Both pyenv 3.12/3.13 builds have SQLite 3.46.1 but
+`hasattr(sqlite3.Connection, "load_extension")` is **False**, explaining the
+two VFS failures. No alternate `/usr/bin/python3.12` or
+`/usr/bin/python3.13` exists. The remaining timing-sensitive fixture also
+failed isolated runs; a diagnostic wrapper that only printed the unchanged
+`verify_startup` result passed once, then ordinary reruns failed again.
+This is not a green full-suite result or evidence that its failure is fixed.
+No Broker source, test deadline, native gate, interpreter extension API or
+test skip was changed to work around these limitations.
+
+For the isolated Broker command table, `B12` is
+`env TMPDIR=/home/luser/synai PYENV_VERSION=3.12.11 PYTHONDONTWRITEBYTECODE=1 python3.12 -B`;
+`B13` is
+`env TMPDIR=/home/luser/synai PYTHONDONTWRITEBYTECODE=1 /tmp/synai-ci-db3a51b-313.gcLjVe/venv/bin/python -B`.
+`A` is
+`tests.test_broker_authority_lifetimes.AuthorityLatchTests.test_failure_during_successful_verification_cannot_repopulate_slots`.
+
+| Command | Exit / run / fail / error / skip |
+| --- | --- |
+| `B12 -m unittest -v A` | 1 / 1 / 1 / 0 / 0 |
+| `B13 -m unittest -v A` | 1 / 1 / 1 / 0 / 0 |
+| `B12 -` loading `A`, with `verify_startup` wrapped only to print its original returned result | 0 / 1 / 0 / 0 / 0; printed `(False, ('filesystem_file_quota_mismatch',))` |
+| `B12 -m unittest -v A`, ordinary rerun | 1 / 1 / 1 / 0 / 0 |
+| `B13 -m unittest -v A`, ordinary rerun | 1 / 1 / 1 / 0 / 0 |
+
+The four skips are disposable Agent container, Core container isolation,
+configured service-image identity and live Ollama. No new skips were added.
+The other 27 CI skips do not recur locally because existing native/Rust
+fixture artifacts are available; this does not newly qualify their builds.
+Expected injected-error logging, Starlette deprecations, asyncio slow-task
+messages and the previously observed SQLite ResourceWarning remain.
+Dependency consistency checks passed for all three validation environments.
+`git diff --check` passed; production snapshot code and the entire CI workflow
+are unchanged. Temporary validation environments/scripts/logs are removed
+after their outcomes are recorded.
+
+**CI regression resolved locally; remote validation still required.**
+After operator authorization, `git push origin HEAD:main` publishes the local
+repair commit and triggers the unchanged three-Python and native workflow.
+No push was performed. Full 3.12/3.13 green local native integration still
+needs extension-capable interpreters and resolution/qualification of the
+unchanged two-second Broker fixture. These verification gaps do not justify
+changing gates. Unjournaled snapshot-commit orphans, complete physical
+view/staging accounting, hard index-worker bounds, fresh independent review
+and actual host isolation/recovery/power-loss acceptance remain unchanged;
+the historical A.5 and host sandbox remain **NO-GO**.

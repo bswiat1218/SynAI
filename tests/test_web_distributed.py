@@ -992,39 +992,84 @@ class DistributedFoundationTests(unittest.TestCase):
             ).fetchone())
 
     def test_view_and_snapshot_directories_are_synced_bottom_up(self) -> None:
+        self.assert_publication_sync_order()
+
+    def test_publication_sync_order_ignores_earlier_root_sync(self) -> None:
+        write = self.snapshots._write_snapshot_tree
+
+        def presync(staging, files, manifest, entries):
+            self.snapshots._fsync_directory(staging)
+            write(staging, files, manifest, entries)
+
+        with mock.patch.object(self.snapshots, "_write_snapshot_tree", side_effect=presync):
+            self.assert_publication_sync_order()
+
+    def test_publication_sync_order_detects_parent_before_child(self) -> None:
+        seal = self.snapshots._seal_owned_directory
+        for target_view in (False, True):
+            with self.subTest(view=target_view):
+                def root_first(root, identity, recorded, *, view):
+                    if view != target_view:
+                        return seal(root, identity, recorded, view=view)
+                    self.snapshots._fsync_directory(root)
+                    fsync = os.fsync
+
+                    def omit_late_root_sync(descriptor):
+                        info = os.fstat(descriptor)
+                        if (info.st_dev, info.st_ino) != (identity.st_dev, identity.st_ino):
+                            fsync(descriptor)
+
+                    with mock.patch("synai.web.snapshots.os.fsync", side_effect=omit_late_root_sync):
+                        seal(root, identity, recorded, view=view)
+
+                with mock.patch.object(self.snapshots, "_seal_owned_directory", side_effect=root_first):
+                    with self.assertRaisesRegex(AssertionError, "child must be synced before root"):
+                        self.assert_publication_sync_order()
+
+    def assert_publication_sync_order(self) -> None:
         synced: list[tuple[int, int]] = []
+        boundaries: dict[Path, int] = {}
+        publications: list[tuple[int, tuple[int, int]]] = []
         fsync = os.fsync
+        seal = self.snapshots._seal_owned_directory
+        publish = self.snapshots._publish_directory
 
         def capture(descriptor):
+            fsync(descriptor)
             info = os.fstat(descriptor)
             if stat.S_ISDIR(info.st_mode):
                 synced.append((info.st_dev, info.st_ino))
-            fsync(descriptor)
 
-        with mock.patch("synai.web.snapshots.os.fsync", side_effect=capture):
-            adapter = self.open_test_snapshot(b"pass")
-        snapshot_id = str(adapter.status["snapshot_id"])
-        adapter.close()
-        with self.database.connect() as connection:
-            view_root = connection.execute(
-                "SELECT device, inode FROM snapshot_views WHERE snapshot_id = ?", (snapshot_id,),
-            ).fetchone()
-            view_child = connection.execute(
-                "SELECT device, inode FROM snapshot_view_entries "
-                "WHERE snapshot_id = ? AND path = 'src'", (snapshot_id,),
-            ).fetchone()
-            snapshot_rows = {
-                row["path"]: row for row in connection.execute(
-                    "SELECT path, device, inode FROM snapshot_storage_entries "
-                    "WHERE owner_type = 'snapshot' AND owner_id = ?", (snapshot_id,),
+        def capture_seal(root, identity, recorded, *, view):
+            boundaries[root] = len(synced)
+            seal(root, identity, recorded, view=view)
+
+        def capture_publication(source, destination, *, view):
+            stage = synced[boundaries[source]:]
+            root = source.stat()
+            root_position = stage.index((root.st_dev, root.st_ino))
+            children = [path for path in source.rglob("*") if path.is_dir()]
+            self.assertTrue(children, "Fixture must exercise a child directory")
+            for child in children:
+                info = child.stat()
+                self.assertLess(
+                    stage.index((info.st_dev, info.st_ino)), root_position,
+                    "child must be synced before root at publication",
                 )
-            }
+            publish(source, destination, view=view)
+            parent = destination.parent.stat()
+            publications.append((len(synced), (parent.st_dev, parent.st_ino)))
 
-        def position(row):
-            return synced.index((int(row["device"]), int(row["inode"])))
-
-        self.assertLess(position(view_child), position(view_root))
-        self.assertLess(position(snapshot_rows["objects"]), position(snapshot_rows[""]))
+        with (
+            mock.patch("synai.web.snapshots.os.fsync", side_effect=capture),
+            mock.patch.object(self.snapshots, "_seal_owned_directory", side_effect=capture_seal),
+            mock.patch.object(self.snapshots, "_publish_directory", side_effect=capture_publication),
+        ):
+            adapter = self.open_test_snapshot(b"pass")
+        adapter.close()
+        self.assertEqual(len(publications), 2, "Both snapshot and view must be published")
+        for boundary, parent in publications:
+            self.assertIn(parent, synced[boundary:], "Publication parent must be synced after rename")
 
     def test_snapshot_view_recovers_at_maximum_file_count(self) -> None:
         digest = hashlib.sha256(b"").hexdigest()
