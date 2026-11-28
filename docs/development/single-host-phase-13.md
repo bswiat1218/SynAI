@@ -23,8 +23,11 @@ refusals and explicit approvals continue to apply.
 backend/session identity and, for verification, the `terminal` tool. Broker
 operations instead require separately signed claims and structured, restricted
 arguments. A path or local checkpoint is not a distributed authorization.
-The snapshot index now retains manifest-verified bytes and pins its view, but
-its parser deadline and cancellation are cooperative rather than preemptive.
+The snapshot index retains manifest-verified bytes and pins its view. The
+[supervised index/context worker](index-context-worker.md) now performs the
+entire source materialization, capture, indexing and context operation in a
+preemptible child with kernel limits. The synchronous adapter remains for
+trusted tests/development only and is not an untrusted-task fallback.
 Planner path validation still consults a filesystem view. The index is not a
 production task authority or a substitute for a protected execution workspace.
 Snapshot commits are journaled (`snapshot_commit_journal`, schema v10): the
@@ -170,10 +173,16 @@ existing runtime, stop rather than fall back to host execution or LXD.
    Core a runtime socket. Address local `Path`, session/backend identity,
    planner filesystem path validation, `preview`/preimage and verifier
    `terminal` assumptions explicitly. Before exposing snapshot indexing to
-   untrusted task inputs, provide a supervised index/context worker or
-   equivalent hard resource and cancellation bound: the existing token budget
-   and cooperative checks cannot interrupt `ast.parse`, tokenizer operations
-   or filesystem reads. Snapshot commit journaling and application-level
+   untrusted task inputs, use the implemented `SnapshotWorker` interface for
+   **all** source materialization, verification, index construction, queries
+   and context/expansion. Its fixed Python 3.12 child has hard CPU, address-space,
+   descriptor, process-creation, IPC and parent-enforced time bounds. Do not
+   substitute the synchronous adapter: token budgets and cooperative checks
+   cannot interrupt `ast.parse`, tokenizer operations or filesystem reads.
+   Bind worker outputs to the exact snapshot; expansion envelopes are scoped
+   to the issuing supervisor instance and are not durable task capabilities.
+   Parent control-plane metadata/fsync I/O and hostile same-UID host isolation
+   are not qualified by this milestone. Snapshot commit journaling and application-level
    byte/inode accounting are implemented offline; still verify physical
    storage limits (dedicated volume or quota) and power-loss recovery on the
    authorized host without touching unknown files, and resolve retained

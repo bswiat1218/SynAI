@@ -50,6 +50,11 @@ Retired local execution backends have no authority in the distributed design.
   association; it does not contain a server-resolvable local path.
 - Snapshot identity binds a project, source device, binding, canonical
   manifest and content digests. Its files are untrusted source input.
+- The [index/context worker](../development/index-context-worker.md) is a
+  fixed supervised Core subprocess for untrusted snapshot materialization,
+  verification, parsing and context generation. Kernel resource/process
+  limits and exact pidfd termination do not grant Broker authority or prove
+  hostile same-UID filesystem isolation. No browser task route is enabled.
 - Legacy path-based project identity and Phase 12 memory namespace are not
   distributed logical-project identities.
 - Broker allocation IDs and task claim IDs are not container IDs or

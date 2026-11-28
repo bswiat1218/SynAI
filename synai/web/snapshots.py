@@ -1369,11 +1369,18 @@ class SnapshotStore:
     def open_source(
         self, project_id: str, snapshot_id: str, now: int | None = None, *,
         cancellation: threading.Event | None = None,
+        expected_manifest_digest: str | None = None,
+        check_available: Callable[[], object] | None = None,
     ) -> SnapshotSource:
+        """Synchronous trusted-development adapter, not an untrusted-task fallback.
+
+        Future task flows must use SnapshotWorker, including construction.
+        """
         if cancellation and cancellation.is_set():
             raise InterruptedError("Snapshot source capture cancelled")
         return SnapshotSource(
             self, self.snapshot_status(project_id, snapshot_id, now), cancellation=cancellation,
+            expected_manifest_digest=expected_manifest_digest, check_available=check_available,
         )
 
     def _validate_client_manifest(self, value: object) -> tuple[list[dict[str, object]], int]:
@@ -3248,14 +3255,20 @@ class SnapshotSource:
     def __init__(
         self, store: SnapshotStore, status: dict[str, object], *,
         cancellation: threading.Event | None = None,
+        expected_manifest_digest: str | None = None,
+        check_available: Callable[[], object] | None = None,
     ) -> None:
         self.store = store
         self.status = status
         self.manifest = status["manifest"]
         self.root = store.views / str(status["snapshot_id"])
         expected = hashlib.sha256(canonical_json(self.manifest)).hexdigest()
-        if expected != status["manifest_digest"]:
+        if expected != status["manifest_digest"] or (
+            expected_manifest_digest is not None and expected != expected_manifest_digest
+        ):
             raise DistributedError("snapshot_integrity_error", "Committed snapshot manifest failed integrity validation.", 410)
+        if check_available is not None:
+            check_available()
         snapshot_directory = store.snapshots / str(status["snapshot_id"])
 
         def read_object(index: int, entry: dict[str, object]) -> bytes:
@@ -3292,7 +3305,7 @@ class SnapshotSource:
         view_info = store._verify_source_view(self.root, self.manifest, cancellation)
         self.index = _SnapshotRepositoryIndex(
             self.root, self.manifest, store.limits.max_file_bytes, view_info,
-            partial(store.snapshot_status, str(status["project_id"]), str(status["snapshot_id"])),
+            check_available or partial(store.snapshot_status, str(status["project_id"]), str(status["snapshot_id"])),
             cancellation,
         )
 

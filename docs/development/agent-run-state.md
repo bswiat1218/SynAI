@@ -1,5 +1,65 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Hard-bounded index/context worker — 2026-11-28T21:25:30Z
+
+- Authority: current worker milestone request; started clean `main` at
+  `27af2e493359a3482ddfcf8fba515596290d31c2`. User reports corrected CI
+  run 46187711895 passed Python/deterministic-native; logs not retrieved here.
+  Local commit authorized; no push, host permissions/privilege change,
+  Broker activation, container runtime or Phase 13F-B integration.
+- Implemented: [worker contract](index-context-worker.md),
+  `synai/intelligence/worker{,_entry,_protocol}.py`, exact-digest/availability
+  hooks in the synchronous snapshot adapter, fixed process fault fixtures and
+  `tests/test_index_worker.py`. Source capture and context run only in the
+  limited child; Chat and production gates are unchanged.
+- Newly executed Python **3.12.3**, SQLite **3.46.1**:
+  `.venv-3.12-ubuntu/bin/python -B -m unittest tests.test_index_worker -q`:
+  **24 OK**, 51.089 s. Maximum 500-file/64-MiB fixture:
+  2.612 s wall, 2.399355 CPU s, 207672 KiB peak RSS, limits read back from
+  the kernel, seccomp 2, exit 0 and direct child reaped.
+  Earlier combined worker/intelligence/context/journal/distributed selection:
+  **206 OK**, 91.794 s (before final review repairs).
+  Final combined worker/intelligence/context and all web integration modules:
+  **253 run, OK, 3 opt-in skips**, 118.898 s, including **26 worker tests**.
+  Final maximum fixture: 2.565780735 s wall, 2.3763 CPU s,
+  205120 KiB peak RSS, seccomp 2, clean exit and reap, with staging-table
+  pages beyond 1 MiB in a >2-MiB Core metadata fixture.
+- Separate-context static review found expansion-envelope relabeling,
+  unresolved-close ownership loss and late cancellation; follow-up found
+  failed-request digest publication and hashing after the last deadline check.
+  Repaired with exact issued-envelope digests, retained owned cleanup handles,
+  successful-only publication and final rechecks; focused regressions passed.
+  Reviewer model identity/independence cannot be verified.
+- Sandbox denied sealed-view/object fixture mutation. Did not retry these
+  paths or change permissions; replacement tests use injected child
+  observations. Actual sealed-path race testing needs operator sandbox-policy
+  approval. Parent metadata/fsync I/O, uninterruptible kernel I/O, same-UID
+  isolation, aarch64 and deployment qualification remain unproven.
+- Full discovery ran once: **995 run, 40 failures / 299 errors / 4 skips**,
+  144.711 s. The 13 known blocked Broker/quota modules account for 36 failures/
+  261 errors. New worker cases exposed high-numbered IPC descriptors that
+  `select()` cannot accept (4 failure/38 error entries); replaced all readiness
+  waits with `poll()`, forced descriptors >1100 in a regression and revalidated
+  all related tests. No second full run or individual blocked Broker retry.
+  A parallel related-regression attempt stopped during bootstrap changes is
+  not acceptance evidence.
+- Final focused static follow-up found no remaining high-confidence blockers
+  within scope. The local commit containing this checkpoint is the diff
+  reference; exact SHA is in the user handoff. No pre-existing user work existed
+  or was removed. `pip check` and `git diff --check` passed.
+- Final installation repair ignores ambient checkout/build metadata, selects
+  exactly one distribution under the fixed interpreter's `purelib` and uses
+  an absolute entry. Rogue uninstalled metadata is tested. Removed optional
+  `RLIMIT_FSIZE=1 MiB`: forced high SQLite staging pages failed with the older
+  installed guard, while the final grown-metadata/maximum-snapshot fixture
+  passes. Required controls unchanged; final narrow review found no blockers.
+- **Next action:** independently qualify this exact worker commit in repository
+  Python/deterministic-native CI after an operator-authorized push; then begin
+  only a separately authorized Phase 13F-B task/approval adapter milestone.
+  Use [the worker contract](index-context-worker.md), not synchronous snapshot
+  capture. Broker/production sandbox remain **NO-GO**; full host and independent-
+  model qualification remain outstanding.
+
 ## Snapshot recovery CI correction — 2026-11-28T19:47Z
 
 - Authority: current user correction request and

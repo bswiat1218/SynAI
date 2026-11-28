@@ -62,7 +62,7 @@ flowchart LR
     Client -->|"HTTPS: signed device requests + bounded chunks"| Store["Core immutable snapshot store"]
     Core --> Meta["Private Core metadata SQLite"]
     Core --> Store
-    Core -->|"read-only verified snapshot source"| Index["RepositoryIndex / ContextEngine"]
+    Core -->|"bounded exact-snapshot IPC"| Index["Supervised index/context child"]
     Core -. "proposed narrow, authenticated, task-scoped protocol" .-> Broker["Sandbox Broker\nseparate unprivileged identity"]
     Broker -. "owns only authorized task containers" .-> Runtime["Rootless Podman task containers"]
     Runtime -. "task output / bounded artifacts" .-> Broker
@@ -89,7 +89,7 @@ infrastructure, not a production Core or Broker deployment.
 | Sandbox Broker | Separate unprivileged service identity; narrow Core-facing task protocol; task container lifecycle, resource enforcement, claim validation, cancellation/reaping and result validation. | Restricted service, broker-side claim checks and a rootless-Podman adapter are implemented. Core claim-authority integration and production runtime/security acceptance remain incomplete. |
 | Task container | Disposable task-scoped execution environment, no network by default, strict filesystem and resource policy. | Broker code enforces a fixed task-container profile and readiness checks; production enforcement evidence remains outstanding. |
 | Browser | Login, project/device/binding/snapshot metadata, consent-request signaling, chat and activity display. | Implemented. It has no source bytes, local device authority, task execution, patch-apply, or approval-to-execute power. |
-| Core snapshot adapter | Verify manifest and object digests, create/read a Core-owned source view, and expose it to the existing bounded index/context engine. | Implemented as a read-only adapter; not connected to the distributed task runtime. |
+| Core snapshot adapter | Verify manifest and object digests, create/read a Core-owned source view, and expose it to the existing bounded index/context engine. | Read-only adapter plus offline supervised Python 3.12 index/context worker; not connected to the distributed task runtime. Synchronous capture is trusted-development-only. |
 
 Core modules include `synai/web/app.py`, `auth.py`, `chat.py`,
 `distributed.py`, `snapshots.py`, `database.py` and `connections.py`.
@@ -122,8 +122,11 @@ endpoint, nor a device credential on a browser endpoint.
 
 Core receives only individual bounded snapshot objects, validates them and
 stores them separately from conversation history and Phase 12 project memory.
-Its snapshot adapter verifies content before read-only indexing/context
-selection. Core does not expose snapshot file content to the browser and does
+Its [supervised worker](../development/index-context-worker.md) verifies content
+and performs source capture, read-only indexing/context selection in a
+resource-limited, preemptible child; no untrusted source parsing occurs in the
+supervisor. This same-UID child is an availability boundary, not the separate
+Broker execution sandbox. Core does not expose snapshot file content to the browser and does
 not currently pass the source to a distributed executor.
 
 Core does not own a general execution backend for distributed work. The

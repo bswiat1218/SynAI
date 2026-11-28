@@ -6,6 +6,172 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Hard-bounded index/context worker — 2026-11-28
+
+**Offline implementation verified locally; host/production acceptance remains
+blocked and Broker/production sandbox remain NO-GO.** The user reports corrected
+baseline commit `27af2e493359a3482ddfcf8fba515596290d31c2` and
+[run 46187711895](https://github.com/bswiat1218/SynAI/actions/runs/46187711895)
+passed Python/deterministic-native. Those remote logs were not retrieved here.
+Started from that exact clean local `main`; local commits only, no push.
+
+### Implementation and resource observations
+
+See [the worker contract](index-context-worker.md) for lifecycle, IPC, limits,
+ownership/recovery, synchronous-adapter restrictions and integration boundaries.
+New worker modules run all snapshot object reads, view materialization and
+verification, index construction/tokenization/AST processing, queries and
+context/expansion inside a real child. The supervisor does not parse source.
+Existing algorithms, snapshot ownership/integrity checks, ordering, exclusions,
+diagnostics and budgeting are reused.
+
+Python **3.12.3** / SQLite **3.46.1**, installed in
+`.venv-3.12-ubuntu`, exclusively used for this run. The first installed-isolation
+probe found the new worker module missing. `pip install --no-deps
+--no-build-isolation .` then failed because setuptools was absent; ordinary
+`pip install --no-deps .` with the declared isolated build dependencies succeeded.
+The fixed installed worker was refreshed after source repairs. Existing missing
+LICENSE/NOTICE packaging warnings and FastAPI/httpx deprecation warnings were
+not changed. `pip check` passed.
+
+Default profile: `RLIMIT_AS=1073741824`, `RLIMIT_CPU=20`,
+`RLIMIT_NOFILE=64`, `RLIMIT_CORE=0`;
+30-s worker wall ceiling, 5-s startup, 2-s reap/close attempt,
+256-KiB request, 1-MiB response, one worker/data root. Linux no-new-privileges
+and seccomp deny process/thread creation and exec, including native clone3 and
+x32 ABI requests. Parent reads effective rlimits and seccomp state from the
+actual child before source dispatch. No privileged installation, host permission
+change, container, Broker runtime or production execution was attempted.
+
+Final related-regression maximum-size observation: exactly **500 files /
+67108864 bytes** indexed, scan complete, wall **2.565780735 s**, CPU
+**2.3763 s**, peak RSS **205120 KiB** (~200 MiB), seccomp mode **2**, exit **0**,
+direct child reaped. These are local disposable-process observations, not
+real-host or independent security acceptance. They justify practical defaults
+for this ordinary ASCII maximum-size fixture, not success for every hostile
+maximum-sized input.
+
+### Commands and focused evidence
+
+- `.venv-3.12-ubuntu/bin/python -B -m unittest tests.test_index_worker
+  tests.test_repository_intelligence tests.test_context_engine
+  tests.test_web_snapshot_journal tests.test_web_distributed -q`:
+  **206 OK**, 91.794 s, before final review/no-site repairs.
+- Final `.venv-3.12-ubuntu/bin/python -B -m unittest
+  tests.test_index_worker -q`: **24 OK**, 51.089 s, no skips.
+- `.venv-3.12-ubuntu/bin/python -B -m unittest discover -s tests -q`:
+  **995 run**, 144.711 s, **40 failures / 299 errors / 4 opt-in skips**.
+  Failures/errors were confined to the 13 previously documented Broker/quota
+  modules and the new worker's high-numbered-descriptor issue described below.
+  Full discovery was attempted once; blocked Broker selections were not retried.
+- Final `.venv-3.12-ubuntu/bin/python -B -m unittest tests.test_index_worker
+  tests.test_repository_intelligence tests.test_context_engine
+  tests.test_web_snapshot_journal tests.test_web_distributed tests.test_web_chat
+  tests.test_web_foundation tests.test_web_coordination tests.test_web_openapi
+  tests.test_web_container_memory_identity tests.test_web_container_isolation
+  tests.test_web_ollama_smoke -q`: **253 run, OK, 3 opt-in web container/Ollama
+  skips**, 118.898 s. Includes **all 26 worker tests**, with no worker skips.
+  No native/security gate was changed. `pip check` and `git diff --check` passed.
+- One parallel related-regression attempt was deliberately stopped when
+  bootstrap source changed; that interrupted run is not acceptance evidence.
+
+The 26 final worker methods cover normal Python symbols/context and expansion,
+maximum accepted size, deep syntax, long identifiers/token floods, real CPU
+and memory enforcement, deliberately blocked capture/parser and FIFO opening,
+wall/startup expiry, cancellation in capture/parsing, repeated cancellation/
+shutdown, crashes/signals/exit-before-response, malformed/truncated/oversized/
+trailing IPC, wrong provenance/paths, unsafe requests, source integrity
+observations, expiry and revocation, global single flight, sequential descriptor/
+process accounting, unresolved ownership and restart.
+
+Blocked capture/parser/FIFO cases observe entry into the blocked phase, then
+**SIGKILL, completed direct-child reap and absence from `/proc`**, within the
+short test deadline plus cleanup allowance; no cooperative cancellation is used.
+CPU-spin with CPU limit **1 s** and wall **6 s** exits via **SIGKILL before
+the wall deadline**. A **256-MiB** address-space profile rejects a deliberate
+**2-GiB** allocation with `memory_exhausted`, not minimal context.
+Native fork/vfork/clone/clone3/execve/execveat return **EPERM**; Python fork/spawn/
+exec and thread creation are denied, and x32 syscall injection exits via
+**SIGSYS**. Twelve sequential requests leave the parent descriptor count
+unchanged and every direct child reaped.
+
+An actual parent-death fixture verifies worker termination by pidfd readiness
+after killing/reaping the disposable supervisor. Restart either admits new
+work only after the prior identity disappears, or refuses an unresolved orphan
+zombie; it never claims that this new parent reaped an orphan. Injected cleanup
+timeouts retain exact process/pidfd/lease handles, repeatedly refuse `close()`,
+then release them only after actual direct-child reap.
+
+Full discovery exposed a real worker defect: `select()` rejects IPC descriptors
+numbered at least 1024. The full-suite parent encountered high-numbered IPC
+descriptors; worker cases produced 4 failures and 38 error entries.
+The supervisor now uses `poll()` for every IPC readiness wait. A new focused
+test forces both socketpair descriptors above 1100 and verifies successful
+indexing/reaping; all requested related regressions were rerun after repair.
+The remaining full-run entries were the known 36 failures / 261 errors in the
+13 sandbox-blocked Broker/quota modules (untrusted ancestry/tmpfs/fixture startup
+refusals). This is attribution of the executed failed run, **not a claim that a
+second full run passed**; unrelated blocked tests were not rerun.
+
+### Review findings and supported fixes
+
+A fresh separate-context `SynAI Security Reviewer` performed a bounded read-only
+review and repair follow-ups:
+
+1. Expansion could relabel retained context as another snapshot: parent now
+   accepts only the exact latest envelope it successfully issued, with a bounded
+   digest scoped to that supervisor instance. Tampering, relabeling, older
+   envelopes and new-instance reuse are refused.
+2. Unresolved cleanup lost ownership while `close()` could succeed: retain the
+   exact Popen/pidfd/lease quarantine; repeated close retries exact termination/
+   reap and never reports uncertain shutdown complete.
+3. Final validation could miss cancellation/deadline: check after authority,
+   completion persistence and tentative digest hashing, before publishing success.
+4. Failed final authority could replace an issued digest: publish only on the
+   successful path; preserve the prior issued envelope on all failures.
+5. Enforce requested context budget/reserve and safe query record locations.
+   Focused wrong-budget, expansion budget/reserve and wrong-path responses fail.
+6. Full-discovery repair: replace fd-number-limited `select()` with `poll()`;
+   force high-numbered descriptors in the new regression.
+7. Installed entry selection: ambient metadata lookup could prefer checkout/
+   build `egg-info`. Lookup now scans only the fixed interpreter's `purelib`,
+   requires exactly one installed distribution and absolutizes the entry.
+   Rogue uninstalled metadata does not select a worker.
+8. Remove the optional 1-MiB `RLIMIT_FSIZE`, which conflicts with journaling
+   source views in an existing shared Core SQLite database. A disposable
+   >2-MiB database with staging-table pages explicitly above 1 MiB failed with
+   the older installed guard; the final maximum-snapshot test passes with
+   this metadata layout. All requested hard resource controls remain enforced.
+
+Final static follow-up found **no remaining high-confidence blockers within
+the stated scope**. The reviewer did not execute tests and model identity/
+separate-model independence could not be verified. The fault fixture's imports
+are trusted test setup, not proof of production bootstrap ordering; real
+production-entry tests run `-I -S -B` and source confirms limits precede
+application imports. A direct malicious `.pth` deployment fixture and negative
+startup-child/thread fixtures remain unexecuted.
+
+### Limitations and next integration
+
+The sandbox denied unlinking sealed source/object fixture paths. No retry,
+permission change or alternate-tool workaround was attempted. Supported changed/
+missing/replaced-source tests inject observations inside the child; they are
+**not live sealed-filesystem race evidence**. An operator must update sandbox
+policy for the disposable sealed fixture paths before such live mutation tests
+are possible.
+
+Parent metadata/lease fsync and trusted filesystem management are synchronous,
+not hard-time-bounded; late success is refused but these parent syscalls cannot
+be preempted by the worker. Uninterruptible child kernel I/O remains explicitly
+unresolved until actual reap. Same-UID/group hostile access, production install
+custody, aarch64 execution, power-loss/storage quota and real-host qualification
+are not established. No security/readiness gate was weakened.
+
+Next separately authorized milestone: Phase 13F-B Core task/approval authority
+and Broker adapter, using this worker for exact immutable snapshot context,
+without synchronous indexing or host-command fallback. Production Broker
+and sandbox remain **NO-GO**.
+
 ## Snapshot recovery CI correction — 2026-11-28T19:47Z
 
 **Locally verified correction; repository-level verification awaits corrected
