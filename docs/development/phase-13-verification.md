@@ -15,6 +15,37 @@ baseline commit `27af2e493359a3482ddfcf8fba515596290d31c2` and
 passed Python/deterministic-native. Those remote logs were not retrieved here.
 Started from that exact clean local `main`; local commits only, no push.
 
+### Re-verification and fixture repair — 2026-11-28T21:37Z
+
+Re-running worker commit `3465a705fae46a30216d0720d44a04d359608534` under the
+default pyenv Python **3.12.11** (SQLite 3.46.1, *editable* install) produced
+**26 run, 21 failures / 4 errors**: every fault-fixture case returned
+`ipc_truncated` before readiness. Root cause was test-only:
+`tests/fixtures/index_worker_fault.py` ran under `-I -S` with only `purelib`
+on `sys.path`, so an editable install (whose `.pth` is skipped by `-S`) could
+not import `synai`. The production entry already prepends its own package
+root. The fixture now mirrors that path setup; no production source changed.
+Earlier 26-OK evidence came from the non-editable `.venv-3.12-ubuntu`, which
+masked the defect.
+
+Executed after the repair:
+
+- `python3.12 -m unittest tests.test_index_worker -v` (3.12.11, editable):
+  **26 OK**, 61.684 s. Maximum fixture: 2.84 s wall, 2.66 CPU s,
+  202580 KiB peak RSS, seccomp 2, exit 0, reaped.
+- `.venv-3.12-ubuntu/bin/python -B -m unittest tests.test_index_worker`
+  (3.12.3): **26 OK**; maximum fixture 2.59 s wall, 204160 KiB peak RSS.
+- `python3.12 -m unittest tests.test_repository_intelligence
+  tests.test_context_engine tests.test_web_snapshot_journal
+  tests.test_web_distributed tests.test_web_foundation tests.test_web_chat
+  tests.test_web_openapi tests.test_web_coordination`: **223 OK**, 81.642 s.
+- `python3.12 -m unittest discover -s tests`: **997 run, 36 failures /
+  261 errors / 4 skips**, 217.221 s. Every failure/error is in the 13 known
+  sandbox-blocked Broker/quota modules (`test_broker*`,
+  `test_quota_inspector_prototype`; e.g. "Rust fixture harness exited before
+  readiness", `filesystem_ownership_invalid`). Zero worker, intelligence,
+  context, snapshot or web failures. Blocked modules were not retried.
+
 ### Implementation and resource observations
 
 See [the worker contract](index-context-worker.md) for lifecycle, IPC, limits,

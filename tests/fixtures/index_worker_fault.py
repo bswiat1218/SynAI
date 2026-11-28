@@ -10,7 +10,8 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, sys.argv[4])
+# Mirror worker_entry.main(): -S skips editable-install .pth files.
+sys.path[:0] = [str(Path(__file__).resolve().parents[2]), sys.argv[4]]
 from synai.intelligence import worker_entry
 
 

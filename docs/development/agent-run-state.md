@@ -1,5 +1,15 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Worker re-verification — 2026-11-28T21:37Z
+
+- Re-ran worker commit `3465a70` under pyenv Python 3.12.11 (editable
+  install): fault-fixture cases failed before readiness because the test
+  fixture could not import `synai` under `-S`. Repaired the fixture only; see
+  [re-verification](phase-13-verification.md#re-verification-and-fixture-repair--2026-11-28t2137z).
+- Now: worker **26 OK** (3.12.11 and 3.12.3), related suites **223 OK**, full
+  discovery 997 run with failures only in the 13 known blocked Broker/quota
+  modules. Next action unchanged (below). Broker/production sandbox **NO-GO**.
+
 ## Hard-bounded index/context worker — 2026-11-28T21:25:30Z
 
 - Authority: current worker milestone request; started clean `main` at
