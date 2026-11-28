@@ -1186,3 +1186,137 @@ quarantined data. Add deterministic crash, concurrency and exhaustion cases;
 physical enforcement still requires separately authorized host evidence.
 Then provide a supervised index/context worker with hard resource and
 cancellation bounds. Existing A.5 and host acceptance remain **NO-GO**.
+
+## Crash-safe snapshot commits and storage accounting — 2026-11-28
+
+Offline milestone started from `37cdcc1a53173a58d63a28751bf7eca356760b03`
+(clean `main`). Authorized scope: repository code, tests, metadata migration,
+offline verification, documentation and a local commit. No push, host or
+privileged change, Broker activation, readiness change, index worker or
+Phase 13F-B work.
+
+### Implementation
+
+- **Schema v10** (`synai/web/database.py`). Adds nullable, non-negative
+  `charged_bytes`/`charged_inodes` to `snapshot_uploads`,
+  `immutable_snapshots`, `snapshot_view_staging` and `snapshot_views`. Adds
+  `snapshot_commit_journal`: snapshot/upload identity, phase
+  `reserved|staging|sealed|published`, canonical manifest and digest,
+  content bytes, charges, staging device/inode (NULL exactly in `reserved`)
+  and `quarantined_at`. `snapshot_storage_entries.owner_type` now also
+  accepts `commit`. The migration re-reads `user_version` under
+  `BEGIN EXCLUSIVE`, so a concurrent upgrade is a no-op. Connections use
+  `PRAGMA synchronous = FULL`. Legacy charges are backfilled from validated
+  manifests on start; a row that cannot be derived keeps NULL and refuses
+  admission.
+- **Commit journal** (`SnapshotStore.commit`). The journal row, the
+  admission check and the upload's `receiving → committing` transition are
+  committed in one transaction *before* `mkdir`. The staging root identity
+  and every created entry are then recorded in their own committed
+  transaction after creation and before any data is written. Phases advance
+  only after the matching file/directory fsync, bottom-up sealing and the
+  no-replace rename plus parent fsync. The final transaction inserts the
+  snapshot, re-attributes entries to `snapshot`, completes the upload and
+  deletes the journal atomically. A journal is separate durable state, never
+  rolled back with the operation it describes.
+- **Uncertain commits.** After an exception the durable journal row decides:
+  if it is gone (or unreadable) the outcome is treated as committed/unknown
+  and everything is kept; otherwise only objects matching the in-process
+  staging identity are removed, the journal is retired and the upload
+  reopens. Cleanup failure quarantines the journal.
+- **Recovery** (`_recover_commit_journals_locked`, run by `commit()` and
+  `cleanup()`/`initialize()` under the lifecycle lock). Each row is validated
+  (identifiers, phase, digest, canonical manifest, no conflicting snapshot),
+  only phase-permitted locations are accepted, the root and the complete
+  recorded tree must match, files may not exceed their manifest size and a
+  full-length file must match its SHA-256. Removal is descriptor-relative.
+  Expected entries created just before a crash and never recorded are removed
+  only if still empty (`rmdir`, or a zero-length single-link regular file
+  with unchanged identity). Anything else, including filesystem errors, is
+  quarantined: the journal remains, the upload stays `committing`, and
+  recovery continues with other journals. Repeated recovery is idempotent.
+- **Accounting** (`_storage_usage`, `_admit_storage`). Three dimensions:
+  logical content (`max_storage_bytes`, `max_temporary_bytes`), reserved
+  allocation (`max_storage_allocation_bytes`, default 4 GiB) and inodes
+  (`max_storage_inodes`, default 262,144). A charge rounds each file and
+  directory up to the filesystem allocation unit (≥4 KiB), adds 512 bytes per
+  inode and the SQLite manifest copy. Active uploads, commit journals
+  (including the duplicate staging copy), available snapshots (including
+  retention-expired ones still referenced), source views and view staging use
+  stored charges. Expired/quarantined objects, journal locations (summed),
+  views of no-longer-live snapshots and unattributed names in the store root
+  and its three subdirectories use max(stored, measured), measured with
+  `lstat`/`scandir` only and a 65,536-entry budget. NULL/invalid counters,
+  overflow beyond 2^62, measurement errors or exceeding the budget refuse
+  admission. Every admission path (upload begin, commit, view
+  materialization) holds the cross-process lifecycle `flock` and inserts its
+  reservation in the same `BEGIN IMMEDIATE` transaction.
+
+### Remaining uncertain states and limitations
+
+- A crash between creating an upload directory in `begin()` and its metadata
+  insert still leaves an unowned upload directory; it is retained, charged by
+  measurement and blocks admission pending operator review.
+- Unjournaled legacy commit orphans are retained and block admission.
+- A non-empty unrecorded object, identity mismatch, unexpected entry or
+  filesystem error quarantines the journal; operator review is required.
+- Accounting is application-level admission, not a filesystem-enforced
+  bound. SQLite database growth is approximated by per-inode metadata and the
+  stored manifest. A hard physical guarantee requires a dedicated volume or
+  quota on the authorized host. Offline tests do not prove power-loss safety
+  or resistance to hostile same-UID filesystem/database mutation; Linux
+  removes by name, so a same-UID process could race a rename between the
+  identity check and `unlink`/`rmdir`.
+
+### Executed verification (this run)
+
+Interpreter `.venv-3.12-ubuntu/bin/python`: Python **3.12.3**, SQLite
+**3.46.1**. `/tmp` in this command sandbox is `tmpfs`.
+
+- `python -m unittest tests.test_web_snapshot_journal` — new module,
+  **32 tests OK**. Real `spawn` child-process termination (`os._exit`) at
+  every commit boundary (journaled, staging created, unrecorded `objects`,
+  staging recorded, unrecorded file, entry recorded, partial write, after
+  file sync, sealed, before/after publication, before/after metadata commit)
+  and during recovery (after an unlink, after removal before journal
+  retirement); exception-injected failures and uncertain commits; foreign
+  entry, symlink, substituted descendant, root inode change, modified
+  content, forged journal identity and legacy orphan; recovery `EACCES`;
+  exact allocation and inode boundaries, zero-byte files and the max-file
+  boundary; commit duplicate reservation; view admission; retained expired
+  snapshot/view measurement; summed journal locations; store-root extras;
+  NULL/overflow counters and unbounded quarantine; final capacity contested
+  by 6 threads and 4 processes; expiry blocked by an in-flight publication;
+  v9→v10 backfill and concurrent-migration no-op.
+- `python -m unittest tests.test_web_snapshot_journal tests.test_web_distributed`
+  — **121 tests OK** (existing interrupted-commit test now asserts journal
+  recovery; a legacy unjournaled variant asserts quarantine; downgrade tests
+  drop v10 additions).
+- `python -m unittest discover -s tests` — **946 tests: 36 failures,
+  261 errors, 4 skips**. Every failure/error is in `test_broker*` (12
+  modules) or `test_quota_inspector_prototype` (`filesystem_ownership_invalid`
+  on `tmpfs`, Rust fixture readiness), the documented local sandbox
+  limitation; none of these modules imports the changed code (the only Broker
+  module that does, `test_broker_authority`, passed). Not retried.
+- All 29 other test modules (`PYTHONPATH=tests python -m unittest
+  tests.<module> ...`) — **554 tests OK, 4 skips**.
+- No native code changed; native/VFS checks were not rerun. Repository-level
+  Broker, Rust, VFS and sanitizer evidence for this commit must come from
+  GitHub Actions after an authorized push.
+
+### Review
+
+A focused read-only review by the `SynAI Security Reviewer` subagent (same
+model family; it could not execute tests or diff, so not independent
+acceptance evidence) found no path by which invalid ownership evidence
+deletes unrelated data. Findings and resolutions: F1 recovery `OSError`
+aborted startup → quarantine and continue; F2 crash windows before an
+identity record leaked quota permanently → remove still-empty expected
+entries; F3 retained views not measured → measured; F4 journal locations
+charged as max → summed; F5 store-root extras uncharged → charged; F6
+concurrent v10 migration failed → version re-check under the exclusive lock;
+F7 documentation wording → corrected. A re-review of the repairs found no
+remaining concrete defect. F8 (pre-existing unused
+`_remove_tree`, test-only callers) left unchanged as out of scope.
+
+Production sandbox, A.5 and host readiness remain **NO-GO**.

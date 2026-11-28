@@ -137,6 +137,17 @@ def _crash_expiry_in_process(data_root, target_name) -> None:
     os._exit(70)
 
 
+def _drop_v10_schema(connection) -> None:
+    """Remove schema-v10 additions so a test can simulate an older database."""
+    connection.execute("DROP TABLE IF EXISTS snapshot_commit_journal")
+    for table in ("snapshot_uploads", "immutable_snapshots", "snapshot_view_staging", "snapshot_views"):
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,),
+        ).fetchone() is not None:
+            for column in ("charged_bytes", "charged_inodes"):
+                connection.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+
+
 class _Provider:
     async def list_models(self):
         return []
@@ -1649,9 +1660,7 @@ class DistributedFoundationTests(unittest.TestCase):
         committed = self.snapshots.commit(self.principal, upload_id, now=now)
         self.assertEqual(committed["snapshot_id"], snapshot_id)
 
-    def test_interrupted_snapshot_commit_quarantines_unowned_staging(self) -> None:
-        now = int(time.time())
-        data = b"pass"
+    def _crash_commit_after_publication(self, data: bytes, now: int) -> str:
         upload = self.snapshots.begin(
             self.principal, str(self.project.project_id), str(self.binding.binding_id),
             [{
@@ -1674,8 +1683,35 @@ class DistributedFoundationTests(unittest.TestCase):
             if process.is_alive():
                 process.terminate()
                 process.join(5)
+        return upload_id
+
+    def test_interrupted_snapshot_commit_is_recovered_from_journal(self) -> None:
+        now = int(time.time())
+        data = b"pass"
+        upload_id = self._crash_commit_after_publication(data, now)
         orphan = next(self.snapshots.snapshots.iterdir())
         self.assertEqual((orphan / "objects" / "0000").read_bytes(), data)
+        restarted = SnapshotStore(self.database, self.registry)
+        restarted.initialize()
+        self.assertEqual(list(restarted.snapshots.iterdir()), [])
+        with self.database.connect() as connection:
+            self.assertEqual(
+                connection.execute("SELECT count(*) FROM snapshot_commit_journal").fetchone()[0], 0,
+            )
+        self.assertEqual(restarted.upload_status(self.principal, upload_id, now=now)["state"], "receiving")
+        snapshot = restarted.commit(self.principal, upload_id, now=now)
+        self.assertEqual(snapshot["total_bytes"], len(data))
+
+    def test_unjournaled_commit_orphan_is_quarantined(self) -> None:
+        now = int(time.time())
+        data = b"pass"
+        upload_id = self._crash_commit_after_publication(data, now)
+        orphan = next(self.snapshots.snapshots.iterdir())
+        with self.database.connect() as connection:
+            # Simulate a pre-journal (legacy) crash leaving no durable ownership evidence.
+            connection.execute("DELETE FROM snapshot_storage_entries WHERE owner_type = 'commit'")
+            connection.execute("DELETE FROM snapshot_commit_journal")
+            connection.execute("UPDATE snapshot_uploads SET state = 'receiving' WHERE upload_id = ?", (upload_id,))
         restarted = SnapshotStore(self.database, self.registry)
         with self.assertLogs("synai.web.snapshots", level="WARNING"):
             restarted.initialize()
@@ -2641,6 +2677,7 @@ class DistributedFoundationTests(unittest.TestCase):
             connection.execute("DROP TABLE snapshot_view_entries")
             connection.execute("DROP TABLE snapshot_view_staging")
             connection.execute("DROP TABLE snapshot_views")
+            _drop_v10_schema(connection)
             connection.execute("PRAGMA user_version = 6")
         self.database.initialize()
         with self.database.connect() as connection:
@@ -2678,6 +2715,7 @@ class DistributedFoundationTests(unittest.TestCase):
             ).fetchone())
             connection.execute("DROP TABLE snapshot_storage_entries")
             connection.execute("DROP TABLE snapshot_view_entries")
+            _drop_v10_schema(connection)
             connection.execute("PRAGMA user_version = 7")
         self.database.initialize()
         with self.database.connect() as connection:
@@ -2713,6 +2751,7 @@ class DistributedFoundationTests(unittest.TestCase):
                 "ORDER BY path", (snapshot_id,),
             )]
             connection.execute("DROP TABLE snapshot_storage_entries")
+            _drop_v10_schema(connection)
             connection.execute("PRAGMA user_version = 8")
         self.database.initialize()
         with self.database.connect() as connection:
@@ -2753,6 +2792,7 @@ class DistributedFoundationTests(unittest.TestCase):
             )
             connection.execute("DROP TABLE snapshot_storage_entries")
             connection.execute("DROP TABLE snapshot_view_entries")
+            _drop_v10_schema(connection)
             connection.execute("PRAGMA user_version = 7")
         self.database.initialize()
         restarted = SnapshotStore(self.database, self.registry)

@@ -1,5 +1,33 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Snapshot commit journal and storage accounting — 2026-11-28T19:30Z
+
+- Scope: offline milestone from `37cdcc1` — crash-safe commit journaling,
+  conservative byte/inode accounting, deterministic crash/concurrency/
+  exhaustion tests. Local commit only; no push, host change, Broker
+  activation, readiness change, index worker or Phase 13F-B.
+- Changed: `synai/web/database.py` (schema v10, race-safe migration,
+  `synchronous=FULL`), `synai/web/snapshots.py` (journal, recovery,
+  accounting, view admission, backfill), `tests/test_web_distributed.py`
+  (recovery/legacy tests, v10 downgrade helper), new
+  `tests/test_web_snapshot_journal.py`, Phase 13 docs.
+- Verified locally with Python 3.12.3 / SQLite 3.46.1: journal module 32 OK;
+  journal + distributed 121 OK; 29 non-sandbox-blocked modules 554 OK
+  (4 skips). Full discovery 946 tests with 297 failures/errors confined to
+  Broker/quota-inspector modules on sandbox `tmpfs` (documented, unchanged
+  code, not retried). Details and review findings:
+  [verification report](phase-13-verification.md#crash-safe-snapshot-commits-and-storage-accounting--2026-11-28).
+- Outstanding: GitHub CI for this commit after an authorized push; host
+  qualification of physical storage bounds (dedicated volume/quota) and
+  power-loss recovery; operator procedure for quarantined journals and
+  legacy orphans; the begin() upload-directory pre-insert window.
+- **Next action:** hard-bounded index/context worker — run
+  `RepositoryIndex`/parsing for snapshot sources in a supervised child
+  process with enforced CPU/time, memory (RLIMIT_AS), file-descriptor and
+  output-size limits and preemptive cancellation (kill on deadline), reading
+  only a pinned source view, returning bounded serialized results; keep
+  Chat tool-free and do not start Phase 13F-B. NO-GO decisions unchanged.
+
 ## Python 3.12 CI reconciliation — 2026-11-28T17:44Z
 
 - Scope: reconcile the pushed Python 3.12 migration and identify the next

@@ -43,8 +43,65 @@ _MAX_SNAPSHOT_SYNTAX_RECORDS = 20_000
 _MAX_SNAPSHOT_SYNTAX_RECORD_CHARS = 8 * 1024 * 1024
 _MAX_SNAPSHOT_IDENTIFIER_CHARS = 512
 _RENAME_NOREPLACE = 1
+# Conservative per-inode charge covering filesystem inode metadata and the SQLite rows
+# that record each object's ownership; zero-byte files therefore still consume capacity.
+_METADATA_BYTES_PER_INODE = 512
+_MIN_ALLOCATION_UNIT = 4096
+_MAX_ALLOCATION_UNIT = 1024 * 1024
+_MAX_ACCOUNTING_VALUE = 1 << 62
+# Total directory entries that one admission may inspect to bound quarantined or
+# unattributed storage. Exceeding it means usage cannot be bounded, so admission fails.
+_OBSERVATION_ENTRY_LIMIT = 65_536
+_COMMIT_PHASES = ("reserved", "staging", "sealed", "published")
 
 _logger = logging.getLogger(__name__)
+
+
+def _accounting_error(message: str) -> DistributedError:
+    return DistributedError("snapshot_storage_accounting_invalid", message, 409)
+
+
+def _checked_add(*values: object) -> int:
+    total = 0
+    for value in values:
+        if type(value) is not int or not 0 <= value <= _MAX_ACCOUNTING_VALUE:
+            raise _accounting_error("Snapshot storage counter is invalid.")
+        total += value
+        if total > _MAX_ACCOUNTING_VALUE:
+            raise _accounting_error("Snapshot storage counter overflowed.")
+    return total
+
+
+@dataclass
+class _StorageUsage:
+    """Logical content, temporary content, reserved allocation and inode usage."""
+
+    content: int = 0
+    temporary: int = 0
+    allocated: int = 0
+    inodes: int = 0
+
+    def add(
+        self, *, content: object = 0, temporary: object = 0,
+        allocated: object = 0, inodes: object = 0,
+    ) -> None:
+        self.content = _checked_add(self.content, content)
+        self.temporary = _checked_add(self.temporary, temporary)
+        self.allocated = _checked_add(self.allocated, allocated)
+        self.inodes = _checked_add(self.inodes, inodes)
+
+
+class _JournaledEntries(dict[str, tuple[str, str, str]]):
+    """Record each created staging entry durably before its content is written."""
+
+    def __init__(self, record: Callable[[str, tuple[str, str, str]], None]) -> None:
+        super().__init__()
+        self._record = record
+
+    def __setitem__(self, key: str, value: tuple[str, str, str]) -> None:
+        # Keep in-process knowledge first so a failed durable write can still clean up.
+        super().__setitem__(key, value)
+        self._record(key, value)
 
 
 @dataclass(frozen=True)
@@ -61,6 +118,11 @@ class SnapshotLimits:
     max_storage_bytes: int = 1024 * 1024 * 1024
     upload_deadline_seconds: int = 60 * 60
     retention_seconds: int = 30 * 24 * 60 * 60
+    # Reserved allocation and inode ceilings for every on-disk copy (uploads, staging,
+    # committed objects, source views and quarantined data). These are application
+    # admission limits, not filesystem-enforced quotas.
+    max_storage_allocation_bytes: int = 4 * 1024 * 1024 * 1024
+    max_storage_inodes: int = 262_144
 
     def validate(self) -> None:
         values = (
@@ -69,6 +131,7 @@ class SnapshotLimits:
             self.max_concurrent_uploads_per_device, self.max_concurrent_uploads_total,
             self.max_temporary_bytes,
             self.max_storage_bytes, self.upload_deadline_seconds, self.retention_seconds,
+            self.max_storage_allocation_bytes, self.max_storage_inodes,
         )
         if any(type(value) is not int or value <= 0 for value in values):
             raise ValueError("Snapshot limits must be positive integers")
@@ -83,6 +146,8 @@ class SnapshotLimits:
             or self.max_concurrent_uploads_total > 512
             or self.upload_deadline_seconds > 24 * 60 * 60
             or self.retention_seconds > 365 * 24 * 60 * 60
+            or self.max_storage_allocation_bytes > 64 * 1024 * 1024 * 1024
+            or self.max_storage_inodes > 4 * 1024 * 1024
         ):
             raise ValueError("Snapshot limits exceed hard safety bounds")
 
@@ -105,13 +170,63 @@ class SnapshotStore:
         self.snapshots = checked_path(self.root / "committed")
         self.views = checked_path(self.root / "source-views")
         self._lock = threading.RLock()
+        self._allocation_unit_bytes: int | None = None
 
     def initialize(self) -> None:
         self._private_directory(self.root)
         self._private_directory(self.uploads)
         self._private_directory(self.snapshots)
         self._private_directory(self.views)
+        self._backfill_storage_charges()
         self.cleanup()
+
+    @property
+    def _allocation_unit(self) -> int:
+        if self._allocation_unit_bytes is None:
+            unit = _MIN_ALLOCATION_UNIT
+            try:
+                info = os.statvfs(self.root)
+                unit = max(unit, info.f_frsize, info.f_bsize)
+            except FileNotFoundError:
+                pass
+            # A larger unit than this cannot be bounded honestly by per-object estimates.
+            if unit > _MAX_ALLOCATION_UNIT:
+                raise _accounting_error("Snapshot storage allocation unit is unsupported.")
+            self._allocation_unit_bytes = unit
+        return self._allocation_unit_bytes
+
+    def _charge(self, sizes: list[int], directories: int, extra_bytes: int) -> tuple[int, int]:
+        unit = self._allocation_unit
+        allocated = 0
+        for size in sizes:
+            if type(size) is not int or size < 0:
+                raise _accounting_error("Snapshot object size is invalid.")
+            allocated = _checked_add(allocated, -(-size // unit) * unit)
+        inodes = _checked_add(len(sizes), directories)
+        allocated = _checked_add(
+            allocated, directories * unit, inodes * _METADATA_BYTES_PER_INODE, extra_bytes,
+        )
+        return allocated, inodes
+
+    def _upload_charge(self, files: list[dict[str, Any]], manifest_json: str) -> tuple[int, int]:
+        # Upload root plus one partial file per entry; the manifest is also stored in SQLite.
+        return self._charge(
+            [entry["size_bytes"] for entry in files], 1, len(manifest_json.encode("utf-8")),
+        )
+
+    def _snapshot_charge(self, files: list[dict[str, Any]], manifest: bytes) -> tuple[int, int]:
+        # Root, objects/, one object per entry and manifest.json, plus the SQLite manifest copy.
+        return self._charge(
+            [*(entry["size_bytes"] for entry in files), len(manifest)], 2, len(manifest),
+        )
+
+    def _view_charge(self, files: list[dict[str, Any]]) -> tuple[int, int]:
+        directories = {
+            "/".join(PurePosixPath(str(entry["path"])).parts[:index])
+            for entry in files
+            for index in range(1, len(PurePosixPath(str(entry["path"])).parts))
+        }
+        return self._charge([entry["size_bytes"] for entry in files], len(directories) + 1, 0)
 
     @contextmanager
     def _view_lifecycle_lock(
@@ -186,7 +301,16 @@ class SnapshotStore:
             return self._upload_summary(existing, reused=True)
         upload_id = os.urandom(16).hex()
         directory = self.uploads / upload_id
+        charged_bytes, charged_inodes = self._upload_charge(files, manifest_json)
         with self._lock, self._view_lifecycle_lock():
+            # Every admission path holds the lifecycle lock, so this pre-check prevents
+            # placeholder files from transiently exceeding capacity before the final check.
+            with self.database.connect() as connection:
+                self._assert_storage_admission(connection, creating_upload=upload_id)
+                self._admit_storage(
+                    connection, content=total, temporary=total,
+                    allocated=charged_bytes, inodes=charged_inodes,
+                )
             try:
                 directory.mkdir(mode=0o700)
             except FileExistsError as exc:
@@ -240,16 +364,10 @@ class SnapshotStore:
                         return self._upload_summary(existing, reused=True)
                     self._assert_storage_admission(connection, creating_upload=upload_id)
                     active = connection.execute(
-                        "SELECT count(*) AS count, coalesce(sum(reserved_bytes), 0) AS bytes "
-                        "FROM snapshot_uploads WHERE state IN ('receiving', 'committing') "
-                        "AND deadline > ?",
+                        "SELECT count(*) AS count FROM snapshot_uploads "
+                        "WHERE state IN ('receiving', 'committing') AND deadline > ?",
                         (timestamp,),
                     ).fetchone()
-                    retained = connection.execute(
-                        "SELECT coalesce(sum(total_bytes), 0) AS bytes FROM immutable_snapshots "
-                        "WHERE state = 'available'",
-                    ).fetchone()["bytes"]
-                    quarantined_uploads, quarantined_snapshots = self._quarantined_reservations(connection)
                     own_active = connection.execute(
                         "SELECT count(*) AS count FROM snapshot_uploads "
                         "WHERE device_id = ? AND state IN ('receiving', 'committing') AND deadline > ?",
@@ -259,21 +377,20 @@ class SnapshotStore:
                         raise DistributedError("upload_capacity", "Snapshot upload capacity is full.", 429)
                     if own_active >= self.limits.max_concurrent_uploads_per_device:
                         raise DistributedError("upload_capacity", "Device upload capacity is full.", 429)
-                    if active["bytes"] + quarantined_uploads + total > self.limits.max_temporary_bytes:
-                        raise DistributedError("temporary_storage_full", "Temporary snapshot storage quota is full.", 413)
-                    if (
-                        retained + quarantined_snapshots + active["bytes"] + quarantined_uploads + total
-                        > self.limits.max_storage_bytes
-                    ):
-                        raise DistributedError("snapshot_storage_full", "Snapshot retention storage quota is full.", 413)
+                    self._admit_storage(
+                        connection, content=total, temporary=total,
+                        allocated=charged_bytes, inodes=charged_inodes, pending_upload=upload_id,
+                    )
                     connection.execute(
                         "INSERT INTO snapshot_uploads(upload_id, project_id, device_id, binding_id, "
-                        "idempotency_key_hash, state, manifest_json, reserved_bytes, created_at, deadline) "
-                        "VALUES (?, ?, ?, ?, ?, 'receiving', ?, ?, ?, ?)",
+                        "idempotency_key_hash, state, manifest_json, reserved_bytes, created_at, "
+                        "deadline, charged_bytes, charged_inodes) "
+                        "VALUES (?, ?, ?, ?, ?, 'receiving', ?, ?, ?, ?, ?, ?)",
                         (
                             upload_id, project_id, str(principal.device_id), binding_id,
                             idempotency_hash, manifest_json,
                             total, timestamp, timestamp + self.limits.upload_deadline_seconds,
+                            charged_bytes, charged_inodes,
                         ),
                     )
                     self._record_storage_entries(
@@ -378,203 +495,639 @@ class SnapshotStore:
         timestamp = int(time.time()) if now is None else now
         _require_id(upload_id)
         with self._lock, self._view_lifecycle_lock():
+            # Journal writers hold the lifecycle lock for their whole lifetime, so any journal
+            # visible here belongs to an interrupted operation and must be resolved first.
+            self._recover_commit_journals_locked()
             with self.database.connect() as connection:
-                connection.execute("BEGIN IMMEDIATE")
+                prepared = self._prepare_commit(connection, principal, upload_id, timestamp)
+                if isinstance(prepared, dict):
+                    return prepared
+                upload, snapshot_id, source_files, manifest_bytes, charge = prepared
+                self._execute_commit(
+                    connection, upload, snapshot_id, source_files, manifest_bytes, charge, timestamp,
+                )
+            self._remove_committed_upload(upload)
+        return self.snapshot_status(upload["project_id"], snapshot_id, now=timestamp)
+
+    def _prepare_commit(
+        self, connection: sqlite3.Connection, principal: DevicePrincipal,
+        upload_id: str, timestamp: int,
+    ) -> dict[str, object] | tuple[
+        sqlite3.Row, str, list[tuple[dict[str, object], bytes]], bytes, tuple[int, int],
+    ]:
+        """Validate an upload and durably journal the commit before any staging exists."""
+        snapshot_id: str | None = None
+        journal_attempted = False
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            existing = connection.execute(
+                "SELECT * FROM snapshot_uploads WHERE upload_id = ? AND device_id = ?",
+                (upload_id, str(principal.device_id)),
+            ).fetchone()
+            if existing is not None and existing["state"] == "committed":
+                connection.commit()
+                self._remove_committed_upload(existing)
+                return self.snapshot_status(
+                    existing["project_id"], existing["snapshot_id"], now=timestamp,
+                )
+            if existing is not None and existing["state"] == "committing":
+                raise DistributedError(
+                    "snapshot_storage_recovery_required",
+                    "An interrupted snapshot commit is quarantined for operator review.",
+                    409,
+                )
+            self._assert_storage_admission(connection)
+            upload = self._authorized_upload(connection, principal, upload_id, timestamp)
+            files = json.loads(upload["manifest_json"])["files"]
+            directory = self.uploads / upload_id
+            self._check_expected_tree(
+                directory, {f"file-{index:04d}.part" for index in range(len(files))},
+                set(), require_all=True, view=False,
+            )
+            _, upload_entries = self._owned_storage_entries(
+                connection, "upload", upload_id, directory,
+            )
+            source_files: list[tuple[dict[str, object], bytes]] = []
+            for index, entry in enumerate(files):
+                path = directory / f"file-{index:04d}.part"
+                identity = upload_entries[path.name]
+                data = self._read_private_file(
+                    path, self.limits.max_file_bytes, identity=identity[1:],
+                )
+                if len(data) != entry["size_bytes"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                    raise DistributedError("snapshot_integrity_error", "Uploaded source does not match its declared content digest.", 422)
+                if b"\x00" in data:
+                    raise DistributedError("snapshot_file_type_unsupported", "Only UTF-8 text source files are accepted.", 422)
                 try:
-                    existing = connection.execute(
-                        "SELECT * FROM snapshot_uploads WHERE upload_id = ? AND device_id = ?",
-                        (upload_id, str(principal.device_id)),
+                    data.decode("utf-8", errors="strict")
+                except UnicodeDecodeError as exc:
+                    raise DistributedError("snapshot_file_type_unsupported", "Only UTF-8 text source files are accepted.", 422) from exc
+                chunk_count = (len(data) + self.limits.max_chunk_bytes - 1) // self.limits.max_chunk_bytes
+                count = connection.execute(
+                    "SELECT count(*) AS count FROM snapshot_upload_chunks "
+                    "WHERE upload_id = ? AND file_index = ?",
+                    (upload_id, index),
+                ).fetchone()["count"]
+                if count != chunk_count:
+                    raise DistributedError("snapshot_incomplete", "Snapshot upload is incomplete.", 409)
+                source_files.append((entry, data))
+            snapshot_id = os.urandom(16).hex()
+            key_fingerprint = connection.execute(
+                "SELECT key_fingerprint FROM paired_devices WHERE device_id = ?",
+                (str(principal.device_id),),
+            ).fetchone()["key_fingerprint"]
+            manifest = {
+                "schema_version": 1,
+                "project_id": upload["project_id"],
+                "source_device_id": upload["device_id"],
+                "workspace_binding_id": upload["binding_id"],
+                "snapshot_id": snapshot_id,
+                "created_at": timestamp,
+                "files": files,
+                "total_bytes": upload["reserved_bytes"],
+                "source": {
+                    "kind": "paired_device",
+                    "key_fingerprint": key_fingerprint,
+                    "protocol_version": principal.protocol_version,
+                },
+            }
+            manifest_bytes = canonical_json(manifest)
+            charge = self._snapshot_charge(files, manifest_bytes)
+            # The staging copy duplicates the still-present upload until publication.
+            self._admit_storage(
+                connection, content=upload["reserved_bytes"], temporary=upload["reserved_bytes"],
+                allocated=charge[0], inodes=charge[1],
+            )
+            for candidate in (self.snapshots / snapshot_id, self.snapshots / f".{snapshot_id}.tmp"):
+                if self._entry_info(candidate) is not None:
+                    raise DistributedError(
+                        "snapshot_storage_recovery_required",
+                        "Snapshot destination already exists.",
+                        409,
+                    )
+            connection.execute(
+                "INSERT INTO snapshot_commit_journal(snapshot_id, upload_id, phase, manifest_json, "
+                "manifest_digest, content_bytes, charged_bytes, charged_inodes, created_at) "
+                "VALUES (?, ?, 'reserved', ?, ?, ?, ?, ?, ?)",
+                (
+                    snapshot_id, upload_id, manifest_bytes.decode("utf-8"),
+                    hashlib.sha256(manifest_bytes).hexdigest(), upload["reserved_bytes"],
+                    charge[0], charge[1], timestamp,
+                ),
+            )
+            if connection.execute(
+                "UPDATE snapshot_uploads SET state = 'committing' "
+                "WHERE upload_id = ? AND state = 'receiving'",
+                (upload_id,),
+            ).rowcount != 1:
+                raise DistributedError("upload_state_invalid", "Snapshot upload is not accepting data.", 409)
+            journal_attempted = True
+            connection.commit()
+        except BaseException as original:
+            if connection.in_transaction:
+                connection.rollback()
+            if journal_attempted and snapshot_id is not None:
+                # COMMIT may have succeeded despite raising; resolve from durable state.
+                self._discard_commit_in_process(
+                    connection, snapshot_id, upload_id, None, {}, original,
+                )
+            raise
+        return upload, snapshot_id, source_files, manifest_bytes, charge
+
+    def _execute_commit(
+        self, connection: sqlite3.Connection, upload: sqlite3.Row, snapshot_id: str,
+        source_files: list[tuple[dict[str, object], bytes]], manifest_bytes: bytes,
+        charge: tuple[int, int], timestamp: int,
+    ) -> None:
+        upload_id = upload["upload_id"]
+        staging = self.snapshots / f".{snapshot_id}.tmp"
+        final_dir = self.snapshots / snapshot_id
+        staging_info: os.stat_result | None = None
+
+        def record_entry(path: str, identity: tuple[str, str, str]) -> None:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._require_commit_phase(connection, snapshot_id, "staging")
+                connection.execute(
+                    "INSERT INTO snapshot_storage_entries(owner_type, owner_id, path, kind, "
+                    "device, inode) VALUES ('commit', ?, ?, ?, ?, ?)",
+                    (snapshot_id, path, *identity),
+                )
+                connection.commit()
+            except BaseException:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
+            self._commit_boundary("entry_recorded")
+
+        entries = _JournaledEntries(record_entry)
+        final_attempted = False
+        try:
+            self._commit_boundary("journaled")
+            try:
+                staging.mkdir(mode=0o700)
+            except FileExistsError as exc:
+                raise DistributedError(
+                    "snapshot_storage_recovery_required",
+                    "Snapshot staging already exists.",
+                    409,
+                ) from exc
+            created = staging.lstat()
+            staging_info = created
+            if (
+                not stat.S_ISDIR(created.st_mode) or created.st_uid != os.getuid()
+                or created.st_mode & 0o077
+            ):
+                raise DistributedError(
+                    "snapshot_storage_recovery_required", "Snapshot staging is unsafe.", 409,
+                )
+            self._commit_boundary("staging_created")
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._require_commit_phase(connection, snapshot_id, "reserved")
+                connection.execute(
+                    "UPDATE snapshot_commit_journal SET phase = 'staging', staging_device = ?, "
+                    "staging_inode = ? WHERE snapshot_id = ?",
+                    (str(created.st_dev), str(created.st_ino), snapshot_id),
+                )
+                self._record_storage_entries(connection, "commit", snapshot_id, created, {})
+                connection.commit()
+            except BaseException:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
+            self._commit_boundary("staging_recorded")
+            self._write_snapshot_tree(staging, source_files, manifest_bytes, entries)
+            current = self._entry_info(staging)
+            if current is None or (current.st_dev, current.st_ino) != (
+                created.st_dev, created.st_ino,
+            ):
+                raise DistributedError(
+                    "snapshot_storage_recovery_required",
+                    "Snapshot staging ownership changed before publication.",
+                    409,
+                )
+            self._check_recorded_tree(staging, entries, view=False)
+            self._seal_owned_directory(staging, created, dict(entries), view=False)
+            self._advance_commit_phase(connection, snapshot_id, "staging", "sealed")
+            self._commit_boundary("sealed")
+            if self._entry_info(final_dir) is not None:
+                raise DistributedError(
+                    "snapshot_storage_recovery_required",
+                    "Snapshot destination appeared during publication.",
+                    409,
+                )
+            self._commit_boundary("before_publication")
+            self._publish_directory(staging, final_dir, view=False)
+            current = self._entry_info(final_dir)
+            if current is None or (current.st_dev, current.st_ino) != (
+                created.st_dev, created.st_ino,
+            ):
+                raise DistributedError(
+                    "snapshot_storage_recovery_required",
+                    "Snapshot staging ownership changed during publication.",
+                    409,
+                )
+            self._fsync_directory(self.snapshots)
+            self._commit_boundary("published")
+            self._advance_commit_phase(connection, snapshot_id, "sealed", "published")
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_commit_phase(connection, snapshot_id, "published")
+            connection.execute(
+                "INSERT INTO immutable_snapshots(snapshot_id, schema_version, project_id, "
+                "device_id, binding_id, manifest_json, manifest_digest, total_bytes, "
+                "state, created_at, expires_at, charged_bytes, charged_inodes) "
+                "VALUES (?, 1, ?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, ?)",
+                (
+                    snapshot_id, upload["project_id"], upload["device_id"],
+                    upload["binding_id"], manifest_bytes.decode("utf-8"),
+                    hashlib.sha256(manifest_bytes).hexdigest(),
+                    upload["reserved_bytes"], timestamp,
+                    timestamp + self.limits.retention_seconds, charge[0], charge[1],
+                ),
+            )
+            append_project_activity(
+                connection, upload["project_id"], "snapshot_committed",
+                {
+                    "snapshot_id": snapshot_id,
+                    "device_id": upload["device_id"],
+                    "created_at": timestamp,
+                    "total_bytes": upload["reserved_bytes"],
+                },
+                timestamp,
+            )
+            if connection.execute(
+                "UPDATE snapshot_uploads SET state = 'committed', snapshot_id = ? "
+                "WHERE upload_id = ? AND state = 'committing'",
+                (snapshot_id, upload_id),
+            ).rowcount != 1:
+                raise DistributedError(
+                    "snapshot_storage_recovery_required", "Snapshot upload state changed.", 409,
+                )
+            connection.execute(
+                "DELETE FROM snapshot_upload_chunks WHERE upload_id = ?", (upload_id,),
+            )
+            connection.execute(
+                "UPDATE snapshot_storage_entries SET owner_type = 'snapshot' "
+                "WHERE owner_type = 'commit' AND owner_id = ?",
+                (snapshot_id,),
+            )
+            connection.execute(
+                "DELETE FROM snapshot_commit_journal WHERE snapshot_id = ?", (snapshot_id,),
+            )
+            self._commit_boundary("metadata_pending")
+            final_attempted = True
+            connection.commit()
+        except BaseException as original:
+            if connection.in_transaction:
+                connection.rollback()
+            if final_attempted and self._commit_outcome_retained(connection, snapshot_id):
+                raise
+            self._discard_commit_in_process(
+                connection, snapshot_id, upload_id, staging_info, entries, original,
+            )
+            raise
+        self._commit_boundary("metadata_committed")
+
+    def _commit_boundary(self, name: str) -> None:
+        """Deterministic fault-injection point for commit and recovery boundaries."""
+
+    @staticmethod
+    def _require_commit_phase(
+        connection: sqlite3.Connection, snapshot_id: str, phase: str,
+    ) -> sqlite3.Row:
+        row = connection.execute(
+            "SELECT * FROM snapshot_commit_journal WHERE snapshot_id = ?", (snapshot_id,),
+        ).fetchone()
+        if row is None or row["phase"] != phase or row["quarantined_at"] is not None:
+            raise DistributedError(
+                "snapshot_storage_recovery_required", "Snapshot commit journal changed.", 409,
+            )
+        return row
+
+    def _advance_commit_phase(
+        self, connection: sqlite3.Connection, snapshot_id: str, current: str, phase: str,
+    ) -> None:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            self._require_commit_phase(connection, snapshot_id, current)
+            connection.execute(
+                "UPDATE snapshot_commit_journal SET phase = ? WHERE snapshot_id = ?",
+                (phase, snapshot_id),
+            )
+            connection.commit()
+        except BaseException:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+
+    @staticmethod
+    def _commit_outcome_retained(connection: sqlite3.Connection, snapshot_id: str) -> bool:
+        """True unless durable state proves the commit journal is still unresolved."""
+        try:
+            journal = connection.execute(
+                "SELECT 1 FROM snapshot_commit_journal WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchone()
+        except sqlite3.Error:
+            # Unknown outcome: keep every object for durable recovery on the next pass.
+            return True
+        return journal is None
+
+    def _discard_commit_in_process(
+        self, connection: sqlite3.Connection, snapshot_id: str, upload_id: str,
+        staging_info: os.stat_result | None, entries: dict[str, tuple[str, str, str]],
+        original: BaseException,
+    ) -> None:
+        """Remove only objects this call created, then retire its journal and reopen the upload."""
+        try:
+            if self._commit_outcome_retained(connection, snapshot_id):
+                return
+            staging = self.snapshots / f".{snapshot_id}.tmp"
+            final_dir = self.snapshots / snapshot_id
+            if staging_info is not None:
+                owned = (staging_info.st_dev, staging_info.st_ino)
+                present = [
+                    (path, info) for path in (staging, final_dir)
+                    if (info := self._entry_info(path)) is not None
+                ]
+                mine = [path for path, info in present if (info.st_dev, info.st_ino) == owned]
+                if not mine and any(path == staging for path, _ in present):
+                    raise DistributedError(
+                        "snapshot_storage_recovery_required",
+                        "Snapshot staging ownership changed during cleanup.",
+                        409,
+                    )
+                for path in mine:
+                    self._remove_local_storage(path, staging_info, dict(entries))
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT upload_id FROM snapshot_commit_journal WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            if row is not None:
+                if row["upload_id"] != upload_id:
+                    raise DistributedError(
+                        "snapshot_storage_recovery_required", "Snapshot commit journal changed.", 409,
+                    )
+                self._retire_commit_journal(connection, snapshot_id, upload_id)
+            connection.commit()
+        except BaseException as cleanup_error:
+            if connection.in_transaction:
+                connection.rollback()
+            self._quarantine_commit_journal(connection, snapshot_id)
+            raise cleanup_error from original
+
+    @staticmethod
+    def _retire_commit_journal(
+        connection: sqlite3.Connection, snapshot_id: str, upload_id: str,
+    ) -> None:
+        connection.execute(
+            "DELETE FROM snapshot_storage_entries WHERE owner_type = 'commit' AND owner_id = ?",
+            (snapshot_id,),
+        )
+        connection.execute(
+            "DELETE FROM snapshot_commit_journal WHERE snapshot_id = ?", (snapshot_id,),
+        )
+        connection.execute(
+            "UPDATE snapshot_uploads SET state = 'receiving' "
+            "WHERE upload_id = ? AND state = 'committing'",
+            (upload_id,),
+        )
+
+    @staticmethod
+    def _quarantine_commit_journal(connection: sqlite3.Connection, snapshot_id: str) -> None:
+        try:
+            connection.execute(
+                "UPDATE snapshot_commit_journal SET quarantined_at = ? "
+                "WHERE snapshot_id = ? AND quarantined_at IS NULL",
+                (int(time.time()), snapshot_id),
+            )
+        except sqlite3.Error:
+            _logger.warning("Snapshot commit %r quarantine could not be recorded.", snapshot_id)
+
+    def _recover_commit_journals_locked(self) -> None:
+        """Resolve interrupted commits; callers must hold the lifecycle lock."""
+        with self.database.connect() as connection:
+            pending = [
+                row["snapshot_id"] for row in connection.execute(
+                    "SELECT snapshot_id FROM snapshot_commit_journal ORDER BY snapshot_id",
+                )
+            ]
+            for snapshot_id in pending:
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    row = connection.execute(
+                        "SELECT * FROM snapshot_commit_journal WHERE snapshot_id = ?",
+                        (snapshot_id,),
                     ).fetchone()
-                    if existing is not None and existing["state"] == "committed":
-                        connection.commit()
-                        self._remove_committed_upload(existing)
-                        return self.snapshot_status(
-                            existing["project_id"], existing["snapshot_id"], now=timestamp,
-                        )
-                    self._assert_storage_admission(connection)
-                    upload = self._authorized_upload(connection, principal, upload_id, timestamp)
-                    files = json.loads(upload["manifest_json"])["files"]
-                    directory = self.uploads / upload_id
-                    self._check_expected_tree(
-                        directory, {f"file-{index:04d}.part" for index in range(len(files))},
-                        set(), require_all=True, view=False,
+                    if row is not None:
+                        self._recover_commit_journal(connection, row)
+                    connection.commit()
+                except (DistributedError, OSError) as exc:
+                    # Quarantine this journal and continue: one damaged object must not
+                    # block recovery of the others or unrelated storage admission.
+                    if connection.in_transaction:
+                        connection.rollback()
+                    self._quarantine_commit_journal(connection, snapshot_id)
+                    _logger.warning(
+                        "Interrupted snapshot commit %r retained for review (%s).",
+                        snapshot_id, getattr(exc, "code", type(exc).__name__),
                     )
-                    _, upload_entries = self._owned_storage_entries(
-                        connection, "upload", upload_id, directory,
-                    )
-                    source_files: list[tuple[dict[str, object], bytes]] = []
-                    for index, entry in enumerate(files):
-                        path = directory / f"file-{index:04d}.part"
-                        identity = upload_entries[path.name]
-                        data = self._read_private_file(
-                            path, self.limits.max_file_bytes, identity=identity[1:],
-                        )
-                        if len(data) != entry["size_bytes"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
-                            raise DistributedError("snapshot_integrity_error", "Uploaded source does not match its declared content digest.", 422)
-                        if b"\x00" in data:
-                            raise DistributedError("snapshot_file_type_unsupported", "Only UTF-8 text source files are accepted.", 422)
-                        try:
-                            data.decode("utf-8", errors="strict")
-                        except UnicodeDecodeError as exc:
-                            raise DistributedError("snapshot_file_type_unsupported", "Only UTF-8 text source files are accepted.", 422) from exc
-                        chunk_count = (len(data) + self.limits.max_chunk_bytes - 1) // self.limits.max_chunk_bytes
-                        count = connection.execute(
-                            "SELECT count(*) AS count FROM snapshot_upload_chunks "
-                            "WHERE upload_id = ? AND file_index = ?",
-                            (upload_id, index),
-                        ).fetchone()["count"]
-                        if count != chunk_count:
-                            raise DistributedError("snapshot_incomplete", "Snapshot upload is incomplete.", 409)
-                        source_files.append((entry, data))
-                    temporary = connection.execute(
-                        "SELECT coalesce(sum(reserved_bytes), 0) AS bytes FROM snapshot_uploads "
-                        "WHERE state IN ('receiving', 'committing') AND deadline > ?",
-                        (timestamp,),
-                    ).fetchone()["bytes"]
-                    quarantined_uploads, quarantined_snapshots = self._quarantined_reservations(connection)
-                    temporary += quarantined_uploads
-                    if temporary + upload["reserved_bytes"] > self.limits.max_temporary_bytes:
-                        raise DistributedError("temporary_storage_full", "Snapshot commit would exceed temporary storage quota.", 413)
-                    retained = connection.execute(
-                        "SELECT coalesce(sum(total_bytes), 0) AS bytes FROM immutable_snapshots "
-                        "WHERE state = 'available'",
-                    ).fetchone()["bytes"]
-                    if (
-                        retained + quarantined_snapshots + temporary + upload["reserved_bytes"]
-                        > self.limits.max_storage_bytes
-                    ):
-                        raise DistributedError("snapshot_storage_full", "Snapshot commit would exceed storage quota.", 413)
-                    snapshot_id = os.urandom(16).hex()
-                    key_fingerprint = connection.execute(
-                        "SELECT key_fingerprint FROM paired_devices WHERE device_id = ?",
-                        (str(principal.device_id),),
-                    ).fetchone()["key_fingerprint"]
-                    manifest = {
-                        "schema_version": 1,
-                        "project_id": upload["project_id"],
-                        "source_device_id": upload["device_id"],
-                        "workspace_binding_id": upload["binding_id"],
-                        "snapshot_id": snapshot_id,
-                        "created_at": timestamp,
-                        "files": files,
-                        "total_bytes": upload["reserved_bytes"],
-                        "source": {
-                            "kind": "paired_device",
-                            "key_fingerprint": key_fingerprint,
-                            "protocol_version": principal.protocol_version,
-                        },
-                    }
-                    manifest_bytes = canonical_json(manifest)
-                    manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
-                    staging = self.snapshots / f".{snapshot_id}.tmp"
-                    final_dir = self.snapshots / snapshot_id
-                    if self._entry_info(final_dir) is not None:
-                        raise DistributedError(
-                            "snapshot_storage_recovery_required",
-                            "Snapshot destination already exists.",
-                            409,
-                        )
-                    try:
-                        staging.mkdir(mode=0o700)
-                    except FileExistsError as exc:
-                        raise DistributedError(
-                            "snapshot_storage_recovery_required",
-                            "Snapshot staging already exists.",
-                            409,
-                        ) from exc
-                    staging_info = staging.lstat()
-                    staging_identity = (staging_info.st_dev, staging_info.st_ino)
-                    staging_entries: dict[str, tuple[str, str, str]] = {}
-                    published = False
-                    commit_attempted = False
-                    try:
-                        self._write_snapshot_tree(staging, source_files, manifest_bytes, staging_entries)
-                        current = self._entry_info(staging)
-                        if current is None or (
-                            current.st_dev, current.st_ino,
-                        ) != staging_identity:
-                            raise DistributedError(
-                                "snapshot_storage_recovery_required",
-                                "Snapshot staging ownership changed before publication.",
-                                409,
-                            )
-                        self._check_recorded_tree(staging, staging_entries, view=False)
-                        self._seal_owned_directory(staging, staging_info, staging_entries, view=False)
-                        if self._entry_info(final_dir) is not None:
-                            raise DistributedError(
-                                "snapshot_storage_recovery_required",
-                                "Snapshot destination appeared during publication.",
-                                409,
-                            )
-                        self._publish_directory(staging, final_dir, view=False)
-                        published = True
-                        current = self._entry_info(final_dir)
-                        if current is None or (
-                            current.st_dev, current.st_ino,
-                        ) != staging_identity:
-                            raise DistributedError(
-                                "snapshot_storage_recovery_required",
-                                "Snapshot staging ownership changed during publication.",
-                                409,
-                            )
-                        self._fsync_directory(self.snapshots)
-                        connection.execute(
-                            "INSERT INTO immutable_snapshots(snapshot_id, schema_version, project_id, "
-                            "device_id, binding_id, manifest_json, manifest_digest, total_bytes, "
-                            "state, created_at, expires_at) VALUES (?, 1, ?, ?, ?, ?, ?, ?, "
-                            "'available', ?, ?)",
-                            (
-                                snapshot_id, upload["project_id"], upload["device_id"],
-                                upload["binding_id"], manifest_bytes.decode("utf-8"), manifest_digest,
-                                upload["reserved_bytes"], timestamp,
-                                timestamp + self.limits.retention_seconds,
-                            ),
-                        )
-                        append_project_activity(
-                            connection, upload["project_id"], "snapshot_committed",
-                            {
-                                "snapshot_id": snapshot_id,
-                                "device_id": upload["device_id"],
-                                "created_at": timestamp,
-                                "total_bytes": upload["reserved_bytes"],
-                            },
-                            timestamp,
-                        )
-                        connection.execute(
-                            "UPDATE snapshot_uploads SET state = 'committed', snapshot_id = ? "
-                            "WHERE upload_id = ? AND state = 'receiving'",
-                            (snapshot_id, upload_id),
-                        )
-                        connection.execute(
-                            "DELETE FROM snapshot_upload_chunks WHERE upload_id = ?", (upload_id,),
-                        )
-                        self._record_storage_entries(
-                            connection, "snapshot", snapshot_id, staging_info, staging_entries,
-                        )
-                        commit_attempted = True
-                        connection.commit()
-                    except BaseException as original:
-                        if connection.in_transaction:
-                            connection.rollback()
-                        if commit_attempted:
-                            raise
-                        target = final_dir if published else staging
-                        info = self._entry_info(target)
-                        if info is not None:
-                            if (info.st_dev, info.st_ino) != staging_identity:
-                                raise DistributedError(
-                                    "snapshot_storage_recovery_required",
-                                    "Snapshot staging ownership changed during cleanup.",
-                                    409,
-                                ) from original
-                            self._remove_local_storage(target, staging_info, staging_entries)
-                        raise
                 except BaseException:
                     if connection.in_transaction:
                         connection.rollback()
                     raise
-            self._remove_committed_upload(upload)
-        return self.snapshot_status(upload["project_id"], snapshot_id, now=timestamp)
+
+    def _recover_commit_journal(self, connection: sqlite3.Connection, row: sqlite3.Row) -> None:
+        code = "snapshot_storage_recovery_required"
+        snapshot_id = self._storage_id(row["snapshot_id"])
+        upload_id = self._storage_id(row["upload_id"])
+        phase = row["phase"]
+        manifest_text = row["manifest_json"]
+        if phase not in _COMMIT_PHASES or not isinstance(manifest_text, str):
+            raise DistributedError(code, "Snapshot commit journal is invalid.", 409)
+        manifest_bytes = manifest_text.encode("utf-8")
+        if not hmac.compare_digest(
+            hashlib.sha256(manifest_bytes).hexdigest(), str(row["manifest_digest"]),
+        ):
+            raise DistributedError(code, "Snapshot commit journal manifest changed.", 409)
+        manifest, files = self._cleanup_manifest(manifest_text)
+        if (
+            manifest.get("snapshot_id") != snapshot_id
+            or canonical_json(manifest) != manifest_bytes
+        ):
+            raise DistributedError(code, "Snapshot commit journal manifest is invalid.", 409)
+        if connection.execute(
+            "SELECT 1 FROM immutable_snapshots WHERE snapshot_id = ?", (snapshot_id,),
+        ).fetchone() is not None:
+            raise DistributedError(code, "Snapshot commit journal conflicts with metadata.", 409)
+        staging = self.snapshots / f".{snapshot_id}.tmp"
+        final_dir = self.snapshots / snapshot_id
+        present = [
+            (path, info) for path in (staging, final_dir)
+            if (info := self._entry_info(path)) is not None
+        ]
+        device, inode = row["staging_device"], row["staging_inode"]
+        if device is None and phase == "reserved" and [path for path, _ in present] == [staging]:
+            # Crash between mkdir and recording its identity. Data is only written after
+            # identity is durable, so an owned staging root is still empty; rmdir cannot
+            # remove a directory that gained any entry.
+            self._remove_empty_unrecorded(self.snapshots, staging.name, present[0][1], "directory")
+            self._fsync_directory(self.snapshots)
+            present = [
+                (path, info) for path in (staging, final_dir)
+                if (info := self._entry_info(path)) is not None
+            ]
+        if device is None or inode is None:
+            if phase != "reserved" or present:
+                # Created before its identity became durable: ownership cannot be proven.
+                raise DistributedError(code, "Snapshot staging ownership is unverified.", 409)
+        else:
+            allowed = {
+                "reserved": set(),
+                "staging": {staging},
+                "sealed": {staging, final_dir},
+                "published": {final_dir},
+            }[phase]
+            if len(present) > 1:
+                raise DistributedError(code, "Both snapshot staging and destination exist.", 409)
+            for path, info in present:
+                if (
+                    path not in allowed
+                    or (str(info.st_dev), str(info.st_ino)) != (device, inode)
+                ):
+                    raise DistributedError(code, "Snapshot staging ownership changed.", 409)
+                if phase == "staging":
+                    self._discard_unrecorded_commit_entries(
+                        connection, snapshot_id, path, len(files),
+                    )
+                root_info, recorded = self._owned_storage_entries(
+                    connection, "commit", snapshot_id, path,
+                )
+                self._check_commit_contents(path, recorded, files, manifest_bytes)
+                self._remove_owned_directory(path, root_info, recorded, view=False)
+                self._fsync_directory(self.snapshots)
+                self._commit_boundary("recovery_removed")
+        self._retire_commit_journal(connection, snapshot_id, upload_id)
+
+    @staticmethod
+    def _remove_empty_unrecorded(
+        parent: Path | int, name: str, info: os.stat_result, kind: str,
+    ) -> None:
+        """Remove an empty object this process created but could not record durably."""
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return
+        parent_fd = parent if isinstance(parent, int) else os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+        try:
+            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                return
+            if kind == "directory" and stat.S_ISDIR(current.st_mode):
+                try:
+                    os.rmdir(name, dir_fd=parent_fd)
+                except OSError as exc:
+                    if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+                        raise
+            elif (
+                kind == "file" and stat.S_ISREG(current.st_mode)
+                and current.st_size == 0 and current.st_nlink == 1
+            ):
+                os.unlink(name, dir_fd=parent_fd)
+        finally:
+            if not isinstance(parent, int):
+                os.close(parent_fd)
+
+    def _discard_unrecorded_commit_entries(
+        self, connection: sqlite3.Connection, snapshot_id: str, root: Path, file_count: int,
+    ) -> None:
+        """Remove empty expected entries created just before a crash prevented their record.
+
+        Each entry is recorded before any byte is written into it, so an unrecorded entry
+        created by this commit is an empty directory or zero-length file. Anything else is
+        left in place, and the following ownership check quarantines it.
+        """
+        recorded = {
+            row["path"]: (row["kind"], row["device"], row["inode"])
+            for row in connection.execute(
+                "SELECT path, kind, device, inode FROM snapshot_storage_entries "
+                "WHERE owner_type = 'commit' AND owner_id = ?",
+                (snapshot_id,),
+            )
+        }
+        expected = {"objects": "directory", "manifest.json": "file"}
+        expected.update({f"objects/{index:04d}": "file" for index in range(file_count)})
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        root_fd = os.open(root, flags)
+        try:
+            root_record = recorded.get("")
+            info = os.fstat(root_fd)
+            if root_record != ("directory", str(info.st_dev), str(info.st_ino)):
+                return
+            changed = False
+            for name in os.listdir(root_fd):
+                entry = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                if name not in recorded and name in expected:
+                    self._remove_empty_unrecorded(root_fd, name, entry, expected[name])
+                    changed = True
+                elif name == "objects" and recorded.get(name) == (
+                    "directory", str(entry.st_dev), str(entry.st_ino),
+                ) and stat.S_ISDIR(entry.st_mode):
+                    objects_fd = os.open(name, flags, dir_fd=root_fd)
+                    try:
+                        if (os.fstat(objects_fd).st_dev, os.fstat(objects_fd).st_ino) != (
+                            entry.st_dev, entry.st_ino,
+                        ):
+                            continue
+                        for child in os.listdir(objects_fd):
+                            relative = f"objects/{child}"
+                            if relative not in recorded and relative in expected:
+                                child_info = os.stat(child, dir_fd=objects_fd, follow_symlinks=False)
+                                self._remove_empty_unrecorded(
+                                    objects_fd, child, child_info, expected[relative],
+                                )
+                                os.fsync(objects_fd)
+                    finally:
+                        os.close(objects_fd)
+            if changed:
+                os.fsync(root_fd)
+        finally:
+            os.close(root_fd)
+
+    def _check_commit_contents(
+        self, root: Path, recorded: dict[str, tuple[str, str, str]],
+        files: list[dict[str, object]], manifest: bytes,
+    ) -> None:
+        """Bound every recorded staging file; a complete-length file must match its digest."""
+        expected: dict[str, tuple[str, int, str]] = {
+            "objects": ("directory", 0, ""),
+            "manifest.json": ("file", len(manifest), hashlib.sha256(manifest).hexdigest()),
+        }
+        for index, entry in enumerate(files):
+            expected[f"objects/{index:04d}"] = (
+                "file", int(entry["size_bytes"]), str(entry["sha256"]),
+            )
+        for path, identity in recorded.items():
+            wanted = expected.get(path)
+            if wanted is None or wanted[0] != identity[0]:
+                raise DistributedError(
+                    "snapshot_storage_recovery_required", "Snapshot staging record is invalid.", 409,
+                )
+            target = root / path
+            info = self._entry_info(target)
+            if info is None or identity[0] != "file":
+                continue
+            if info.st_size > wanted[1]:
+                raise DistributedError(
+                    "snapshot_storage_recovery_required", "Snapshot staging file exceeds its bound.", 409,
+                )
+            if info.st_size == wanted[1]:
+                data = self._read_cleanup_file(target, wanted[1], identity=identity)
+                if hashlib.sha256(data).hexdigest() != wanted[2]:
+                    raise DistributedError(
+                        "snapshot_storage_recovery_required", "Snapshot staging content changed.", 409,
+                    )
 
     def snapshot_status(
         self,
@@ -739,6 +1292,8 @@ class SnapshotStore:
         return removed
 
     def cleanup(self, now: int | None = None) -> int:
+        with self._lock, self._view_lifecycle_lock():
+            self._recover_commit_journals_locked()
         removed = self.expire(now)
         with self._lock, self._view_lifecycle_lock(), self.database.connect() as connection:
             pending = connection.execute(
@@ -1097,10 +1652,12 @@ class SnapshotStore:
                         "Source view staging name is already in use.",
                         409,
                     )
+                charge = self._view_charge(list(manifest["files"]))
+                self._admit_storage(connection, allocated=charge[0], inodes=charge[1])
                 connection.execute(
-                    "INSERT INTO snapshot_view_staging(snapshot_id, token, manifest_digest) "
-                    "VALUES (?, ?, ?)",
-                    (snapshot_id, token, digest),
+                    "INSERT INTO snapshot_view_staging(snapshot_id, token, manifest_digest, "
+                    "charged_bytes, charged_inodes) VALUES (?, ?, ?, ?, ?)",
+                    (snapshot_id, token, digest, *charge),
                 )
                 connection.commit()
             except BaseException:
@@ -1378,9 +1935,8 @@ class SnapshotStore:
                 (stored_id, stored_token),
             )
 
-    @staticmethod
     def _record_source_view(
-        connection: sqlite3.Connection, snapshot_id: str, digest: str, identity: tuple[int, int],
+        self, connection: sqlite3.Connection, snapshot_id: str, digest: str, identity: tuple[int, int],
     ) -> None:
         expected = (digest, str(identity[0]), str(identity[1]))
         row = connection.execute(
@@ -1393,11 +1949,26 @@ class SnapshotStore:
                     "snapshot_view_recovery_required", "Source view ownership record changed.", 409,
                 )
             return
+        charge = self._stored_view_charge(connection, snapshot_id)
         connection.execute(
-            "INSERT INTO snapshot_views(snapshot_id, manifest_digest, device, inode) "
-            "VALUES (?, ?, ?, ?)",
-            (snapshot_id, *expected),
+            "INSERT INTO snapshot_views(snapshot_id, manifest_digest, device, inode, "
+            "charged_bytes, charged_inodes) VALUES (?, ?, ?, ?, ?, ?)",
+            (snapshot_id, *expected, *charge),
         )
+
+    def _stored_view_charge(
+        self, connection: sqlite3.Connection, snapshot_id: str,
+    ) -> tuple[int, int]:
+        row = connection.execute(
+            "SELECT manifest_json FROM immutable_snapshots WHERE snapshot_id = ?", (snapshot_id,),
+        ).fetchone()
+        try:
+            files = json.loads(row["manifest_json"])["files"]
+            if not isinstance(files, list):
+                raise TypeError("files")
+            return self._view_charge(files)
+        except (TypeError, KeyError, ValueError) as exc:
+            raise _accounting_error("Source view charge cannot be derived.") from exc
 
     def _remove_expired_source_view(
         self, connection: sqlite3.Connection, snapshot: sqlite3.Row,
@@ -1479,6 +2050,9 @@ class SnapshotStore:
             self._storage_id(row["snapshot_id"])
             for row in connection.execute("SELECT snapshot_id FROM immutable_snapshots")
         }
+        for row in connection.execute("SELECT snapshot_id FROM snapshot_commit_journal"):
+            journaled = self._storage_id(row["snapshot_id"])
+            snapshots.update((journaled, f".{journaled}.tmp"))
         if creating_upload is not None:
             uploads.add(self._storage_id(creating_upload))
         if any(path.name not in uploads for path in self.uploads.iterdir()) or any(
@@ -1490,31 +2064,178 @@ class SnapshotStore:
                 409,
             )
 
-    def _quarantined_reservations(self, connection: sqlite3.Connection) -> tuple[int, int]:
-        uploads = 0
+    def _observed_usage(self, path: Path, budget: list[int]) -> tuple[int, int]:
+        """Measure quarantined or unattributed storage without following symlinks."""
+        unit = self._allocation_unit
+        allocated = inodes = 0
+
+        def admit_entry() -> None:
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise DistributedError(
+                    "snapshot_storage_unbounded",
+                    "Quarantined snapshot storage exceeds the measurable bound.",
+                    409,
+                )
+
+        try:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return 0, 0
+            admit_entry()
+            pending = [(path, info)]
+            while pending:
+                current, info = pending.pop()
+                size = max(info.st_size, 0)
+                allocated = _checked_add(
+                    allocated, max(info.st_blocks * 512, -(-size // unit) * unit),
+                    _METADATA_BYTES_PER_INODE,
+                )
+                inodes = _checked_add(inodes, 1)
+                if stat.S_ISDIR(info.st_mode):
+                    with os.scandir(current) as children:
+                        for child in children:
+                            admit_entry()
+                            pending.append((Path(child.path), child.stat(follow_symlinks=False)))
+        except OSError as exc:
+            raise DistributedError(
+                "snapshot_storage_unbounded",
+                "Quarantined snapshot storage cannot be measured.",
+                409,
+            ) from exc
+        return allocated, inodes
+
+    def _storage_usage(
+        self, connection: sqlite3.Connection, *, pending_upload: str | None = None,
+    ) -> _StorageUsage:
+        """Charge every recorded reservation and every on-disk object under the store root.
+
+        Active objects use their persisted conservative charge. Quarantined or retained
+        objects use the larger of that charge and an observed measurement, and objects with
+        no record are measured. Any unmeasurable object or invalid counter fails admission.
+        """
+        usage = _StorageUsage()
+        budget = [_OBSERVATION_ENTRY_LIMIT]
+
+        def charge(row: sqlite3.Row, *paths: Path, content: object = 0, temporary: object = 0) -> None:
+            allocated, inodes = row["charged_bytes"], row["charged_inodes"]
+            if type(allocated) is not int or type(inodes) is not int:
+                raise _accounting_error("Snapshot storage charge is missing or invalid.")
+            if paths:
+                observed_bytes = observed_inodes = 0
+                for path in paths:
+                    observed = self._observed_usage(path, budget)
+                    observed_bytes = _checked_add(observed_bytes, observed[0])
+                    observed_inodes = _checked_add(observed_inodes, observed[1])
+                allocated, inodes = max(allocated, observed_bytes), max(inodes, observed_inodes)
+            usage.add(content=content, temporary=temporary, allocated=allocated, inodes=inodes)
+
+        def unattributed(root: Path, names: set[str]) -> None:
+            for name in sorted(names):
+                observed = self._observed_usage(root / name, budget)
+                usage.add(allocated=observed[0], inodes=observed[1])
+
+        try:
+            root_names = set(os.listdir(self.root))
+            upload_names = set(os.listdir(self.uploads))
+            snapshot_names = set(os.listdir(self.snapshots))
+            view_names = set(os.listdir(self.views))
+        except OSError as exc:
+            raise DistributedError(
+                "snapshot_storage_unbounded", "Snapshot storage cannot be measured.", 409,
+            ) from exc
+        unattributed(self.root, root_names - {
+            self.uploads.name, self.snapshots.name, self.views.name,
+        })
+        known_uploads: set[str] = set()
         for row in connection.execute(
-            "SELECT upload_id, reserved_bytes FROM snapshot_uploads "
-            "WHERE state IN ('expired', 'committed')",
+            "SELECT upload_id, state, reserved_bytes, charged_bytes, charged_inodes "
+            "FROM snapshot_uploads",
         ):
             upload_id = self._storage_id(row["upload_id"])
-            if self._entry_info(self.uploads / upload_id) is not None:
-                if type(row["reserved_bytes"]) is not int or row["reserved_bytes"] < 0:
-                    raise DistributedError(
-                        "snapshot_storage_recovery_required", "Snapshot reservation is invalid.", 409,
-                    )
-                uploads += row["reserved_bytes"]
-        snapshots = 0
+            known_uploads.add(upload_id)
+            reserved = row["reserved_bytes"]
+            if row["state"] in {"receiving", "committing"}:
+                charge(row, content=reserved, temporary=reserved)
+            elif upload_id in upload_names:
+                charge(row, self.uploads / upload_id, content=reserved, temporary=reserved)
+        # A pending upload's directory is covered by the reservation being admitted.
+        unattributed(self.uploads, upload_names - known_uploads - {pending_upload})
+        known_snapshots: set[str] = set()
         for row in connection.execute(
-            "SELECT snapshot_id, total_bytes FROM immutable_snapshots WHERE state = 'expired'",
+            "SELECT snapshot_id, state, total_bytes, charged_bytes, charged_inodes "
+            "FROM immutable_snapshots",
         ):
             snapshot_id = self._storage_id(row["snapshot_id"])
-            if self._entry_info(self.snapshots / snapshot_id) is not None:
-                if type(row["total_bytes"]) is not int or row["total_bytes"] < 0:
-                    raise DistributedError(
-                        "snapshot_storage_recovery_required", "Snapshot reservation is invalid.", 409,
-                    )
-                snapshots += row["total_bytes"]
-        return uploads, snapshots
+            known_snapshots.add(snapshot_id)
+            if row["state"] == "available":
+                charge(row, content=row["total_bytes"])
+            elif snapshot_id in snapshot_names:
+                charge(row, self.snapshots / snapshot_id, content=row["total_bytes"])
+        for row in connection.execute(
+            "SELECT snapshot_id, content_bytes, charged_bytes, charged_inodes "
+            "FROM snapshot_commit_journal",
+        ):
+            snapshot_id = self._storage_id(row["snapshot_id"])
+            names = (snapshot_id, f".{snapshot_id}.tmp")
+            known_snapshots.update(names)
+            charge(
+                row, *(self.snapshots / name for name in names if name in snapshot_names),
+                content=row["content_bytes"], temporary=row["content_bytes"],
+            )
+        unattributed(self.snapshots, snapshot_names - known_snapshots)
+        known_views: set[str] = set()
+        for row in connection.execute(
+            "SELECT v.snapshot_id, v.charged_bytes, v.charged_inodes, "
+            "s.state IS 'available' AND s.expires_at > ? AS live "
+            "FROM snapshot_views v LEFT JOIN immutable_snapshots s USING(snapshot_id)",
+            (int(time.time()),),
+        ):
+            snapshot_id = self._storage_id(row["snapshot_id"])
+            known_views.add(snapshot_id)
+            # Views awaiting expiry may have been retained with foreign entries; measure them.
+            retained = not row["live"] and snapshot_id in view_names
+            charge(row, *((self.views / snapshot_id,) if retained else ()))
+        for row in connection.execute(
+            "SELECT snapshot_id, token, charged_bytes, charged_inodes FROM snapshot_view_staging",
+        ):
+            name = f".{self._storage_id(row['snapshot_id'])}.{self._storage_id(row['token'])}.tmp"
+            known_views.add(name)
+            charge(row, *((self.views / name,) if name in view_names else ()))
+        unattributed(self.views, view_names - known_views)
+        return usage
+
+    def _admit_storage(
+        self, connection: sqlite3.Connection, *, content: int | None = None,
+        temporary: int | None = None, allocated: int, inodes: int,
+        pending_upload: str | None = None,
+    ) -> None:
+        """Deny a new reservation that would exceed any configured storage dimension.
+
+        Callers hold the lifecycle lock and insert the reservation in the same write
+        transaction, so concurrent admissions cannot both observe the same free capacity.
+        """
+        usage = self._storage_usage(connection, pending_upload=pending_upload)
+        if temporary is not None and _checked_add(usage.temporary, temporary) > self.limits.max_temporary_bytes:
+            raise DistributedError("temporary_storage_full", "Temporary snapshot storage quota is full.", 413)
+        if content is not None and _checked_add(usage.content, content) > self.limits.max_storage_bytes:
+            raise DistributedError("snapshot_storage_full", "Snapshot retention storage quota is full.", 413)
+        if _checked_add(usage.allocated, allocated) > self.limits.max_storage_allocation_bytes:
+            raise DistributedError("snapshot_storage_full", "Snapshot storage allocation quota is full.", 413)
+        if _checked_add(usage.inodes, inodes) > self.limits.max_storage_inodes:
+            raise DistributedError("snapshot_inode_quota_full", "Snapshot storage inode quota is full.", 413)
+
+    def storage_usage(self) -> dict[str, int]:
+        """Return the current conservative accounting totals for diagnostics and tests."""
+        with self._lock, self._view_lifecycle_lock(), self.database.connect() as connection:
+            usage = self._storage_usage(connection)
+        return {
+            "content_bytes": usage.content,
+            "temporary_bytes": usage.temporary,
+            "allocated_bytes": usage.allocated,
+            "inodes": usage.inodes,
+        }
 
     def _owned_storage_entries(
         self, connection: sqlite3.Connection, owner_type: str, owner_id: str, root: Path,
@@ -2053,12 +2774,74 @@ class SnapshotStore:
             raise DistributedError("snapshot_integrity_error", "Committed source view changed.", 410)
         return info
 
+    def _backfill_storage_charges(self) -> None:
+        """Derive conservative charges for rows created before schema version 10.
+
+        Rows whose manifest cannot be validated keep a NULL charge, which refuses new
+        storage admission until an operator resolves them.
+        """
+        with self._lock, self._view_lifecycle_lock(), self.database.connect() as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                sources = (
+                    ("snapshot_uploads", "upload_id", "manifest_json", self._backfill_upload),
+                    ("immutable_snapshots", "snapshot_id", "manifest_json", self._backfill_snapshot),
+                    ("snapshot_views", "snapshot_id", None, self._backfill_view),
+                    ("snapshot_view_staging", "snapshot_id", None, self._backfill_view),
+                )
+                for table, key, column, derive in sources:
+                    rows = connection.execute(
+                        f"SELECT {key} AS id{', ' + column if column else ''} FROM {table} "
+                        "WHERE charged_bytes IS NULL OR charged_inodes IS NULL",
+                    ).fetchall()
+                    for row in rows:
+                        try:
+                            charge = derive(connection, row)
+                        except (DistributedError, TypeError, KeyError, ValueError):
+                            _logger.warning(
+                                "Snapshot storage charge for %s %r cannot be derived; "
+                                "new storage admission is refused until reviewed.",
+                                table, row["id"],
+                            )
+                            continue
+                        connection.execute(
+                            f"UPDATE {table} SET charged_bytes = ?, charged_inodes = ? "
+                            f"WHERE {key} = ?",
+                            (*charge, row["id"]),
+                        )
+                connection.commit()
+            except BaseException:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
+
+    def _backfill_upload(self, _connection: sqlite3.Connection, row: sqlite3.Row) -> tuple[int, int]:
+        manifest_json = row["manifest_json"]
+        files = json.loads(manifest_json)
+        if isinstance(files, dict):
+            files = files.get("files")
+        if not isinstance(files, list):
+            raise TypeError("files")
+        return self._upload_charge(files, manifest_json)
+
+    def _backfill_snapshot(self, _connection: sqlite3.Connection, row: sqlite3.Row) -> tuple[int, int]:
+        manifest_json = row["manifest_json"]
+        files = json.loads(manifest_json)["files"]
+        if not isinstance(files, list):
+            raise TypeError("files")
+        return self._snapshot_charge(files, manifest_json.encode("utf-8"))
+
+    def _backfill_view(self, connection: sqlite3.Connection, row: sqlite3.Row) -> tuple[int, int]:
+        return self._stored_view_charge(connection, self._storage_id(row["id"]))
+
     def _remove_orphaned_snapshot_dirs(self) -> None:
         with self.database.connect() as connection:
             known = {
                 row["snapshot_id"]
                 for row in connection.execute("SELECT snapshot_id FROM immutable_snapshots")
             }
+            for row in connection.execute("SELECT snapshot_id FROM snapshot_commit_journal"):
+                known.update((row["snapshot_id"], f".{row['snapshot_id']}.tmp"))
         for path in self.snapshots.iterdir():
             if path.name not in known:
                 _logger.warning("Unowned snapshot data retained for review: %r", path.name)

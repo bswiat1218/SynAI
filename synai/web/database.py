@@ -13,7 +13,7 @@ from synai.storage import ConversationStorage, checked_path
 class MetadataDatabase:
     """Private, versioned browser-service metadata, separate from conversation history."""
 
-    SCHEMA_VERSION = 9
+    SCHEMA_VERSION = 10
 
     def __init__(self, data_root: Path) -> None:
         self.storage = ConversationStorage(data_root)
@@ -30,7 +30,7 @@ class MetadataDatabase:
                 raise ValueError("Web metadata must be a private regular file owned by this user")
         with self.connect() as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, self.SCHEMA_VERSION}:
+            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, self.SCHEMA_VERSION}:
                 raise ValueError("Unsupported web metadata schema version")
             if version == 0:
                 connection.executescript(
@@ -125,6 +125,9 @@ class MetadataDatabase:
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version == 8:
                 self._migrate_to_snapshot_storage_entries_v9(connection)
+                current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if current_version == 9:
+                self._migrate_to_snapshot_commit_journal_v10(connection)
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version != self.SCHEMA_VERSION:
                 raise ValueError("Web metadata migration did not reach the current schema version")
@@ -523,6 +526,67 @@ class MetadataDatabase:
             connection.rollback()
             raise
 
+    @staticmethod
+    def _migrate_to_snapshot_commit_journal_v10(connection: sqlite3.Connection) -> None:
+        # Charges stay NULL for legacy rows until SnapshotStore backfills them; admission
+        # refuses NULL counters, so an unrecognized legacy row cannot be under-charged.
+        statements = [
+            f"ALTER TABLE {table} ADD COLUMN {column} INTEGER "
+            f"CHECK({column} IS NULL OR {column} >= 0)"
+            for table in (
+                "snapshot_uploads", "immutable_snapshots", "snapshot_view_staging", "snapshot_views",
+            )
+            for column in ("charged_bytes", "charged_inodes")
+        ]
+        statements += [statement.strip() for statement in """
+                CREATE TABLE snapshot_commit_journal (
+                    snapshot_id TEXT PRIMARY KEY CHECK(length(snapshot_id) = 32 AND
+                        snapshot_id NOT GLOB '*[^0-9a-f]*'),
+                    upload_id TEXT NOT NULL UNIQUE REFERENCES snapshot_uploads(upload_id),
+                    phase TEXT NOT NULL CHECK(phase IN
+                        ('reserved', 'staging', 'sealed', 'published')),
+                    manifest_json TEXT NOT NULL,
+                    manifest_digest TEXT NOT NULL,
+                    content_bytes INTEGER NOT NULL CHECK(content_bytes >= 0),
+                    charged_bytes INTEGER NOT NULL CHECK(charged_bytes >= 0),
+                    charged_inodes INTEGER NOT NULL CHECK(charged_inodes >= 0),
+                    staging_device TEXT,
+                    staging_inode TEXT,
+                    created_at INTEGER NOT NULL,
+                    quarantined_at INTEGER,
+                    CHECK ((staging_device IS NULL AND staging_inode IS NULL) OR
+                        (staging_device IS NOT NULL AND staging_inode IS NOT NULL)),
+                    CHECK ((phase = 'reserved') = (staging_device IS NULL))
+                );
+                CREATE TABLE snapshot_storage_entries_v10 (
+                    owner_type TEXT NOT NULL CHECK(owner_type IN ('upload', 'snapshot', 'commit')),
+                    owner_id TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('directory', 'file')),
+                    device TEXT NOT NULL,
+                    inode TEXT NOT NULL,
+                    PRIMARY KEY(owner_type, owner_id, path)
+                );
+                INSERT INTO snapshot_storage_entries_v10(owner_type, owner_id, path, kind, device, inode)
+                    SELECT owner_type, owner_id, path, kind, device, inode
+                    FROM snapshot_storage_entries;
+                DROP TABLE snapshot_storage_entries;
+                ALTER TABLE snapshot_storage_entries_v10 RENAME TO snapshot_storage_entries;
+                """.split(";") if statement.strip()]
+        connection.execute("BEGIN EXCLUSIVE")
+        try:
+            # Another process may have completed this migration while we waited for the lock.
+            if connection.execute("PRAGMA user_version").fetchone()[0] != 9:
+                connection.commit()
+                return
+            for statement in statements:
+                connection.execute(statement)
+            connection.execute("PRAGMA user_version = 10")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
     @contextlib.contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
         checked_path(self.directory)
@@ -531,6 +595,8 @@ class MetadataDatabase:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 2000")
+        # Snapshot ownership journals rely on each COMMIT being durable before filesystem work.
+        connection.execute("PRAGMA synchronous = FULL")
         try:
             yield connection
         finally:

@@ -27,13 +27,22 @@ The snapshot index now retains manifest-verified bytes and pins its view, but
 its parser deadline and cancellation are cooperative rather than preemptive.
 Planner path validation still consults a filesystem view. The index is not a
 production task authority or a substitute for a protected execution workspace.
-Snapshot admission and commit now count expired snapshots retained by active
-tasks and reserve known quarantined uploads/objects. Source-view staging has
-durable identity records, expiry coordination and process-crash recovery;
-ambiguous legacy data is retained. An unjournaled interrupted snapshot commit
-is quarantined and blocks new storage admission pending operator review.
-View/staging copies and inodes are not fully charged, and Core storage is not
-yet a proven hard bound or a power-loss-validated recovery boundary.
+Snapshot commits are journaled (`snapshot_commit_journal`, schema v10): the
+reservation is committed to SQLite before staging exists, and each created
+object's identity is recorded after creation but before any data is written.
+Restart recovery removes only identity- and content-verified owned objects
+(plus still-empty expected entries created just before a crash); anything
+ambiguous is quarantined, charged and kept.
+Source-view staging has durable identity records, expiry coordination and
+process-crash recovery. Admission charges logical content, conservatively
+reserved allocation and inodes for uploads, commit staging, committed
+snapshots (including retained expired ones), source views, view staging and
+measured quarantined or unattributed data, and refuses admission when usage
+is invalid, overflowing or unmeasurable. Unjournaled legacy orphans still
+block new storage admission pending operator review. These are application
+admission limits: Core storage is not a filesystem-enforced hard bound, and
+crash recovery has not been validated against power loss or hostile same-UID
+mutation.
 The existing `SUPERVISED` mode requires a plan decision; `AGENT` and
 `AUTONOMOUS` do not. For the requested explicit plan approval, F-B should
 reuse the supervised plan gate rather than assume that either latter mode
@@ -162,10 +171,11 @@ existing runtime, stop rather than fall back to host execution or LXD.
    untrusted task inputs, provide a supervised index/context worker or
    equivalent hard resource and cancellation bound: the existing token budget
    and cooperative checks cannot interrupt `ast.parse`, tokenizer operations
-   or filesystem reads. Bound and account for committed objects, view copies
-   and staging; validate the new process-coordinated view recovery, close the
-   unjournaled commit and ambiguous-legacy recovery gaps, and verify physical
-   storage limits without touching unknown files. Translate
+   or filesystem reads. Snapshot commit journaling and application-level
+   byte/inode accounting are implemented offline; still verify physical
+   storage limits (dedicated volume or quota) and power-loss recovery on the
+   authorized host without touching unknown files, and resolve retained
+   ambiguous legacy objects by operator review. Translate
    only approved structured arguments, with no host-shell fallback.
    Recheck live authority at each consequential operation.
 4. **Agent orchestration.** From an explicitly captured snapshot build bounded
