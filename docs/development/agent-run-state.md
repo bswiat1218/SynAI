@@ -1,5 +1,23 @@
 # Phase 13 autonomous engineering checkpoint
 
+## CI worker interpreter trust correction — 2026-11-28T22:20Z
+
+- Authority: user CI-correction request; started clean `main` = `origin/main`
+  at `88386b1`. Local commit only; no push or host changes. Phase 13F-B is
+  **not started** and is gated on both GitHub jobs passing.
+- Cause: the runner image runs `chmod -R 777 /opt`, which makes setup-python's
+  toolcache interpreter world-writable. The unchanged worker predicate
+  correctly refuses it. The parent-death failure was secondary. Details:
+  [correction](phase-13-verification.md#github-ci-interpreter-trust-correction--2026-11-28t2220z).
+- Fix: CI venv from dpkg-owned `/usr/bin/python3.12`, a trust preflight,
+  negative installation regressions and parent-death stderr diagnostics.
+  Locally: worker 27 OK on 3.12.3 and 3.12.11; related suites 223 OK; full
+  discovery failures only in the known blocked Broker/quota modules.
+- **Next action:** after an operator-authorized push, confirm both jobs pass,
+  then mark the worker **repository CI-verified**. The preflight output records
+  the actual runner ownership and mode facts. Broker/production sandbox are
+  **NO-GO**.
+
 ## Worker re-verification — 2026-11-28T21:37Z
 
 - Re-ran worker commit `3465a70` under pyenv Python 3.12.11 (editable

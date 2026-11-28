@@ -15,6 +15,63 @@ baseline commit `27af2e493359a3482ddfcf8fba515596290d31c2` and
 passed Python/deterministic-native. Those remote logs were not retrieved here.
 Started from that exact clean local `main`; local commits only, no push.
 
+### GitHub CI interpreter trust correction — 2026-11-28T22:20Z
+
+Run [46192893406](https://github.com/bswiat1218/SynAI/actions/runs/46192893406)
+on `88386b1`: deterministic-native passed. The Python job ran 997 tests with
+1 failure and 46 errors. Job logs need repository-admin access and were not
+retrievable here (HTTP 403). The public check annotations were retrieved.
+
+**Cause (not an editable-install defect):** `actions/runner-images`
+`images/ubuntu/scripts/build/configure-system.sh` runs `chmod -R 777 /opt`.
+That makes setup-python's `/opt/hostedtoolcache/Python/3.12.*/x64/bin/python3.12`
+mode `0777`. `SnapshotWorker._file_identity()` follows symlinks and correctly
+fails `st_mode & 0o002` with `worker_installation_unsafe`. That interpreter is
+genuinely unsafe under the trust model, because any local account could replace
+it. The predicate is unchanged.
+
+The exact runner ownership/mode facts must come from the new CI step. A local
+mirror reproduced the failure exactly: a `chmod -R 777` copy of Ubuntu's
+3.12.3 runtime, a venv and an editable install gave **1 failure / 47 errors**.
+That is CI's 46 errors plus the new negative test.
+
+The parent-death failure was secondary. Its supervisor process raised the
+same error before launching any worker. The test now captures the
+supervisor's bounded stderr tail, read with `pread`, and returns it only on
+failure. The termination, exact-identity and no-replay assertions are unchanged.
+
+**Correction:** the `tests` job now runs on `ubuntu-24.04` with
+`timeout-minutes: 30`. It records the toolcache and system interpreter
+`ls`/`dpkg -S` facts. It builds a `$RUNNER_TEMP` venv from the dpkg-owned
+`/usr/bin/python3.12` and installs editable. A preflight asserts Python 3.12
+and non-root, prints the executable and euid facts, and constructs
+`SnapshotWorker` to apply the real executable and entry checks. The job then
+runs full discovery. Native job unchanged.
+
+A new negative regression covers several cases. A world-writable interpreter,
+a symlink to it and a directory all fail closed. So does a foreign owner. An
+entry that is changed or world-writable after construction refuses launch
+without calling `Popen`, and recovery then succeeds.
+
+Executed locally. The CI-style venv uses Ubuntu 3.12.3, SQLite 3.46.1, an
+editable install and runs as uid 1000:
+- Preflight passes; on the `0777` mirror it fails with
+  `worker_installation_unsafe`.
+- `tests.test_index_worker`: **27 OK** in the CI-style venv; **27 OK** on
+  pyenv 3.12.11.
+- Intelligence, context, snapshot journal, distributed, web foundation, chat,
+  OpenAPI and coordination: **223 OK**.
+- Full discovery: **998 run, 36 failures / 261 errors / 4 skips**. All are in
+  the 13 known sandbox-blocked `test_broker*`/`test_quota_inspector_prototype`
+  modules. There are no worker, intelligence, context, snapshot or web
+  failures. Repository-level acceptance requires both GitHub jobs passing on
+  the corrected commit.
+
+A separate-context review found no critical, high or medium issues. Its three
+low-severity findings were fixed: a diagnostic file-offset race, a silent
+root-conditional assertion, and the preflight not checking the entry.
+Reviewer independence cannot be verified.
+
 ### Re-verification and fixture repair — 2026-11-28T21:37Z
 
 Re-running worker commit `3465a705fae46a30216d0720d44a04d359608534` under the

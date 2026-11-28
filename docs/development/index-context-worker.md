@@ -78,6 +78,14 @@ The Core account and its installation group are trusted; installation files
 must be owned by root/Core and not world-writable. This is not protected custody
 against same-UID/group modification.
 
+The predicate follows symlinks and checks the resolved interpreter. GitHub's
+runner image runs `chmod -R 777 /opt`, so `actions/setup-python` interpreters
+under `/opt/hostedtoolcache` are world-writable and are correctly refused with
+`worker_installation_unsafe`. CI therefore runs the Python suite from a venv
+created with the dpkg-owned Ubuntu `/usr/bin/python3.12`, after a non-root
+preflight that applies the same predicate. Do not relax the predicate for
+writable tool caches; use a trusted interpreter instead.
+
 Launch uses `-I -S -B`, `/` as working directory, a fixed locale-only environment,
 no stdin/stdout/stderr inheritance and explicit descriptor inheritance. `-S`
 prevents site startup and `.pth` execution before confinement. Standard-library

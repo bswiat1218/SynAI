@@ -346,18 +346,28 @@ class IndexWorkerTests(unittest.TestCase):
 
     def test_parent_death_terminates_child_and_restart_never_replays(self):
         fixture = Path(__file__).parent / "fixtures" / "index_supervisor_fault.py"
+        diagnostics = open(Path(self.foundation.temp.name) / "supervisor-stderr", "w+b")
+        self.addCleanup(diagnostics.close)
         process = subprocess.Popen(
             [sys.executable, "-I", "-B", str(fixture.resolve()),
              str(self.store.database.storage.root), *self.ids],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostics,
         )
+
+        def diagnosis():
+            # pread leaves the offset shared with the supervisor's stderr intact.
+            size = os.fstat(diagnostics.fileno()).st_size
+            tail = os.pread(diagnostics.fileno(), 4096, max(0, size - 4096))
+            return f"supervisor returncode={process.poll()} stderr tail:\n" + tail.decode(errors="replace")
+
         pidfd = None
         try:
             phase = self.store.database.storage.root / "phase"
             deadline = time.monotonic() + 5
             while not phase.exists() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
-            self.assertTrue(phase.exists())
+            if not phase.exists():
+                self.fail(diagnosis())
             state = decode((self.store.database.directory / "index-worker.lease").read_bytes())
             self.assertEqual(state["state"], "running")
             pidfd = os.pidfd_open(state["identity"]["pid"])
@@ -564,6 +574,47 @@ class IndexWorkerTests(unittest.TestCase):
             with SnapshotWorker(self.store) as worker:
                 self.query(worker)
                 self.assert_reaped(worker)
+
+    def test_unsafe_or_changed_installation_identity_fails_closed(self):
+        root = Path(self.foundation.temp.name) / "installation"
+        root.mkdir()
+        executable = root / "python3.12"
+        executable.write_bytes(b"#!/bin/false\n")
+        # Mirrors the GitHub runner image's `chmod -R 777 /opt` toolcache.
+        executable.chmod(0o777)
+        link = root / "python"
+        link.symlink_to(executable)
+        for candidate in (executable, link, root):
+            with self.subTest(candidate=candidate.name), \
+                    mock.patch.object(sys, "executable", str(candidate)), \
+                    self.assertRaises(WorkerError) as error:
+                SnapshotWorker(self.store)
+            self.assertEqual(error.exception.code, "worker_installation_unsafe")
+        executable.chmod(0o755)
+        SnapshotWorker._file_identity(executable)
+        self.assertNotEqual(os.getuid(), 0, "worker tests must run unprivileged")
+        with mock.patch("os.getuid", return_value=os.getuid() + 1), self.assertRaises(WorkerError) as error:
+            SnapshotWorker._file_identity(executable)
+        self.assertEqual(error.exception.code, "worker_installation_unsafe")
+        with SnapshotWorker(self.store) as worker:
+            original = worker._entry, worker._entry_identity
+            entry = root / "worker_entry.py"
+            entry.write_text("pass\n")
+            entry.chmod(0o644)
+            worker._entry, worker._entry_identity = entry, worker._file_identity(entry)
+            for mutate, code in (
+                (lambda: entry.write_text("raise SystemExit(0)\n"), "worker_installation_changed"),
+                (lambda: entry.chmod(0o666), "worker_installation_unsafe"),
+            ):
+                mutate()
+                with self.subTest(code=code), mock.patch("subprocess.Popen") as popen, \
+                        self.assertRaises(WorkerError) as error:
+                    self.query(worker)
+                self.assertEqual(error.exception.code, code)
+                popen.assert_not_called()
+            worker._entry, worker._entry_identity = original
+            self.assertEqual(self.query(worker)["result"]["results"][0]["name"], "greet")
+            self.assert_reaped(worker)
 
 
 if __name__ == "__main__":

@@ -9,16 +9,54 @@ permissions:
 
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # The runner image runs `chmod -R 777 /opt`, so setup-python's
+      # /opt/hostedtoolcache interpreter is world-writable and correctly
+      # refused by the index worker. Use the dpkg-owned Ubuntu interpreter.
+      SYSTEM_PYTHON: "/usr/bin/python3.12"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version-file: .python-version
+      - name: Record interpreter trust facts
+        run: |
+          set -eu
+          ls -lL /opt/hostedtoolcache/Python/3.12*/x64/bin/python3.12 || true
+          ls -l "$SYSTEM_PYTHON" "$(readlink -f "$SYSTEM_PYTHON")"
+          dpkg -S "$(readlink -f "$SYSTEM_PYTHON")"
       - name: Install development dependencies
-        run: python -m pip install -e .
+        run: |
+          set -eu
+          "$SYSTEM_PYTHON" -m venv "$RUNNER_TEMP/synai-tests"
+          "$RUNNER_TEMP/synai-tests/bin/python" -m pip install -e .
+      - name: Verify worker interpreter preflight
+        run: |
+          set -eu
+          "$RUNNER_TEMP/synai-tests/bin/python" - <<'PY'
+          import os
+          import stat
+          import sys
+          from pathlib import Path
+
+          from synai.intelligence.worker import SnapshotWorker
+
+          expected = tuple(map(int, Path(".python-version").read_text().strip().split(".")))
+          if sys.version_info[:2] != expected:
+              raise SystemExit(f"Test Python must match {expected}, got {sys.version}")
+          if os.geteuid() == 0:
+              raise SystemExit("Worker tests must not run as root")
+          executable = Path(sys.executable)
+          info = executable.stat()
+          print(f"executable={executable} resolved={executable.resolve()} "
+                f"symlink={executable.is_symlink()} uid={info.st_uid} gid={info.st_gid} "
+                f"mode={stat.filemode(info.st_mode)} euid={os.geteuid()} egid={os.getegid()}")
+          SnapshotWorker._file_identity(executable)
+          # Construction applies the same executable and installed-entry checks.
+          worker = SnapshotWorker(None)
+          print(f"entry={worker._entry}")
+          PY
       - name: Run source test suite
-        run: python -m unittest discover -s tests -v
+        run: '"$RUNNER_TEMP/synai-tests/bin/python" -m unittest discover -s tests -v'
 
   deterministic-native:
     runs-on: ubuntu-24.04
