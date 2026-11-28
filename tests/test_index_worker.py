@@ -580,7 +580,7 @@ class IndexWorkerTests(unittest.TestCase):
         root.mkdir()
         executable = root / "python3.12"
         executable.write_bytes(b"#!/bin/false\n")
-        # Mirrors the GitHub runner image's `chmod -R 777 /opt` toolcache.
+        # Models the expected runner toolcache mode after `chmod -R 777 /opt`.
         executable.chmod(0o777)
         link = root / "python"
         link.symlink_to(executable)

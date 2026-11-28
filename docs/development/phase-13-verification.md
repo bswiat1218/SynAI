@@ -17,60 +17,102 @@ Started from that exact clean local `main`; local commits only, no push.
 
 ### GitHub CI interpreter trust correction — 2026-11-28T22:20Z
 
+**Correction committed locally; not repository CI-verified.** Both GitHub jobs
+must pass on the corrected commit, and the diagnostic job must record the
+runner facts below, before the worker can be marked repository CI-verified.
+
 Run [46192893406](https://github.com/bswiat1218/SynAI/actions/runs/46192893406)
-on `88386b1`: deterministic-native passed. The Python job ran 997 tests with
-1 failure and 46 errors. Job logs need repository-admin access and were not
-retrievable here (HTTP 403). The public check annotations were retrieved.
+on `88386b1`: deterministic-native passed; the Python job ran 997 tests with
+1 failure, 46 errors and 31 skips. An earlier attempt to fetch the job log
+without credentials returned HTTP 403. The full `tests` job log (job
+141127509620) was then downloaded through the authenticated API and read.
 
-**Cause (not an editable-install defect):** `actions/runner-images`
-`images/ubuntu/scripts/build/configure-system.sh` runs `chmod -R 777 /opt`.
-That makes setup-python's `/opt/hostedtoolcache/Python/3.12.*/x64/bin/python3.12`
-mode `0777`. `SnapshotWorker._file_identity()` follows symlinks and correctly
-fails `st_mode & 0o002` with `worker_installation_unsafe`. That interpreter is
-genuinely unsafe under the trust model, because any local account could replace
-it. The predicate is unchanged.
+**Observed in that log:**
+- `runs-on: ubuntu-latest` resolved to image **ubuntu-26.04 20261122.9**.
+- setup-python resolved `.python-version` to **CPython 3.12.16** at
+  `/opt/hostedtoolcache/Python/3.12.16/x64`, with no download step, so it was
+  preinstalled in the image toolcache. Tests ran as `/home/runner/...`.
+- Every one of the 47 failures and errors is in `test_index_worker`, and each
+  traceback raises at `worker.py:64`: the `sys.executable` identity check, not
+  the entry check.
+- The 31 skips are pre-existing and environment-gated: 26 Rust/native harness
+  skips, 4 opt-in container/Ollama tests and 1 unbuilt-VFS skip. None are worker
+  skips.
 
-The exact runner ownership/mode facts must come from the new CI step. A local
-mirror reproduced the failure exactly: a `chmod -R 777` copy of Ubuntu's
-3.12.3 runtime, a venv and an editable install gave **1 failure / 47 errors**.
-That is CI's 46 errors plus the new negative test.
+**Not observed:** that run did not print the interpreter's symlink status,
+owner, group, mode or the runner's UID/GID. `_file_identity()` raises the same
+error for all three conditions (not regular, owner not in {0, UID},
+`st_mode & 0o002`), so the log cannot show which one failed.
 
-The parent-death failure was secondary. Its supervisor process raised the
-same error before launching any worker. The test now captures the
-supervisor's bounded stderr tail, read with `pread`, and returns it only on
-failure. The termination, exact-identity and no-replay assertions are unchanged.
+**Build provenance (inferred, exact image tag):** at `actions/runner-images`
+tag `ubuntu26/20261122.9`, `build.ubuntu-26_04.pkr.hcl` runs
+`Install-Toolset.ps1` (template line 161; the toolset includes Python `3.12.*`)
+before `configure-system.sh` (line 220), which runs `chmod -R 777 /opt`.
+The preinstalled interpreter is therefore expected to be mode `0777`. That
+would fail the world-writable condition, and the refusal would be correct under
+the trust model. The predicate is unchanged.
 
-**Correction:** the `tests` job now runs on `ubuntu-24.04` with
-`timeout-minutes: 30`. It records the toolcache and system interpreter
-`ls`/`dpkg -S` facts. It builds a `$RUNNER_TEMP` venv from the dpkg-owned
-`/usr/bin/python3.12` and installs editable. A preflight asserts Python 3.12
-and non-root, prints the executable and euid facts, and constructs
-`SnapshotWorker` to apply the real executable and entry checks. The job then
-runs full discovery. Native job unchanged.
+To obtain the missing observations without weakening tests, a new read-only
+`toolcache-trust-diagnostic` job reruns the exact failing configuration
+(`ubuntu-latest` plus the pinned setup-python and `.python-version`). It prints
+the image, `id`, `sys.executable`, symlink and resolved path, type, mode,
+owner/group names and IDs, each predicate condition separately, and the real
+`_file_identity()` and `SnapshotWorker` results for both the interpreter and
+the entry. It reports a refusal without failing. Locally the extracted script
+reports `regular=True owner_allowed=True world_writable=True` and a refusal on
+a `chmod -R 777` runtime copy, and acceptance on the trusted runtime.
 
-A new negative regression covers several cases. A world-writable interpreter,
-a symlink to it and a directory all fail closed. So does a foreign owner. An
-entry that is changed or world-writable after construction refuses launch
-without calling `Popen`, and recovery then succeeds.
+**Parent-death test:** the CI failure (missing phase marker) is consistent with
+a secondary effect: its supervisor subprocess constructs the same worker.
+The old test discarded the supervisor's stderr, so CI did not show this
+directly. The test now attaches the supervisor's exit code and a bounded 4-KiB
+stderr tail (read with `pread`, only on failure). The world-writable editable
+reproduction shows `supervisor returncode=1` with the `worker.py:64`
+`worker_installation_unsafe` traceback. Termination, exact-identity and
+no-replay assertions are unchanged.
 
-Executed locally. The CI-style venv uses Ubuntu 3.12.3, SQLite 3.46.1, an
-editable install and runs as uid 1000:
-- Preflight passes; on the `0777` mirror it fails with
-  `worker_installation_unsafe`.
-- `tests.test_index_worker`: **27 OK** in the CI-style venv; **27 OK** on
-  pyenv 3.12.11.
-- Intelligence, context, snapshot journal, distributed, web foundation, chat,
-  OpenAPI and coordination: **223 OK**.
-- Full discovery: **998 run, 36 failures / 261 errors / 4 skips**. All are in
-  the 13 known sandbox-blocked `test_broker*`/`test_quota_inspector_prototype`
-  modules. There are no worker, intelligence, context, snapshot or web
-  failures. Repository-level acceptance requires both GitHub jobs passing on
-  the corrected commit.
+**Correction:**
+- The `tests` job runs on `ubuntu-24.04`, where `python3-venv` is installed
+  from apt per that image's `install-python.sh`. It records `id` and the
+  type, owner, IDs and mode (`stat`) plus `dpkg -S` of `/usr/bin/python3.12`
+  and its resolved path. It builds a `$RUNNER_TEMP` venv and installs editable.
+  The preflight asserts Python 3.12 and non-root, prints the identity facts and
+  constructs `SnapshotWorker`, which applies the real executable and entry
+  checks. Full discovery follows. The draft's `ls … /opt/hostedtoolcache … ||
+  true` line was removed: on 24.04 without setup-python it did not observe the
+  failing interpreter.
+- The native job is unchanged.
+- A new negative regression: a world-writable interpreter, a symlink to it and
+  a directory all fail closed. So does a foreign owner (the test asserts it is
+  not running as root). An entry that is changed or world-writable after
+  construction refuses launch without calling `Popen`, and recovery then
+  succeeds.
 
-A separate-context review found no critical, high or medium issues. Its three
-low-severity findings were fixed: a diagnostic file-offset race, a silent
-root-conditional assertion, and the preflight not checking the entry.
-Reviewer independence cannot be verified.
+**Executed locally (Python 3.12 only):**
+- Trusted editable mirror: a `--without-pip` venv on the extracted Ubuntu
+  3.12.3 runtime (SQLite 3.46.1), editable install
+  (`direct_url.json` `editable: true`), uid 1000. Earlier draft evidence used a
+  since-deleted mirror and a non-editable `.venv-3.12-ubuntu`; this mirror
+  replaces it.
+  - `python -m unittest tests.test_index_worker -v`: **27 OK**, 52.5 s,
+    including fault-injection, parent-death and the negative installation test.
+  - Intelligence, context, snapshot journal, distributed, web foundation, chat,
+    OpenAPI and coordination: **223 OK**, 67.1 s.
+  - Full discovery: **998 run, 36 failures / 261 errors / 4 skips**, 192.0 s.
+    All 297 failures and errors are in the 13 known sandbox-blocked
+    `test_broker*`/`test_quota_inspector_prototype` modules. None are in the
+    worker, intelligence, context, snapshot or web tests.
+- World-writable editable reproduction (`chmod -R 777` runtime copy):
+  `tests.test_index_worker` gives **1 failure / 47 errors**: CI's pattern plus
+  the new negative test, all `worker_installation_unsafe`.
+- The draft's earlier pyenv 3.12.11 run: **27 OK**.
+
+A separate-context review of the draft found no critical, high or medium
+issues. Its three low-severity findings were fixed: a diagnostic file-offset
+race, a silent root-conditional assertion and the preflight not checking the
+entry. The diagnostic job added in this revision is read-only. It uses the
+workflow's `contents: read` permission and the same pinned actions, and it does
+not run worker tests. Reviewer independence cannot be verified.
 
 ### Re-verification and fixture repair — 2026-11-28T21:37Z
 

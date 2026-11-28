@@ -5,18 +5,27 @@
 - Authority: user CI-correction request; started clean `main` = `origin/main`
   at `88386b1`. Local commit only; no push or host changes. Phase 13F-B is
   **not started** and is gated on both GitHub jobs passing.
-- Cause: the runner image runs `chmod -R 777 /opt`, which makes setup-python's
-  toolcache interpreter world-writable. The unchanged worker predicate
-  correctly refuses it. The parent-death failure was secondary. Details:
+- Cause (observed in the authenticated job log): ubuntu-latest =
+  ubuntu-26.04 20261122.9; setup-python's preinstalled CPython 3.12.16 at
+  `/opt/hostedtoolcache/Python/3.12.16/x64` was refused at `worker.py:64`
+  (`sys.executable` identity); all 47 failures/errors are in
+  `test_index_worker`. **Not yet observed:** owner, group, mode, symlink status
+  and runner UID/GID, so which `_file_identity()` condition fired is unknown.
+  Exact-tag build provenance (toolcache installed before `chmod -R 777 /opt`)
+  points to world-writability. The parent-death failure is consistent with a
+  secondary effect. Details:
   [correction](phase-13-verification.md#github-ci-interpreter-trust-correction--2026-11-28t2220z).
-- Fix: CI venv from dpkg-owned `/usr/bin/python3.12`, a trust preflight,
-  negative installation regressions and parent-death stderr diagnostics.
-  Locally: worker 27 OK on 3.12.3 and 3.12.11; related suites 223 OK; full
-  discovery failures only in the known blocked Broker/quota modules.
-- **Next action:** after an operator-authorized push, confirm both jobs pass,
-  then mark the worker **repository CI-verified**. The preflight output records
-  the actual runner ownership and mode facts. Broker/production sandbox are
-  **NO-GO**.
+- Fix: CI `tests` venv from dpkg-owned Ubuntu 24.04 `/usr/bin/python3.12`
+  with a trust preflight; a read-only `toolcache-trust-diagnostic` job that
+  records the missing facts in the failing configuration; negative
+  installation regressions; parent-death stderr diagnostics. Trusted editable
+  mirror (3.12.3): worker 27 OK, related 223 OK, full discovery failures only
+  in the 13 known blocked Broker/quota modules; the 777 mirror reproduces CI.
+- **Next action:** after an operator-authorized push, read the diagnostic
+  job's output and record the observed facts. If they contradict
+  world-writability, re-diagnose before acceptance. Confirm both test jobs pass,
+  then mark the worker **repository CI-verified**. Broker/production sandbox
+  are **NO-GO**.
 
 ## Worker re-verification — 2026-11-28T21:37Z
 

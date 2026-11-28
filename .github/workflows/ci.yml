@@ -12,17 +12,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      # The runner image runs `chmod -R 777 /opt`, so setup-python's
-      # /opt/hostedtoolcache interpreter is world-writable and correctly
-      # refused by the index worker. Use the dpkg-owned Ubuntu interpreter.
+      # Run 46192893406 refused setup-python's preinstalled toolcache
+      # interpreter (worker_installation_unsafe). runner-images runs
+      # Install-Toolset.ps1 before configure-system.sh (`chmod -R 777 /opt`);
+      # the toolcache-trust-diagnostic job records the observed facts. Use the
+      # dpkg-owned Ubuntu 24.04 interpreter, which the worker can trust.
       SYSTEM_PYTHON: "/usr/bin/python3.12"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Record interpreter trust facts
         run: |
           set -eu
-          ls -lL /opt/hostedtoolcache/Python/3.12*/x64/bin/python3.12 || true
-          ls -l "$SYSTEM_PYTHON" "$(readlink -f "$SYSTEM_PYTHON")"
+          id
+          stat -c '%n type=%F owner=%U:%G ids=%u:%g mode=%a' \
+            "$SYSTEM_PYTHON" "$(readlink -f "$SYSTEM_PYTHON")"
           dpkg -S "$(readlink -f "$SYSTEM_PYTHON")"
       - name: Install development dependencies
         run: |
@@ -57,6 +60,75 @@ jobs:
           PY
       - name: Run source test suite
         run: '"$RUNNER_TEMP/synai-tests/bin/python" -m unittest discover -s tests -v'
+
+  toolcache-trust-diagnostic:
+    # Read-only observation of the configuration that failed in run
+    # 46192893406. It records facts and the real predicate result; it does
+    # not run worker tests and must not be used as the test interpreter.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version-file: .python-version
+      - name: Install package for predicate evaluation
+        run: python -m pip install -e .
+      - name: Observe setup-python interpreter and entry identity
+        run: |
+          set -eu
+          echo "image=${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          id
+          python - <<'PY'
+          import grp
+          import os
+          import pwd
+          import stat
+          import sys
+          from pathlib import Path
+
+          import synai
+          from synai.intelligence.worker import SnapshotWorker
+          from synai.intelligence.worker_protocol import WorkerError
+
+
+          def name(lookup, value):
+              try:
+                  return lookup(value)[0]
+              except KeyError:
+                  return "?"
+
+
+          def observe(label, path):
+              path = Path(path)
+              print(f"{label}: path={path} symlink={path.is_symlink()} resolved={path.resolve()}")
+              if path.is_symlink():
+                  print(f"  readlink={os.readlink(path)}")
+              info = path.stat()
+              kind = "regular" if stat.S_ISREG(info.st_mode) else oct(stat.S_IFMT(info.st_mode))
+              print(f"  type={kind} mode={stat.filemode(info.st_mode)} ({oct(stat.S_IMODE(info.st_mode))}) "
+                    f"owner={info.st_uid}:{name(pwd.getpwuid, info.st_uid)} "
+                    f"group={info.st_gid}:{name(grp.getgrgid, info.st_gid)}")
+              print(f"  predicate: regular={stat.S_ISREG(info.st_mode)} "
+                    f"owner_allowed={info.st_uid in {0, os.getuid()}} "
+                    f"world_writable={bool(info.st_mode & 0o002)}")
+              try:
+                  SnapshotWorker._file_identity(path)
+                  print("  _file_identity=accepted")
+              except WorkerError as exc:
+                  print(f"  _file_identity=refused:{exc.code}")
+
+
+          print(f"python={sys.version.split()[0]} uid={os.getuid()} gid={os.getgid()} "
+                f"euid={os.geteuid()} egid={os.getegid()}")
+          observe("sys.executable", sys.executable)
+          observe("worker_entry", Path(synai.__file__).parent / "intelligence" / "worker_entry.py")
+          try:
+              SnapshotWorker(None)
+              print("SnapshotWorker construction=accepted")
+          except WorkerError as exc:
+              print(f"SnapshotWorker construction=refused:{exc.code}")
+          PY
 
   deterministic-native:
     runs-on: ubuntu-24.04
