@@ -11,6 +11,9 @@ SynAI 2.0 is a web-first Ollama coding platform with FastAPI, a React/TypeScript
 
 **Browser-driven coding tasks and client-side patch application remain future phases.** They are not enabled by installing the Broker.
 
+For the personal `home-server` scope, proposed completion path and current
+execution blockers, see the [single-host reassessment](docs/development/single-host-phase-13.md).
+
 ## Installation and development
 
 Use Python 3.12+ in an isolated environment and run `python -m pip install -e .`. Supported Python entry points: `synai-web`, `synai-client`, and `synai-broker`. For the frontend, use `cd web && npm ci`, then follow `web/package.json` scripts. Configure credentials and data roots before starting services; see the dedicated phase guides.

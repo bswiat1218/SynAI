@@ -1,20 +1,28 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
+import json
 import os
 import secrets
 import sqlite3
 import tempfile
+import threading
 import time
+import tokenize
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 
+from synai.coding_agent import PlanOperation, Planner, PlanningRequest, PlanningWorkspace
+from synai.intelligence import IndexLimits, RepositoryIndex
 from synai.web.app import create_app
 from synai.web.config import WebConfig
 from synai.web.database import MetadataDatabase
@@ -29,7 +37,8 @@ from synai.web.distributed import (
     device_request_message,
     enrollment_message,
 )
-from synai.web.snapshots import SnapshotLimits, SnapshotStore
+from synai.web.snapshots import SnapshotLimits, SnapshotStore, _SnapshotRepositoryIndex
+from tests.test_planner import FakeProvider, make_plan
 
 
 PASSWORD = "correct horse battery staple"
@@ -102,6 +111,28 @@ class DistributedFoundationTests(unittest.TestCase):
             base64.b64encode(self.key.sign(signed)).decode("ascii"),
             "GET", "/device/test", body, now=now,
         )
+
+    def open_test_snapshot(self, data: bytes, path: str = "src/safe.py"):
+        now = int(time.time())
+        manifest = [{
+            "path": path, "file_type": "regular", "size_bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }]
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            manifest, now=now,
+        )
+        self.snapshots.accept_chunk(self.principal, upload["upload_id"], 0, 0, data, now=now + 1)
+        snapshot = self.snapshots.commit(self.principal, upload["upload_id"], now=now + 2)
+        return self.snapshots.open_source(
+            str(self.project.project_id), str(snapshot["snapshot_id"]), now=now + 3,
+        )
+
+    def replace_test_source_view(self, adapter, data: bytes) -> None:
+        adapter.root.rename(adapter.root.with_name(adapter.root.name + "-original"))
+        adapter.root.mkdir(mode=0o700)
+        (adapter.root / "src").mkdir(mode=0o700)
+        (adapter.root / "src" / "safe.py").write_bytes(data)
 
     def test_pairing_requires_proof_operator_authorization_and_single_use(self) -> None:
         self.assertEqual(self.pending_credential.state, "pending")
@@ -312,6 +343,48 @@ class DistributedFoundationTests(unittest.TestCase):
         self.assertEqual(cross.exception.code, "snapshot_not_found")
         self.assertEqual(source_adapter.index.read_file_bytes("src/example.py"), source)
 
+    def test_snapshot_context_can_feed_existing_planner_without_execution(self) -> None:
+        now = int(time.time())
+        goal = "Add bounded retry handling to Client.request"
+        marker = self.root / "source-was-executed"
+        source = (
+            "class Client:\n"
+            "    def request(self, url):\n"
+            "        return url\n"
+            f"open({str(marker)!r}, 'w').write('bad')\n"
+        ).encode()
+        original = self.root / "original.py"
+        original.write_bytes(source)
+        manifest = [{
+            "path": "app/client.py", "file_type": "regular",
+            "size_bytes": len(source), "sha256": hashlib.sha256(source).hexdigest(),
+        }]
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            manifest, now=now,
+        )
+        self.snapshots.accept_chunk(self.principal, upload["upload_id"], 0, 0, source, now=now + 1)
+        snapshot = self.snapshots.commit(self.principal, upload["upload_id"], now=now + 2)
+        adapter = self.snapshots.open_source(
+            str(self.project.project_id), str(snapshot["snapshot_id"]), now=now + 3,
+        )
+        context = adapter.build_context(goal)
+        provider = FakeProvider([json.dumps(make_plan())])
+        request = PlanningRequest(
+            goal, context, tuple(PlanOperation),
+            PlanningWorkspace(adapter.root, adapter.index), "local-test-model",
+        )
+        result = asyncio.run(Planner(provider).plan(request))
+        self.assertTrue(result.ok, result.errors)
+        self.assertEqual(result.plan.goal, goal)
+        self.assertEqual(provider.requests[0][2], [])
+        self.assertTrue(any("return url" in message.content for message in provider.requests[0][1]))
+        self.assertEqual(original.read_bytes(), source)
+        self.assertEqual((adapter.root / "app" / "client.py").read_bytes(), source)
+        self.assertFalse(marker.exists())
+        with self.database.connect() as connection:
+            self.assertEqual(connection.execute("SELECT count(*) FROM distributed_tasks").fetchone()[0], 0)
+
     def test_manifest_rejects_traversal_collisions_unsupported_and_oversize(self) -> None:
         def manifest(path: str, size: int = 0, file_type: str = "regular"):
             return [{
@@ -428,6 +501,494 @@ class DistributedFoundationTests(unittest.TestCase):
                 str(self.project.project_id), str(snapshot["snapshot_id"]), now=now + 4,
             )
         self.assertEqual(unsafe.exception.code, "snapshot_integrity_error")
+        for name, operation in (
+            ("query", lambda: adapter.query("find_symbol", {"name": "safe"})),
+            ("context", lambda: adapter.build_context("Explain safe")),
+        ):
+            with self.subTest(operation=name):
+                with self.assertRaises(DistributedError) as changed:
+                    operation()
+                self.assertEqual(changed.exception.code, "snapshot_integrity_error")
+
+    def test_snapshot_index_ignores_unmanifested_view_files(self) -> None:
+        adapter = self.open_test_snapshot(b"def safe():\n    return True\n")
+        (adapter.root / "src").chmod(0o700)
+        (adapter.root / "src" / "extra.py").write_text(
+            "def injected():\n    return True\n", encoding="utf-8",
+        )
+        self.assertEqual(adapter.query("find_symbol", {"name": "injected"})["results"], [])
+        self.assertEqual(adapter.index.query("find_symbol", {"name": "injected"})["results"], [])
+        self.assertIsNone(adapter.index.read_file_bytes("src/extra.py"))
+        context = adapter.build_context("Explain injected in src/extra.py")
+        self.assertFalse(any(item.path == "src/extra.py" for item in context.items))
+
+    def test_snapshot_index_uses_verified_bytes_if_view_changes_after_check(self) -> None:
+        source = b"def safe():\n    return 'manifest-specific'\n"
+        for mutation in ("remove", "replace"):
+            for operation in ("query", "context"):
+                with self.subTest(mutation=mutation, operation=operation):
+                    adapter = self.open_test_snapshot(source)
+                    source_path = adapter.root / "src" / "safe.py"
+                    source_path.parent.chmod(0o700)
+                    verify = adapter.verify_indexed_sources
+
+                    def change_after_verification():
+                        result = verify()
+                        source_path.unlink()
+                        if mutation == "replace":
+                            source_path.write_text("def injected():\n    return True\n", encoding="utf-8")
+                        return result
+
+                    with mock.patch.object(adapter, "verify_indexed_sources", side_effect=change_after_verification):
+                        if operation == "query":
+                            result = adapter.query("find_symbol", {"name": "safe"})
+                            self.assertTrue(result["index"]["scan_complete"])
+                            self.assertEqual({item["path"] for item in result["results"]}, {"src/safe.py"})
+                            self.assertTrue(any(item["kind"] == "function" for item in result["results"]))
+                        else:
+                            context = adapter.build_context("Explain safe in src/safe.py")
+                            self.assertTrue(any(
+                                item.path == "src/safe.py" and "manifest-specific" in item.content
+                                for item in context.items
+                            ))
+                    self.assertEqual(adapter.index.query("find_symbol", {"name": "injected"})["results"], [])
+                    with self.assertRaises(DistributedError) as changed:
+                        adapter.verify_indexed_sources()
+                    self.assertEqual(changed.exception.code, "snapshot_integrity_error")
+
+    def test_snapshot_index_rejects_replaced_view_with_matching_bytes(self) -> None:
+        source = b"def safe():\n    return True\n"
+        adapter = self.open_test_snapshot(source)
+        self.replace_test_source_view(adapter, source)
+        for operation in (
+            lambda: adapter.query("find_symbol", {"name": "safe"}),
+            lambda: adapter.index.query("find_symbol", {"name": "safe"}),
+            lambda: adapter.index.read_source("src/safe.py"),
+            lambda: adapter.index.read_file_bytes("src/safe.py"),
+        ):
+            with self.assertRaises(DistributedError) as changed:
+                operation()
+            self.assertEqual(changed.exception.code, "snapshot_integrity_error")
+
+    def test_snapshot_open_rejects_view_replaced_after_verification(self) -> None:
+        source = b"def safe():\n    return True\n"
+        adapter = self.open_test_snapshot(source)
+        verify_view = self.snapshots._verify_source_view
+
+        def verify_then_replace(view, manifest, cancellation=None):
+            result = verify_view(view, manifest, cancellation)
+            self.replace_test_source_view(adapter, source)
+            return result
+
+        with mock.patch.object(self.snapshots, "_verify_source_view", side_effect=verify_then_replace):
+            with self.assertRaises(DistributedError) as changed:
+                self.snapshots.open_source(
+                    str(self.project.project_id), str(adapter.status["snapshot_id"]),
+                )
+        self.assertEqual(changed.exception.code, "snapshot_integrity_error")
+
+    def test_snapshot_read_rejects_replaced_intermediate_directory(self) -> None:
+        for replacement in ("symlink", "hardlink", "ancestor"):
+            with self.subTest(replacement=replacement):
+                path = "src/nested/safe.py" if replacement == "ancestor" else "src/safe.py"
+                adapter = self.open_test_snapshot(b"def safe():\n    return True\n", path=path)
+                adapter.root.chmod(0o700)
+                source_directory = adapter.root / "src"
+                moved_directory = adapter.root / "src-original"
+                real_stat = os.stat
+                leaf_checks = 0
+
+                def stat_then_replace(name, *args, **kwargs):
+                    nonlocal leaf_checks
+                    result = real_stat(name, *args, **kwargs)
+                    if name == "safe.py" and kwargs.get("dir_fd") is not None:
+                        leaf_checks += 1
+                        if leaf_checks == 2:
+                            source_directory.rename(moved_directory)
+                            if replacement == "symlink":
+                                source_directory.symlink_to(moved_directory, target_is_directory=True)
+                            else:
+                                source_directory.mkdir(mode=0o700)
+                                if replacement == "hardlink":
+                                    os.link(moved_directory / "safe.py", source_directory / "safe.py")
+                                else:
+                                    moved_directory.chmod(0o700)
+                                    (moved_directory / "nested").rename(source_directory / "nested")
+                    return result
+
+                with mock.patch("synai.intelligence.index.os.stat", side_effect=stat_then_replace):
+                    with self.assertRaises(DistributedError) as changed:
+                        adapter.index.read_file_bytes(path)
+                self.assertEqual(changed.exception.code, "snapshot_integrity_error")
+                self.assertGreaterEqual(leaf_checks, 2)
+
+    def test_missing_committed_snapshot_object_has_structured_error(self) -> None:
+        adapter = self.open_test_snapshot(b"def safe():\n    return True\n")
+        object_path = self.snapshots.snapshots / str(adapter.status["snapshot_id"]) / "objects" / "0000"
+        object_path.parent.chmod(0o700)
+        object_path.unlink()
+        with self.assertRaises(DistributedError) as missing:
+            self.snapshots.open_source(
+                str(self.project.project_id), str(adapter.status["snapshot_id"]),
+            )
+        self.assertEqual(missing.exception.code, "snapshot_integrity_error")
+        self.assertEqual(missing.exception.status_code, 410)
+
+    def test_snapshot_index_refuses_reads_after_expiry(self) -> None:
+        adapter = self.open_test_snapshot(b"def safe():\n    return True\n")
+        contract = self.registry.create_disabled_task_contract(
+            str(self.project.project_id), str(adapter.status["snapshot_id"]),
+            ("repository-index",),
+        )
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE distributed_tasks SET state = 'claimed', execution_target = ?, "
+                "execution_claim = ?, fencing_generation = 4 WHERE task_id = ?",
+                ("test-target", "test-claim", str(contract.task_id)),
+            )
+        with mock.patch("synai.web.snapshots.time.time", return_value=int(adapter.status["expires_at"]) + 1):
+            self.assertTrue(adapter.index.query("find_symbol", {"name": "safe"})["results"])
+            with self.database.connect() as connection:
+                connection.execute(
+                    "UPDATE distributed_tasks SET state = 'completed' WHERE task_id = ?",
+                    (str(contract.task_id),),
+                )
+            for operation in (
+                lambda: adapter.index.query("find_symbol", {"name": "safe"}),
+                lambda: adapter.index.read_source("src/safe.py"),
+                lambda: adapter.index.read_file_bytes("src/safe.py"),
+            ):
+                with self.assertRaises(DistributedError) as expired:
+                    operation()
+                self.assertEqual(expired.exception.code, "snapshot_expired")
+        adapter.close()
+        adapter.close()
+        with self.assertRaises(DistributedError) as closed:
+            adapter.index.query("find_symbol", {"name": "safe"})
+        self.assertEqual(closed.exception.code, "snapshot_integrity_error")
+
+    def test_retained_expired_snapshot_counts_toward_storage_limit(self) -> None:
+        now = int(time.time())
+        adapter = self.open_test_snapshot(b"pass")
+        contract = self.registry.create_disabled_task_contract(
+            str(self.project.project_id), str(adapter.status["snapshot_id"]),
+            ("repository-index",),
+        )
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                (now - 1, str(adapter.status["snapshot_id"])),
+            )
+            connection.execute(
+                "UPDATE distributed_tasks SET state = 'claimed', execution_target = ?, "
+                "execution_claim = ?, fencing_generation = 4 WHERE task_id = ?",
+                ("test-target", "test-claim", str(contract.task_id)),
+            )
+        self.snapshots.limits = replace(self.snapshots.limits, max_storage_bytes=8)
+
+        def metadata(path: str, data: bytes):
+            return [{
+                "path": path, "file_type": "regular", "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }]
+
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            metadata("first.py", b"pass"), now=now,
+        )
+        with self.assertRaises(DistributedError) as full:
+            self.snapshots.begin(
+                self.principal, str(self.project.project_id), str(self.binding.binding_id),
+                metadata("second.py", b"x"), now=now,
+            )
+        self.assertEqual(full.exception.code, "snapshot_storage_full")
+        self.snapshots.accept_chunk(
+            self.principal, str(upload["upload_id"]), 0, 0, b"pass", now=now,
+        )
+        with self.assertRaises(DistributedError) as commit_full:
+            self.snapshots.commit(self.principal, str(upload["upload_id"]), now=now)
+        self.assertEqual(commit_full.exception.code, "snapshot_storage_full")
+        self.assertEqual(
+            self.snapshots.upload_status(self.principal, str(upload["upload_id"]), now=now)["state"],
+            "receiving",
+        )
+        self.snapshots.limits = replace(self.snapshots.limits, max_storage_bytes=12)
+        committed = self.snapshots.commit(
+            self.principal, str(upload["upload_id"]), now=now,
+        )
+        self.assertEqual(committed["state"], "available")
+        self.assertEqual(adapter.index.read_source("src/safe.py").text, "pass")
+
+    def test_snapshot_index_query_results_cannot_mutate_captured_symbols(self) -> None:
+        adapter = self.open_test_snapshot(b"def safe():\n    return True\n")
+        result = adapter.index.query("find_symbol", {"name": "safe"})
+        symbol = next(item for item in result["results"] if item["kind"] == "function")
+        symbol["name"] = "injected"
+        symbol["qualified_name"] = "src.safe.injected"
+        self.assertEqual(adapter.index.query("find_symbol", {"name": "injected"})["results"], [])
+        self.assertTrue(any(
+            item["kind"] == "function"
+            for item in adapter.index.query("find_symbol", {"name": "safe"})["results"]
+        ))
+
+    def test_snapshot_index_includes_approved_environment_templates(self) -> None:
+        source = b"EXAMPLE_VALUE=public-placeholder\n"
+        for path in (".env.example", ".env.sample", ".env.template"):
+            with self.subTest(path=path):
+                adapter = self.open_test_snapshot(source, path)
+                result = adapter.query("search_code", {"query": "public-placeholder"})
+                self.assertTrue(result["index"]["scan_complete"])
+                self.assertEqual([item["path"] for item in result["results"]], [path])
+
+    def test_snapshot_syntax_budget_and_capture_cancellation(self) -> None:
+        source = b"x\n" * 5
+        with mock.patch("synai.web.snapshots._MAX_SNAPSHOT_SYNTAX_TOKENS", 10, create=True):
+            limited = self.open_test_snapshot(source)
+        result = limited.index.query("get_project_structure", {})
+        self.assertFalse(result["index"]["scan_complete"])
+        self.assertIn("maximum_snapshot_syntax_tokens", result["truncation_reasons"])
+        self.assertEqual(limited.index.read_source("src/safe.py").text, source.decode())
+
+        with mock.patch("synai.web.snapshots._MAX_SNAPSHOT_SYNTAX_TOKENS", 11, create=True):
+            exact = self.open_test_snapshot(source)
+        result = exact.index.query("find_references", {"name": "x"})
+        self.assertTrue(result["index"]["scan_complete"])
+        self.assertEqual(len(result["results"]), 5)
+
+        cancelled = threading.Event()
+        generate_tokens = tokenize.generate_tokens
+
+        def cancel_during_tokenization(readline):
+            for token in generate_tokens(readline):
+                cancelled.set()
+                yield token
+
+        with mock.patch("synai.web.snapshots.tokenize.generate_tokens", side_effect=cancel_during_tokenization):
+            with self.assertRaises(InterruptedError):
+                self.snapshots.open_source(
+                    str(self.project.project_id), str(exact.status["snapshot_id"]),
+                    cancellation=cancelled,
+                )
+
+    def test_snapshot_syntax_budget_bounds_dense_python(self) -> None:
+        source = b"x\n" * 100_000
+        adapter = self.open_test_snapshot(source)
+        response = adapter.index.query("find_references", {"name": "x"})
+        self.assertFalse(response["index"]["scan_complete"])
+        self.assertIn("maximum_snapshot_syntax_tokens", response["truncation_reasons"])
+        self.assertEqual(response["results"], [])
+        self.assertEqual(adapter.index.read_source("src/safe.py").text, source.decode())
+
+    def test_snapshot_syntax_identifier_limit_prevents_scope_amplification(self) -> None:
+        identifier = "a" * 512
+        exact = self.open_test_snapshot(f"def {identifier}():\n    x\n".encode())
+        self.assertTrue(exact.index.query("find_symbol", {"name": identifier})["results"])
+        source = f"def {identifier}a():\n".encode() + b"    x\n" * 1_000
+        limited = self.open_test_snapshot(source)
+        response = limited.index.query("find_references", {"name": "x"})
+        self.assertFalse(response["index"]["scan_complete"])
+        self.assertIn("maximum_snapshot_identifier_length", response["truncation_reasons"])
+        self.assertEqual(response["results"], [])
+        self.assertEqual(limited.index.read_source("src/safe.py").text, source.decode())
+
+    def test_snapshot_syntax_record_budget_limits_amplified_scopes(self) -> None:
+        source = f"def {'a' * 512}():\n".encode() + b"    x\n" * 18_000
+        adapter = self.open_test_snapshot(source)
+        response = adapter.index.query("find_references", {"name": "x"})
+        self.assertFalse(response["index"]["scan_complete"])
+        self.assertIn("maximum_snapshot_syntax_records", response["truncation_reasons"])
+        self.assertEqual(response["results"], [])
+        self.assertEqual(adapter.index.read_source("src/safe.py").text, source.decode())
+
+    def test_snapshot_syntax_record_character_budget_exact_boundary(self) -> None:
+        prefix = f"def {'a' * 395}():\n".encode() + b"    x\n" * 19_922
+        exact = self.open_test_snapshot(prefix + b"    " + b"x" * 90 + b"\n")
+        self.assertTrue(exact.index.query("get_project_structure", {})["index"]["scan_complete"])
+        exceeded = self.open_test_snapshot(prefix + b"    " + b"x" * 91 + b"\n")
+        response = exceeded.index.query("get_project_structure", {})
+        self.assertFalse(response["index"]["scan_complete"])
+        self.assertIn("maximum_snapshot_syntax_records", response["truncation_reasons"])
+
+    def test_snapshot_syntax_record_budget_is_shared_across_files(self) -> None:
+        exact = self.open_test_snapshot(b"x\n" * 19_999)
+        self.assertTrue(exact.index.query("get_project_structure", {})["index"]["scan_complete"])
+        now = int(time.time())
+        content = b"x\n" * 10_000
+        manifest = [
+            {"path": path, "file_type": "regular", "size_bytes": len(content),
+             "sha256": hashlib.sha256(content).hexdigest()}
+            for path in ("src/a.py", "src/b.py")
+        ]
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            manifest, now=now,
+        )
+        for index in range(len(manifest)):
+            self.snapshots.accept_chunk(self.principal, upload["upload_id"], index, 0, content, now=now + 1)
+        snapshot = self.snapshots.commit(self.principal, upload["upload_id"], now=now + 2)
+        adapter = self.snapshots.open_source(
+            str(self.project.project_id), str(snapshot["snapshot_id"]), now=now + 3,
+        )
+        response = adapter.index.query("get_project_structure", {})
+        self.assertFalse(response["index"]["scan_complete"])
+        self.assertIn("maximum_snapshot_syntax_records", response["truncation_reasons"])
+        self.assertEqual(response["index"]["indexed_files"], 2)
+
+    def test_snapshot_uppercase_python_is_parsed_and_budgeted(self) -> None:
+        adapter = self.open_test_snapshot(b"def upper():\n    return True\n", path="src/upper.PY")
+        self.assertTrue(adapter.index.query("find_symbol", {"name": "upper"})["results"])
+        with mock.patch("synai.web.snapshots._MAX_SNAPSHOT_SYNTAX_TOKENS", 10):
+            dense = self.open_test_snapshot(b"x\n" * 5, path="src/dense.PY")
+        response = dense.index.query("find_references", {"name": "x"})
+        self.assertFalse(response["index"]["scan_complete"])
+        self.assertIn("maximum_snapshot_syntax_tokens", response["truncation_reasons"])
+
+    def test_snapshot_capture_reports_deadline_exceeded_during_parse(self) -> None:
+        adapter = self.open_test_snapshot(b"def safe():\n    return True\n")
+        clock = {"value": 0.0}
+        parse_file = RepositoryIndex._parse_file
+
+        def finish_after_deadline(index, *args, **kwargs):
+            item = parse_file(index, *args, **kwargs)
+            clock["value"] = 2.0
+            return item
+
+        with (
+            mock.patch("synai.intelligence.index.IndexLimits", return_value=IndexLimits(max_scan_seconds=1)),
+            mock.patch("synai.web.snapshots.time.monotonic", side_effect=lambda: clock["value"]),
+            mock.patch.object(_SnapshotRepositoryIndex, "_parse_file", new=finish_after_deadline),
+        ):
+            index = _SnapshotRepositoryIndex(
+                adapter.root, adapter.manifest, self.snapshots.limits.max_file_bytes,
+                adapter.root.lstat(), adapter.index._check_available,
+            )
+        response = index.query("get_project_structure", {})
+        self.assertFalse(response["index"]["scan_complete"])
+        self.assertIn("maximum_scan_duration", response["truncation_reasons"])
+
+    def test_snapshot_index_obeys_byte_limit_and_cancellation(self) -> None:
+        source = b"def safe():\n    return True\n"
+        adapter = self.open_test_snapshot(source)
+        with mock.patch(
+            "synai.intelligence.index.IndexLimits",
+            return_value=IndexLimits(max_total_bytes=len(source) - 1),
+        ):
+            limited = _SnapshotRepositoryIndex(
+                adapter.root, adapter.manifest, self.snapshots.limits.max_file_bytes,
+                adapter.root.lstat(), adapter.index._check_available,
+            )
+        response = limited.query("get_project_structure", {})
+        self.assertTrue(response["truncated"])
+        self.assertFalse(response["index"]["scan_complete"])
+        self.assertEqual(response["index"]["indexed_bytes"], 0)
+        self.assertIn("maximum_total_indexed_bytes", response["truncation_reasons"])
+
+        with mock.patch(
+            "synai.intelligence.index.IndexLimits",
+            return_value=IndexLimits(max_total_bytes=len(source)),
+        ):
+            exact = _SnapshotRepositoryIndex(
+                adapter.root, adapter.manifest, self.snapshots.limits.max_file_bytes,
+                adapter.root.lstat(), adapter.index._check_available,
+            )
+        response = exact.query("get_project_structure", {})
+        self.assertFalse(response["truncated"])
+        self.assertTrue(response["index"]["scan_complete"])
+        self.assertEqual(response["index"]["indexed_bytes"], len(source))
+
+        with mock.patch(
+            "synai.intelligence.index.IndexLimits", return_value=IndexLimits(max_files=1),
+        ):
+            limited_paths = _SnapshotRepositoryIndex(
+                adapter.root, adapter.manifest, self.snapshots.limits.max_file_bytes,
+                adapter.root.lstat(), adapter.index._check_available,
+            )
+        response = limited_paths.query("get_project_structure", {})
+        self.assertFalse(response["index"]["scan_complete"])
+        self.assertEqual(response["index"]["indexed_files"], 0)
+        self.assertIn("maximum_indexed_paths", response["truncation_reasons"])
+
+        with mock.patch(
+            "synai.intelligence.index.IndexLimits", return_value=IndexLimits(max_files=2),
+        ):
+            exact_paths = _SnapshotRepositoryIndex(
+                adapter.root, adapter.manifest, self.snapshots.limits.max_file_bytes,
+                adapter.root.lstat(), adapter.index._check_available,
+            )
+        response = exact_paths.query("get_project_structure", {})
+        self.assertTrue(response["index"]["scan_complete"])
+        self.assertEqual(response["index"]["indexed_files"], 1)
+
+        cancelled = threading.Event()
+        cancelled.set()
+        with self.assertRaises(InterruptedError):
+            exact.query("find_symbol", {"name": "safe"}, cancelled)
+
+    def test_snapshot_object_fifo_is_rejected_without_blocking(self) -> None:
+        adapter = self.open_test_snapshot(b"def safe():\n    return True\n")
+        object_path = self.snapshots.snapshots / str(adapter.status["snapshot_id"]) / "objects" / "0000"
+        object_path.parent.chmod(0o700)
+        object_path.unlink()
+        os.mkfifo(object_path)
+        opening = threading.Event()
+        finished = threading.Event()
+        outcome: dict[str, object] = {}
+        read_private_file = self.snapshots._read_private_file
+
+        def signal_open(path: Path, maximum: int) -> bytes:
+            if path == object_path:
+                opening.set()
+            return read_private_file(path, maximum)
+
+        def reopen() -> None:
+            try:
+                self.snapshots.open_source(
+                    str(self.project.project_id), str(adapter.status["snapshot_id"]),
+                )
+            except Exception as exc:
+                outcome["error"] = exc
+            finally:
+                finished.set()
+
+        with mock.patch.object(self.snapshots, "_read_private_file", side_effect=signal_open):
+            worker = threading.Thread(target=reopen, daemon=True)
+            worker.start()
+            self.assertTrue(opening.wait(5), "Snapshot FIFO open did not start")
+            completed_without_writer = finished.wait(3)
+            if not completed_without_writer:
+                descriptor = os.open(object_path, os.O_RDWR | os.O_NONBLOCK)
+                os.close(descriptor)
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(completed_without_writer, "Opening a snapshot FIFO blocked")
+        self.assertIsInstance(outcome.get("error"), DistributedError)
+
+    def test_open_source_adapter_rejects_removed_manifest_file(self) -> None:
+        now = int(time.time())
+        data = b"def safe():\n    return True\n"
+        entry = [{
+            "path": "src/safe.py", "file_type": "regular", "size_bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }]
+        upload = self.snapshots.begin(
+            self.principal, str(self.project.project_id), str(self.binding.binding_id),
+            entry, now=now,
+        )
+        self.snapshots.accept_chunk(self.principal, upload["upload_id"], 0, 0, data, now=now + 1)
+        snapshot = self.snapshots.commit(self.principal, upload["upload_id"], now=now + 2)
+        adapter = self.snapshots.open_source(
+            str(self.project.project_id), str(snapshot["snapshot_id"]), now=now + 3,
+        )
+        (adapter.root / "src").chmod(0o700)
+        (adapter.root / "src" / "safe.py").unlink()
+        for name, operation in (
+            ("query", lambda: adapter.query("find_symbol", {"name": "safe"})),
+            ("context", lambda: adapter.build_context("Explain safe")),
+        ):
+            with self.subTest(operation=name):
+                with self.assertRaises(DistributedError) as changed:
+                    operation()
+                self.assertEqual(changed.exception.code, "snapshot_integrity_error")
 
     def test_interrupted_upload_restart_concurrent_commit_and_referenced_retention(self) -> None:
         now = int(time.time())

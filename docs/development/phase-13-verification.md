@@ -1,8 +1,10 @@
 # Phase 13 consolidated verification — 2026-11-28
 
 **PARTIALLY COMPLETE — EXTERNAL ACCEPTANCE BLOCKED.**
-Engineering and current-source native verification gaps also remain; this is
-not a claim that all offline implementation is finished.
+Engineering and real-runtime verification gaps also remain; this is not a
+claim that all offline implementation is finished. The latest CI addendum
+below supersedes earlier current-source native build blockers, but not any
+host or production acceptance gate.
 
 ## Authority, checkout and environment
 
@@ -525,3 +527,206 @@ GO/NO-GO is unchanged:
 - Isolated VM: **NO-GO** (no manifest; Campaign 1 Stage A is unaccepted).
 - Production Broker and registry activation: **NO-GO**.
 - Continuing authorized offline work: **GO**.
+
+## Latest CI reconciliation — run 46099909816 (2026-11-28)
+
+The GitHub API and authenticated job logs were independently inspected. This
+push run tested `6ffffa5c5e362602dc1faf8f827092b9e514aa3f`, attempt 1,
+and completed successfully; it was not run by this session.
+
+| Job | Job ID | Logged results |
+| --- | --- | --- |
+| Python 3.12 | 140839769757 | 841 run, 810 passed, 31 skipped |
+| Python 3.13 | 140839769723 | 841 run, 810 passed, 31 skipped |
+| Python 3.14 | 140839769669 | 841 run, 810 passed, 31 skipped |
+| deterministic-native | 140839769515 | Current-source VFS 20/20; fault suite 8/8; owner prerequisites 7/7; pinned-VFS owner module 11/11; ASan/UBSan VFS 20/20 and faults 8/8 |
+
+The native job also completed the debug/release Rust tests and builds, fmt,
+Clippy and GCC analyzer steps. The pinned owner test used the freshly built
+extension with `SYNAI_REQUIRE_DIRFD_VFS=1`. Thus the `d94bd60` native repairs
+and test-only fault injections now have CI evidence; the older local missing
+header and old-binary observations remain historical, not current CI status.
+ASan ran with leak detection disabled. Injected failures are not real kernel
+quota exhaustion, and this result does not qualify the owner process or host.
+
+All three Python job logs show the same 31 skips:
+
+- 25 Rust fixture-harness/Python protocol integration tests and one non-test
+  native-library/Python compatibility test: the Python jobs did not build
+  their Rust executables.
+- One pinned-VFS child-process owner test: the Python jobs did not build the
+  VFS. The separate native job explicitly required and passed the owner module.
+- Four opt-in integrations: disposable Agent container, disposable Core
+  container isolation, configured service-image memory identity, and a
+  configured live Ollama instance. None demonstrates actual host execution.
+
+The Rust unit/integration builds in the native job do not by themselves run
+the 26 skipped Python-to-Rust compatibility cases. The new CI step in this
+checkout explicitly checks their build prerequisites, requires at least 26
+tests and fails on skips in the native job; it has not yet run on GitHub.
+Fixture execution is not live quota or sandbox evidence.
+
+**GO/NO-GO:** CI-only native testing is **GO**; the actual host sandbox,
+registry-owner identity/custody and production Broker remain **NO-GO**.
+The [single-host reassessment](single-host-phase-13.md) defines a separate
+proposed target without modifying the historical A.5 acceptance standard.
+
+## Single-host offline work — 2026-11-28
+
+This continuation began on clean `main` at
+`6ffffa5c5e362602dc1faf8f827092b9e514aa3f`. No host configuration, container,
+privilege, quota, service or production readiness gate was changed. A separate
+source review found that an already-open snapshot adapter could index an
+unmanifested file or use changed view bytes after validation, and that FIFO
+substitution could block a read. Deterministic adversarial tests reproduced
+these defects before the repair. The adapter now indexes captured,
+manifest-verified bytes, refuses missing or altered view files at its entry
+points, and uses nonblocking opens for the affected readers. This is not
+same-UID storage isolation or host sandbox acceptance. A separate
+directory-limit test initially failed because the captured index did not count
+its root; it passed after the root was included in the bound.
+
+Newly executed locally using Python 3.14.4:
+
+| Command / selection | Result |
+| --- | --- |
+| `env -u TMPDIR ... .venv/bin/python -B -m unittest tests.test_web_distributed tests.test_repository_intelligence tests.test_context_engine tests.test_planner` | 109 passed, 2.300 s |
+| Focused manifest-injection, view-replacement/removal, byte/directory-boundary, cancellation, FIFO and planner selectors | 6 passed, 0.190 s after synchronizing the FIFO fixtures and fixing the root-directory count |
+| New cross-language CI step's prerequisite checks and unittest runner, with `TMPDIR=/home/luser/synai` and locally built Rust binaries | 26 passed, no skips, 27.751 s; fixture evidence only |
+| Grouped full Python discovery, Core/general group | 449 run, 445 passed, 4 skipped, 26.038 s |
+| Grouped full Python discovery, Broker/fixture group | 399 passed, no skips, 264.291 s |
+
+The two discovery commands flattened
+`unittest.defaultTestLoader.discover('tests')` and selected by test class
+module, so each discovered test ran exactly once. The Broker group selected
+`test_broker*` except `test_broker_authority`, plus
+`test_quota_inspector_prototype`; the Core/general group selected the
+complement. Both used `PYTHONPATH=tests`, `PYTHONDONTWRITEBYTECODE=1`, `-B`
+and loopback-only `NO_PROXY`/`no_proxy`; the four container/Ollama opt-in
+variables were unset. The Broker group used the revalidated trusted
+`TMPDIR=/home/luser/synai`; the Core group unset `TMPDIR` because Core data
+must remain outside the source tree. **Union: 848 run, 844 passed, four
+optional integration skips.** The 26 compatibility tests are already
+included in that union and are not additional passes. The Broker group ran
+before the final snapshot-only directory-count correction; its selected
+modules do not exercise the snapshot index. The Core group was rerun after
+that correction. An earlier Core run overlapped the Broker group.
+
+Workflow YAML parsed, relative documentation links resolved and the
+historical A.5 matrix still has 13 rows. No new GitHub workflow has run on
+these changes. The test-only planner exercise supplied captured snapshot
+context to a fake provider with no tools or task execution; it does not
+establish a working autonomous task.
+
+### Snapshot hardening follow-up
+
+A follow-up source review identified replacement of the view with the same
+bytes, direct access after expiry, mutable returned index records, omitted
+approved environment templates, and insufficient bounds/cancellation during
+syntax capture. Adversarial tests reproduced the issues. The adapter now pins
+and rechecks the verified view directory, rechecks snapshot availability
+(including active-task retention), copies query records, includes approved
+templates and reports a 200,000-token syntax budget and incomplete scans.
+Explicit close/context-manager support releases its descriptor.
+
+A subsequent focused review identified record-memory amplification, excluded
+expired-but-retained snapshots in logical admission accounting, intermediate
+directory replacement, a view-publication/expiry race, unparsed uppercase
+Python files and unstructured errors for missing committed objects. Seven
+focused tests first reproduced the directory, missing-object, syntax and
+retention cases (six selectors had five failures and one error; the storage
+selector also failed). The staging and publication/expiry gaps were identified
+by source review, not reproduced here. Repairs
+added aggregate 20,000-record / 8,388,608-string-character budgets and a
+512-character identifier limit, count available retained snapshots, recheck
+the entire directory chain, parse and budget uppercase Python consistently,
+and report missing committed objects as `snapshot_integrity_error`/410. Exact
+record-count, character and identifier boundaries are tested. The reviewed
+memory attack is bounded by these indexing budgets, not by a hard process
+memory limit.
+
+A subsequent comparison of admission and commit found the same retained-byte
+undercount in the commit-time capacity query. An expanded regression first
+failed because commit accepted the expired-but-task-retained snapshot's
+unaccounted bytes; after repair it rejects at an eight-byte ceiling, leaves
+the upload receiving, and succeeds at the exact 12-byte ceiling accounting
+for retained, uploaded and commit-staging bytes. This is still logical
+accounting, not a physical storage bound.
+
+Remaining source-view/staging bytes are not fully charged, view staging can
+remain after a crash, and expiry can race view publication. Those issues
+remain open for a transactionally coordinated lifecycle and complete storage
+accounting. The reviewing agent returned the findings but failed before a final
+re-review; the later repairs have not received a fresh independent security
+review, and separate-model identity was not established.
+
+The syntax budget and cancellation/deadline checks are **not a hard
+availability boundary**: `ast.parse`, individual tokenizer operations and
+filesystem reads cannot be preempted by them. A supervised index/context worker
+or equivalent hard bound, plus the storage/recovery repairs and independent
+review, remains necessary before F-B exposes this adapter to untrusted task
+inputs. The changes do not establish same-UID isolation.
+
+Verification after the first follow-up and before the subsequent repairs:
+
+| Command / selection | Result |
+| --- | --- |
+| `.venv/bin/python -B -m unittest -v tests.test_web_distributed tests.test_repository_intelligence`, default `TMPDIR` and loopback `NO_PROXY` | 51 passed, Python 3.14.4 |
+| `.venv/bin/python -B -m unittest -v tests.test_context_engine tests.test_planner`, same environment | 66 passed, Python 3.14.4 |
+| `PYENV_VERSION=3.12.11 python3.12 -B -m unittest tests.test_web_distributed tests.test_repository_intelligence tests.test_context_engine tests.test_planner`, same environment | 117 passed, Python 3.12.11 |
+| `PYENV_VERSION=3.13.5 python3.13 -B -m unittest tests.test_repository_intelligence`, same environment | 22 passed, Python 3.13.5 |
+| Grouped full Python discovery, Core/general group | 457 run, 453 passed, 4 opt-in skips, 27.936 s |
+| Grouped full Python discovery, Broker/fixture group | 399 passed, no skips, 263.870 s |
+| Same Core/general selection on `PYENV_VERSION=3.12.11 python3.12` | 457 run, 453 passed, 4 opt-in skips, 30.699 s |
+| New CI cross-language no-skip gate, `TMPDIR=/home/luser/synai PYENV_VERSION=3.12.11 python3.12 -B` | 26 passed, no skips, 27.414 s |
+| `npm --prefix web run typecheck` | passed |
+| `npm --prefix web test` | 10 passed |
+| `npm --prefix web run build` | passed |
+| `CI=1 TMPDIR=/tmp/synai-browser.kQiiwiGf NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost npm --prefix web run test:e2e` | 3 skipped: Playwright Chromium unavailable; scratch directory removed |
+
+The grouped discovery used the same disjoint selectors and fixture
+environments described above: **856 run, 852 passed and four opt-in skips**.
+The Python 3.12 Core selection and cross-language gate reran 483 of those
+cases; they are not added to the union and do not establish live quota or
+sandbox behavior.
+The output included asyncio cancellation diagnostics and intentionally
+injected cleanup/event-failure tracebacks; passing fixture assertions do not
+establish physical process or host recovery.
+The four focused commands also unset `TMPDIR`, set `PYTHONDONTWRITEBYTECODE=1`
+and set `NO_PROXY` and `no_proxy` to `127.0.0.1,localhost`. The installed Python
+3.13 environment lacks `cryptography`; the full snapshot module was not run
+locally on that interpreter. The earlier CI run tested the baseline, not this
+uncommitted follow-up, on all three versions. Python 3.12 grammar parsing of
+all four changed modules, `.venv` dependency check, workflow YAML parsing,
+changed-document relative links and preservation of the 13 original A.5 matrix
+rows also passed. No live browser task, container or model service was run in
+this continuation; the skipped browser suite is not browser evidence.
+
+### Verification after the final review-driven repairs
+
+The six focused selectors that previously failed or errored and the retained
+storage selector passed after repair. Additional tests exercised exact
+20,000-record, 8,388,608-character and 512-character identifier boundaries;
+symlink, hardlink and replaced-ancestor races; and descriptor cleanup on
+success and failure.
+
+| Command / selection | Result |
+| --- | --- |
+| `.venv/bin/python -B -m unittest tests.test_web_distributed tests.test_repository_intelligence tests.test_context_engine tests.test_planner` | 126 passed, Python 3.14.4, 5.255 s |
+| Same four modules with `PYENV_VERSION=3.12.11 python3.12` | 126 passed, Python 3.12.11, 6.186 s |
+| `PYENV_VERSION=3.13.5 python3.13 -B -m unittest tests.test_repository_intelligence` | 23 passed |
+| Grouped Core/general discovery, Python 3.14.4 | 466 run, 462 passed, 4 opt-in skips, 30.810 s |
+| Grouped Core/general discovery, Python 3.12.11 | 466 run, 462 passed, 4 opt-in skips, 36.820 s |
+| Grouped Broker/fixture discovery, Python 3.14.4 | 399 passed, no skips, 266.107 s |
+
+These focused and Core commands used the default `TMPDIR`,
+`PYTHONDONTWRITEBYTECODE=1` and loopback-only `NO_PROXY`/`no_proxy`; the grouped
+commands also unset the four container/Ollama opt-ins. The earlier web checks
+and 26-test cross-language gate above did not depend on these snapshot-only
+repairs. The Broker group used the same trusted repository `TMPDIR` and
+disjoint selectors described above. It started before the final
+snapshot-only commit-accounting repair; its selected modules do not exercise
+that code. The resulting union is **865 run, 861 passed and four opt-in
+skips**; the Python 3.12 Core results overlap this union. Two initial
+Core/group commands placed `env -u` options after assignments and exited 127
+before running tests; the correctly ordered commands above passed.

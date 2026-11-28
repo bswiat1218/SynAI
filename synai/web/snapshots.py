@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -10,11 +11,16 @@ import sqlite3
 import stat
 import threading
 import time
+import tokenize
 import unicodedata
+import weakref
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
+from synai.intelligence import RepositoryIndex
+from synai.intelligence.index import _SyntaxBudgetExceeded, _SyntaxRecordBudget, _read_workspace_bytes
 from synai.storage import checked_path
 from synai.web.activity import append_project_activity
 from synai.web.database import MetadataDatabase
@@ -24,6 +30,12 @@ from synai.web.distributed import (
     DistributedRegistry,
     canonical_json,
 )
+
+
+_MAX_SNAPSHOT_SYNTAX_TOKENS = 200_000
+_MAX_SNAPSHOT_SYNTAX_RECORDS = 20_000
+_MAX_SNAPSHOT_SYNTAX_RECORD_CHARS = 8 * 1024 * 1024
+_MAX_SNAPSHOT_IDENTIFIER_CHARS = 512
 
 
 @dataclass(frozen=True)
@@ -170,8 +182,7 @@ class SnapshotStore:
                     ).fetchone()
                     retained = connection.execute(
                         "SELECT coalesce(sum(total_bytes), 0) AS bytes FROM immutable_snapshots "
-                        "WHERE state = 'available' AND expires_at > ?",
-                        (timestamp,),
+                        "WHERE state = 'available'",
                     ).fetchone()["bytes"]
                     own_active = connection.execute(
                         "SELECT count(*) AS count FROM snapshot_uploads "
@@ -328,8 +339,7 @@ class SnapshotStore:
                         raise DistributedError("temporary_storage_full", "Snapshot commit would exceed temporary storage quota.", 413)
                     retained = connection.execute(
                         "SELECT coalesce(sum(total_bytes), 0) AS bytes FROM immutable_snapshots "
-                        "WHERE state = 'available' AND expires_at > ?",
-                        (timestamp,),
+                        "WHERE state = 'available'",
                     ).fetchone()["bytes"]
                     if retained + temporary + upload["reserved_bytes"] > self.limits.max_storage_bytes:
                         raise DistributedError("snapshot_storage_full", "Snapshot commit would exceed storage quota.", 413)
@@ -558,8 +568,15 @@ class SnapshotStore:
             "reused": reused,
         }
 
-    def open_source(self, project_id: str, snapshot_id: str, now: int | None = None) -> SnapshotSource:
-        return SnapshotSource(self, self.snapshot_status(project_id, snapshot_id, now))
+    def open_source(
+        self, project_id: str, snapshot_id: str, now: int | None = None, *,
+        cancellation: threading.Event | None = None,
+    ) -> SnapshotSource:
+        if cancellation and cancellation.is_set():
+            raise InterruptedError("Snapshot source capture cancelled")
+        return SnapshotSource(
+            self, self.snapshot_status(project_id, snapshot_id, now), cancellation=cancellation,
+        )
 
     def _validate_client_manifest(self, value: object) -> tuple[list[dict[str, object]], int]:
         if not isinstance(value, list) or not 1 <= len(value) <= self.limits.max_files:
@@ -696,7 +713,7 @@ class SnapshotStore:
 
     @staticmethod
     def _read_private_file(path: Path, maximum: int) -> bytes:
-        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             info = os.fstat(descriptor)
             if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
@@ -796,9 +813,10 @@ class SnapshotStore:
                 self._remove_tree(staging)
                 raise
 
-    def _verify_source_view(self, view: Path, manifest: dict[str, Any]) -> None:
-        from synai.intelligence import RepositoryIndex
-
+    def _verify_source_view(
+        self, view: Path, manifest: dict[str, Any],
+        cancellation: threading.Event | None = None,
+    ) -> os.stat_result:
         try:
             info = view.lstat()
         except OSError as exc:
@@ -812,8 +830,10 @@ class SnapshotStore:
         for entry in manifest["files"]:
             try:
                 data = index.read_file_bytes(
-                    entry["path"], max_bytes=self.limits.max_file_bytes,
+                    entry["path"], max_bytes=self.limits.max_file_bytes, cancellation=cancellation,
                 )
+            except InterruptedError:
+                raise
             except OSError as exc:
                 raise DistributedError("snapshot_integrity_error", "Committed source view is unsafe or unavailable.", 410) from exc
             if (
@@ -821,6 +841,17 @@ class SnapshotStore:
                 or hashlib.sha256(data).hexdigest() != entry["sha256"]
             ):
                 raise DistributedError("snapshot_integrity_error", "Committed source view changed.", 410)
+        try:
+            current = view.lstat()
+        except OSError as exc:
+            raise DistributedError("snapshot_integrity_error", "Committed source view is unavailable.", 410) from exc
+        if (
+            not stat.S_ISDIR(current.st_mode) or current.st_uid != os.getuid()
+            or current.st_mode & 0o077
+            or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+        ):
+            raise DistributedError("snapshot_integrity_error", "Committed source view changed.", 410)
+        return info
 
     def _remove_orphaned_snapshot_dirs(self) -> None:
         with self.database.connect() as connection:
@@ -898,12 +929,288 @@ class SnapshotStore:
             os.close(descriptor)
 
 
+class _SnapshotRepositoryIndex(RepositoryIndex):
+    """Index only manifest-verified bytes, retaining a stable in-memory view."""
+
+    def __init__(
+        self, root: Path, manifest: dict[str, Any], max_file_bytes: int,
+        expected_view: os.stat_result, check_available: Callable[[], object],
+        cancellation: threading.Event | None = None,
+    ) -> None:
+        try:
+            super().__init__(root)
+        except (OSError, ValueError) as exc:
+            raise DistributedError(
+                "snapshot_integrity_error", "Committed source view is unsafe or unavailable.", 410,
+            ) from exc
+        self._view_path = root
+        self._view_identity = (expected_view.st_dev, expected_view.st_ino)
+        self._check_available = check_available
+        self._expected = {
+            entry["path"]: (entry["size_bytes"], entry["sha256"])
+            for entry in manifest["files"]
+        }
+        self._max_source_bytes = max_file_bytes
+        self._authority_lock = threading.Lock()
+        try:
+            self._root_fd = os.open(
+                root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            )
+        except OSError as exc:
+            raise DistributedError(
+                "snapshot_integrity_error", "Committed source view is unsafe or unavailable.", 410,
+            ) from exc
+        installed = False
+        try:
+            self._root_finalizer = weakref.finalize(self, os.close, self._root_fd)
+            installed = True
+        finally:
+            if not installed:
+                os.close(self._root_fd)
+        ready = False
+        try:
+            self._check_available()
+            with self._authority_lock:
+                self._check_view_locked()
+            self._capture(cancellation)
+            self._check_available()
+            with self._authority_lock:
+                self._check_view_locked()
+            ready = True
+        finally:
+            if not ready:
+                self._root_finalizer()
+
+    def _check_view_locked(self) -> None:
+        if not self._root_finalizer.alive:
+            raise DistributedError("snapshot_integrity_error", "Committed source view is closed.", 410)
+        try:
+            views = (os.fstat(self._root_fd), self._view_path.lstat(), self.root.lstat())
+        except OSError as exc:
+            raise DistributedError(
+                "snapshot_integrity_error", "Committed source view is unsafe or unavailable.", 410,
+            ) from exc
+        if any(
+            not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or (info.st_dev, info.st_ino) != self._view_identity
+            for info in views
+        ):
+            raise DistributedError("snapshot_integrity_error", "Committed source view changed.", 410)
+
+    def _read_verified(
+        self, path: str, maximum: int, cancellation: threading.Event | None,
+    ) -> bytes:
+        expected = self._expected[path]
+        if expected[0] > maximum:
+            raise OSError("Source snapshot target exceeds the configured byte limit")
+        with self._authority_lock:
+            self._check_view_locked()
+            try:
+                data = _read_workspace_bytes(self._root_fd, path, maximum, cancellation)
+            except InterruptedError:
+                raise
+            except OSError as exc:
+                raise DistributedError(
+                    "snapshot_integrity_error", "Committed source view is unsafe or unavailable.", 410,
+                ) from exc
+            if data is None:
+                raise DistributedError(
+                    "snapshot_integrity_error", "Committed source view is unsafe or unavailable.", 410,
+                )
+            if len(data) != expected[0] or hashlib.sha256(data).hexdigest() != expected[1]:
+                raise DistributedError(
+                    "snapshot_integrity_error",
+                    "Repository index observed source bytes inconsistent with the manifest.",
+                    410,
+                )
+            self._check_view_locked()
+        return data
+
+    def read_file_bytes(
+        self,
+        path: str,
+        *,
+        max_bytes: int | None = None,
+        cancellation: threading.Event | None = None,
+    ) -> bytes | None:
+        maximum = self._source_read_limit(path, max_bytes)
+        if cancellation and cancellation.is_set():
+            raise InterruptedError("Source snapshot capture cancelled")
+        self._check_available()
+        if path not in self._expected:
+            with self._authority_lock:
+                self._check_view_locked()
+            return None
+        data = self._read_verified(path, maximum, cancellation)
+        self._check_available()
+        return data
+
+    def verify_sources(self) -> dict[str, object]:
+        self._check_available()
+        for path in self._expected:
+            self._read_verified(path, self._max_source_bytes, None)
+        self._check_available()
+        return {"verified_files": len(self._expected), "manifest_files": len(self._expected)}
+
+    @staticmethod
+    def _count_syntax_tokens(
+        source: str, remaining: int, deadline: float, cancellation: threading.Event | None,
+    ) -> tuple[int, bool, bool, bool]:
+        count = 0
+        try:
+            for token in tokenize.generate_tokens(io.StringIO(source).readline):
+                if cancellation and cancellation.is_set():
+                    raise InterruptedError("Snapshot source capture cancelled")
+                if time.monotonic() > deadline:
+                    return count, False, True, False
+                count += 1
+                if count > remaining:
+                    return count, True, False, False
+                if token.type == tokenize.NAME and len(token.string) > _MAX_SNAPSHOT_IDENTIFIER_CHARS:
+                    return count, False, False, True
+        except (tokenize.TokenError, IndentationError):
+            pass
+        return count, False, False, False
+
+    def _capture(self, cancellation: threading.Event | None) -> None:
+        deadline = time.monotonic() + self.limits.max_scan_seconds
+        diagnostics: list[dict[str, Any]] = []
+        reasons: set[str] = set()
+        directories: set[str] = set()
+        indexed_bytes = 0
+        processed = 0
+        remaining_tokens = _MAX_SNAPSHOT_SYNTAX_TOKENS
+        syntax_budget = _SyntaxRecordBudget(
+            _MAX_SNAPSHOT_SYNTAX_RECORDS, _MAX_SNAPSHOT_SYNTAX_RECORD_CHARS,
+        )
+        complete = True
+        for path, (size, digest) in sorted(self._expected.items()):
+            if cancellation and cancellation.is_set():
+                raise InterruptedError("Snapshot source capture cancelled")
+            if time.monotonic() > deadline:
+                reasons.add("maximum_scan_duration")
+                complete = False
+                break
+            parts = PurePosixPath(path).parts
+            parents = {"/".join(parts[:index]) for index in range(1, len(parts))}
+            additional = parents - directories
+            if 1 + len(directories) + len(additional) > self.limits.max_files:
+                reasons.add("maximum_indexed_paths")
+                complete = False
+                break
+            directories.update(additional)
+            if len(parts) - 1 > self.limits.max_depth:
+                reasons.add("maximum_directory_depth")
+                complete = False
+                continue
+            processed += 1
+            if processed > self.limits.max_files:
+                reasons.add("maximum_indexed_files")
+                complete = False
+                break
+            if size > self.limits.max_file_bytes:
+                diagnostics.append(self._diagnostic(
+                    path, "file_size_limit", "File exceeds maximum indexed file size",
+                ))
+                continue
+            if indexed_bytes + size > self.limits.max_total_bytes:
+                reasons.add("maximum_total_indexed_bytes")
+                complete = False
+                break
+            data = self._read_verified(path, self._max_source_bytes, cancellation)
+            try:
+                source = data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise DistributedError("snapshot_integrity_error", "Manifest source is not UTF-8.", 410) from exc
+            if "\x00" in source:
+                raise DistributedError("snapshot_integrity_error", "Manifest source contains NUL bytes.", 410)
+            parse_python = True
+            if PurePosixPath(path).suffix.lower() in {".py", ".pyi"}:
+                count, exceeded, timed_out, long_identifier = self._count_syntax_tokens(
+                    source, remaining_tokens, deadline, cancellation,
+                )
+                if timed_out:
+                    reasons.add("maximum_scan_duration")
+                    complete = False
+                    break
+                if exceeded or long_identifier:
+                    remaining_tokens = 0
+                    parse_python = False
+                    reason = (
+                        "maximum_snapshot_identifier_length" if long_identifier
+                        else "maximum_snapshot_syntax_tokens"
+                    )
+                    reasons.add(reason)
+                    complete = False
+                    diagnostics.append(self._diagnostic(
+                        path, "syntax_index_limit",
+                        "Snapshot identifier length exceeded the limit" if long_identifier
+                        else "Snapshot syntax token budget was exhausted",
+                    ))
+                else:
+                    remaining_tokens -= count
+            try:
+                item = self._parse_file(
+                    path, source, len(data), None, digest, diagnostics,
+                    parse_python=parse_python, syntax_budget=syntax_budget,
+                )
+            except _SyntaxBudgetExceeded:
+                reasons.add("maximum_snapshot_syntax_records")
+                complete = False
+                diagnostics.append(self._diagnostic(
+                    path, "syntax_index_limit", "Snapshot syntax record budget was exhausted",
+                ))
+                item = self._parse_file(
+                    path, source, len(data), None, digest, diagnostics, parse_python=False,
+                )
+            except RecursionError:
+                reasons.add("maximum_snapshot_syntax_depth")
+                complete = False
+                diagnostics.append(self._diagnostic(
+                    path, "syntax_index_limit", "Snapshot syntax depth exceeded the parser limit",
+                ))
+                item = self._parse_file(
+                    path, source, len(data), None, digest, diagnostics, parse_python=False,
+                )
+            item.diagnostics = [entry for entry in diagnostics if entry["path"] == path]
+            self._files[path] = item
+            indexed_bytes += len(data)
+            if cancellation and cancellation.is_set():
+                raise InterruptedError("Snapshot source capture cancelled")
+            if time.monotonic() > deadline:
+                reasons.add("maximum_scan_duration")
+                complete = False
+                break
+        self._directories = directories
+        self._diagnostics = diagnostics[:self.limits.max_diagnostic_results]
+        if len(diagnostics) > self.limits.max_diagnostic_results:
+            reasons.add("maximum_diagnostic_results")
+        self._truncation_reasons = sorted(reasons)
+        self._indexed_bytes = indexed_bytes
+        self._scan_complete = complete
+
+    def _refresh(
+        self, cancellation: threading.Event | None, *, refresh_paths: frozenset[str] = frozenset(),
+    ) -> None:
+        if cancellation and cancellation.is_set():
+            raise InterruptedError("Repository intelligence query cancelled")
+        self._check_available()
+        with self._authority_lock:
+            self._check_view_locked()
+
+    def close(self) -> None:
+        with self._authority_lock:
+            self._root_finalizer()
+
+
 class SnapshotSource:
     """Read-only adapter from a committed snapshot into Phase 2/3 repository intelligence."""
 
-    def __init__(self, store: SnapshotStore, status: dict[str, object]) -> None:
-        from synai.intelligence import RepositoryIndex
-
+    def __init__(
+        self, store: SnapshotStore, status: dict[str, object], *,
+        cancellation: threading.Event | None = None,
+    ) -> None:
         self.store = store
         self.status = status
         self.manifest = status["manifest"]
@@ -912,49 +1219,51 @@ class SnapshotSource:
         if expected != status["manifest_digest"]:
             raise DistributedError("snapshot_integrity_error", "Committed snapshot manifest failed integrity validation.", 410)
         snapshot_directory = store.snapshots / str(status["snapshot_id"])
-        for index, entry in enumerate(self.manifest["files"]):
-            data = store._read_private_file(
-                snapshot_directory / "objects" / f"{index:04d}",
-                store.limits.max_file_bytes,
-            )
-            if (
-                len(data) != entry["size_bytes"]
-                or hashlib.sha256(data).hexdigest() != entry["sha256"]
-            ):
-                raise DistributedError("snapshot_integrity_error", "Committed snapshot object failed integrity validation.", 410)
-        if not self.root.exists():
-            files: list[tuple[dict[str, object], bytes]] = []
-            for index, entry in enumerate(self.manifest["files"]):
+
+        def read_object(index: int, entry: dict[str, object]) -> bytes:
+            try:
                 data = store._read_private_file(
                     snapshot_directory / "objects" / f"{index:04d}",
                     store.limits.max_file_bytes,
                 )
-                if (
-                    len(data) != entry["size_bytes"]
-                    or hashlib.sha256(data).hexdigest() != entry["sha256"]
-                ):
-                    raise DistributedError("snapshot_integrity_error", "Committed snapshot object failed integrity validation.", 410)
+            except InterruptedError:
+                raise
+            except OSError as exc:
+                raise DistributedError(
+                    "snapshot_integrity_error", "Committed snapshot object is unsafe or unavailable.", 410,
+                ) from exc
+            if (
+                len(data) != entry["size_bytes"]
+                or hashlib.sha256(data).hexdigest() != entry["sha256"]
+            ):
+                raise DistributedError(
+                    "snapshot_integrity_error", "Committed snapshot object failed integrity validation.", 410,
+                )
+            return data
+
+        for index, entry in enumerate(self.manifest["files"]):
+            if cancellation and cancellation.is_set():
+                raise InterruptedError("Snapshot source capture cancelled")
+            read_object(index, entry)
+        if not self.root.exists():
+            files: list[tuple[dict[str, object], bytes]] = []
+            for index, entry in enumerate(self.manifest["files"]):
+                if cancellation and cancellation.is_set():
+                    raise InterruptedError("Snapshot source capture cancelled")
+                data = read_object(index, entry)
                 files.append((entry, data))
             store._materialize_view(str(status["snapshot_id"]), self.manifest, files)
-        store._verify_source_view(self.root, self.manifest)
-        self.index = RepositoryIndex(self.root)
-        self._repository_index_type = RepositoryIndex
+        if cancellation and cancellation.is_set():
+            raise InterruptedError("Snapshot source capture cancelled")
+        view_info = store._verify_source_view(self.root, self.manifest, cancellation)
+        self.index = _SnapshotRepositoryIndex(
+            self.root, self.manifest, store.limits.max_file_bytes, view_info,
+            partial(store.snapshot_status, str(status["project_id"]), str(status["snapshot_id"])),
+            cancellation,
+        )
 
     def verify_indexed_sources(self) -> dict[str, object]:
-        verified = 0
-        for entry in self.manifest["files"]:
-            try:
-                data = self.index.read_file_bytes(
-                    entry["path"], max_bytes=self.store.limits.max_file_bytes,
-                )
-            except OSError:
-                continue
-            if data is None:
-                continue
-            if len(data) != entry["size_bytes"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
-                raise DistributedError("snapshot_integrity_error", "Repository index observed source bytes inconsistent with the manifest.", 410)
-            verified += 1
-        return {"verified_files": verified, "manifest_files": len(self.manifest["files"])}
+        return self.index.verify_sources()
 
     def query(self, operation: str, arguments: dict[str, str] | None = None) -> dict[str, Any]:
         self.verify_indexed_sources()
@@ -965,6 +1274,15 @@ class SnapshotSource:
 
         self.verify_indexed_sources()
         return ContextEngine().build(ContextRequest(task, self.index))
+
+    def close(self) -> None:
+        self.index.close()
+
+    def __enter__(self) -> SnapshotSource:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
 
 
 def _require_id(value: str) -> None:

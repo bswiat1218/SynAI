@@ -68,6 +68,35 @@ jobs:
             -m unittest discover -s prototypes/sqlite-dirfd-vfs -p test_owner.py -v
           TMPDIR="$GITHUB_WORKSPACE" SYNAI_REQUIRE_DIRFD_VFS=1 "$RUNNER_TEMP/registry-tests/bin/python" -B \
             -m unittest -v tests.test_broker_registry_owner_vfs
+      - name: Test cross-language inspector compatibility
+        run: |
+          set -eu
+          TMPDIR="$GITHUB_WORKSPACE" "$RUNNER_TEMP/registry-tests/bin/python" -B - <<'PY'
+          import os
+          import socket
+          import unittest
+          from pathlib import Path
+
+          fixture = Path("prototypes/quota-inspector/target/debug/fixture-harness")
+          native = Path("prototypes/quota-inspector-native/target/debug/deps")
+          if os.geteuid() == 0 or not hasattr(socket, "SO_PEERCRED"):
+              raise SystemExit("Cross-language tests require an unprivileged Linux user")
+          if not fixture.is_file() or not os.access(fixture, os.X_OK):
+              raise SystemExit("Rust fixture harness was not built")
+          if not any(path.is_file() and os.access(path, os.X_OK)
+                     for path in native.glob("production_boundary-*")):
+              raise SystemExit("Native compatibility test executable was not built")
+          suite = unittest.defaultTestLoader.loadTestsFromNames([
+              "tests.test_quota_inspector_prototype.GoldenProtocolTests."
+              "test_non_test_native_library_refusal_matches_actual_python_client",
+              "tests.test_quota_inspector_prototype.RustUnixCompatibilityTests",
+          ])
+          if suite.countTestCases() < 26:
+              raise SystemExit("Expected at least 26 cross-language compatibility tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped:
+              raise SystemExit("Cross-language compatibility tests failed or were skipped")
+          PY
       - name: Analyze native SQLite callbacks
         run: |
           set -eu

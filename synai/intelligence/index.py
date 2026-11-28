@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import heapq
 import hashlib
 import json
@@ -9,6 +10,7 @@ import os
 import stat
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -96,11 +98,36 @@ class SourceSnapshot:
     size_bytes: int
 
 
+class _SyntaxBudgetExceeded(Exception):
+    pass
+
+
+@dataclass
+class _SyntaxRecordBudget:
+    remaining_records: int
+    remaining_characters: int
+
+    def consume(self, record: dict[str, Any]) -> None:
+        characters = sum(len(value) for value in record.values() if isinstance(value, str))
+        if self.remaining_records < 1 or characters > self.remaining_characters:
+            raise _SyntaxBudgetExceeded("Snapshot syntax record budget exhausted")
+        self.remaining_records -= 1
+        self.remaining_characters -= characters
+
+
 class _SyntaxIndex(ast.NodeVisitor):
-    def __init__(self, path: str, module: str) -> None:
+    def __init__(
+        self, path: str, module: str, budget: _SyntaxRecordBudget | None = None,
+    ) -> None:
         self.path, self.module = path, module
+        self.budget = budget
         self.scopes: list[tuple[str, str]] = []
-        self.symbols: list[dict[str, Any]] = [{
+        self.symbols: list[dict[str, Any]] = []
+        self.references: list[dict[str, Any]] = []
+        self.calls: list[dict[str, Any]] = []
+        self.imports: list[dict[str, Any]] = []
+        self.bases: list[dict[str, Any]] = []
+        self._append(self.symbols, {
             "name": module.rsplit(".", 1)[-1],
             "qualified_name": module,
             "kind": "module",
@@ -108,11 +135,12 @@ class _SyntaxIndex(ast.NodeVisitor):
             "line": 1,
             "column": 0,
             "end_line": None,
-        }]
-        self.references: list[dict[str, Any]] = []
-        self.calls: list[dict[str, Any]] = []
-        self.imports: list[dict[str, Any]] = []
-        self.bases: list[dict[str, Any]] = []
+        })
+
+    def _append(self, target: list[dict[str, Any]], record: dict[str, Any]) -> None:
+        if self.budget is not None:
+            self.budget.consume(record)
+        target.append(record)
 
     def _qualified(self, name: str) -> str:
         return ".".join([self.module, *(scope for scope, _ in self.scopes), name])
@@ -129,7 +157,7 @@ class _SyntaxIndex(ast.NodeVisitor):
         return self._qualified("")[:-1] if self.scopes else self.module
 
     def _symbol(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, kind: str) -> None:
-        self.symbols.append({
+        self._append(self.symbols, {
             "name": node.name,
             "qualified_name": self._qualified(node.name),
             "kind": kind,
@@ -141,7 +169,7 @@ class _SyntaxIndex(ast.NodeVisitor):
         for base in node.bases:
             base_name = _expression_name(base)
             if base_name:
-                self.bases.append({
+                self._append(self.bases, {
                     "name": base_name.rsplit(".", 1)[-1],
                     "expression": base_name,
                     "class": self._qualified(node.name),
@@ -180,7 +208,7 @@ class _SyntaxIndex(ast.NodeVisitor):
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            self.imports.append({
+            self._append(self.imports, {
                 "kind": "import",
                 "module": alias.name,
                 "name": None,
@@ -192,7 +220,7 @@ class _SyntaxIndex(ast.NodeVisitor):
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         resolved = _resolve_relative_module(self.module, node.module, node.level, self.path)
         for alias in node.names:
-            self.imports.append({
+            self._append(self.imports, {
                 "kind": "from_import",
                 "module": resolved,
                 "name": alias.name,
@@ -204,7 +232,7 @@ class _SyntaxIndex(ast.NodeVisitor):
 
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load):
-            self.references.append({
+            self._append(self.references, {
                 "name": node.id, "expression": node.id, "scope": self._owner(),
                 "reference_kind": "name", **self._location(node),
             })
@@ -213,7 +241,7 @@ class _SyntaxIndex(ast.NodeVisitor):
         if isinstance(node.ctx, ast.Load):
             expression = _expression_name(node)
             if expression:
-                self.references.append({
+                self._append(self.references, {
                     "name": node.attr, "expression": expression, "scope": self._owner(),
                     "reference_kind": "attribute", **self._location(node),
                 })
@@ -222,7 +250,7 @@ class _SyntaxIndex(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         target = _expression_name(node.func)
         if target:
-            self.calls.append({
+            self._append(self.calls, {
                 "name": target.rsplit(".", 1)[-1],
                 "expression": target,
                 "scope": self._owner(),
@@ -317,45 +345,20 @@ class RepositoryIndex:
         max_bytes: int | None = None,
         cancellation: threading.Event | None = None,
     ) -> bytes | None:
-        """Read one bounded regular file using the index's no-follow, identity-checked reader."""
+        """Read a depth- and byte-bounded regular file with no-follow identity checks."""
+        maximum = self._source_read_limit(path, max_bytes)
+        return _read_workspace_bytes(self.root, path, maximum, cancellation)
+
+    def _source_read_limit(self, path: str, max_bytes: int | None) -> int:
         maximum = self.limits.max_file_bytes if max_bytes is None else max_bytes
         if (
             not isinstance(path, str) or not path or "\\" in path or "\x00" in path
-            or Path(path).is_absolute() or ".." in Path(path).parts
+            or Path(path).is_absolute() or not Path(path).parts or ".." in Path(path).parts
+            or len(Path(path).parts) - 1 > self.limits.max_depth
             or type(maximum) is not int or not 1 <= maximum <= self.limits.max_file_bytes
         ):
             raise ValueError("Source snapshot path or byte limit is invalid")
-        if cancellation and cancellation.is_set():
-            raise InterruptedError("Source snapshot capture cancelled")
-        components = Path(path).parts
-        parent = "." if len(components) == 1 else str(Path(*components[:-1]))
-        try:
-            directory_fd = _open_workspace_directory(self.root, parent)
-        except FileNotFoundError:
-            return None
-        try:
-            try:
-                expected_info = os.stat(
-                    components[-1], dir_fd=directory_fd, follow_symlinks=False,
-                )
-            except FileNotFoundError:
-                return None
-            if not stat.S_ISREG(expected_info.st_mode):
-                raise OSError("Source snapshot target is not a regular file")
-            if expected_info.st_size > maximum:
-                raise OSError("Source snapshot target exceeds the configured byte limit")
-        finally:
-            os.close(directory_fd)
-        data = _read_workspace_file(
-            self.root, path, maximum, expected_info=expected_info,
-        )
-        if data is None:
-            raise OSError("Source snapshot target is not a safe regular file")
-        if len(data) > maximum:
-            raise OSError("Source snapshot target exceeds the configured byte limit")
-        if cancellation and cancellation.is_set():
-            raise InterruptedError("Source snapshot capture cancelled")
-        return data
+        return maximum
 
     def read_sources(
         self,
@@ -570,18 +573,19 @@ class RepositoryIndex:
         self._scan_complete = complete
 
     def _parse_file(
-        self, path: str, source: str, size: int, info: os.stat_result, digest: str,
-        diagnostics: list[dict[str, Any]],
+        self, path: str, source: str, size: int, info: os.stat_result | None, digest: str,
+        diagnostics: list[dict[str, Any]], *, parse_python: bool = True,
+        syntax_budget: _SyntaxRecordBudget | None = None,
     ) -> _IndexedFile:
         item = _IndexedFile(
-            path, size, info.st_mtime_ns, info.st_ino, digest, source,
+            path, size, info.st_mtime_ns if info else 0, info.st_ino if info else 0, digest, source,
         )
-        if not path.endswith((".py", ".pyi")):
+        if not parse_python or Path(path).suffix.lower() not in {".py", ".pyi"}:
             return item
         try:
             tree = ast.parse(source, filename=path)
         except SyntaxError as exc:
-            item.symbols = [{
+            module_record = {
                 "name": _module_name(path).rsplit(".", 1)[-1],
                 "qualified_name": _module_name(path),
                 "kind": "module",
@@ -589,12 +593,15 @@ class RepositoryIndex:
                 "line": 1,
                 "column": 0,
                 "end_line": None,
-            }]
+            }
+            if syntax_budget is not None:
+                syntax_budget.consume(module_record)
+            item.symbols = [module_record]
             diagnostics.append(self._diagnostic(
                 path, "python_syntax_error", exc.msg, line=exc.lineno, column=exc.offset,
             ))
             return item
-        visitor = _SyntaxIndex(path, _module_name(path))
+        visitor = _SyntaxIndex(path, _module_name(path), syntax_budget)
         visitor.visit(tree)
         item.symbols = visitor.symbols
         item.references = visitor.references
@@ -784,7 +791,7 @@ class RepositoryIndex:
     def _response(
         self, operation: str, records: list[dict[str, Any]], limitations: list[str], limit: int,
     ) -> dict[str, Any]:
-        capped = records[:limit]
+        capped = copy.deepcopy(records[:limit])
         truncated = len(capped) < len(records) or bool(self._truncation_reasons)
         result: dict[str, Any] = {
             "ok": True,
@@ -884,27 +891,101 @@ def _workspace_entries(
     return result, count > maximum, timed_out
 
 
-def _open_workspace_directory(root: Path, relative: str) -> int:
+def _open_workspace_directory(
+    root: Path | int, relative: str, *, identities: list[tuple[int, int]] | None = None,
+    keep_open: ExitStack | None = None,
+) -> int:
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
     directory_flags = flags | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    directory_fd = os.open(root, directory_flags)
-    if relative == ".":
-        return directory_fd
-    try:
-        for component in Path(relative).parts:
-            if component in {"", ".", ".."}:
-                raise OSError("Invalid workspace-relative directory")
-            next_fd = os.open(component, directory_flags, dir_fd=directory_fd)
+    directory_fd = os.dup(root) if isinstance(root, int) else os.open(root, directory_flags)
+    if keep_open is not None:
+        try:
+            keep_open.callback(os.close, directory_fd)
+        except BaseException:
             os.close(directory_fd)
-            directory_fd = next_fd
+            raise
+    try:
+        if identities is not None:
+            info = os.fstat(directory_fd)
+            identities.append((info.st_dev, info.st_ino))
+        if relative != ".":
+            for component in Path(relative).parts:
+                if component in {"", ".", ".."}:
+                    raise OSError("Invalid workspace-relative directory")
+                next_fd = os.open(component, directory_flags, dir_fd=directory_fd)
+                if keep_open is not None:
+                    try:
+                        keep_open.callback(os.close, next_fd)
+                    except BaseException:
+                        os.close(next_fd)
+                        raise
+                    directory_fd = next_fd
+                else:
+                    previous_fd = directory_fd
+                    directory_fd = next_fd
+                    os.close(previous_fd)
+                if identities is not None:
+                    info = os.fstat(directory_fd)
+                    identities.append((info.st_dev, info.st_ino))
         return directory_fd
-    except OSError:
-        os.close(directory_fd)
+    except BaseException:
+        if keep_open is None:
+            os.close(directory_fd)
         raise
 
 
+def _read_workspace_bytes(
+    root: Path | int, path: str, maximum: int, cancellation: threading.Event | None,
+) -> bytes | None:
+    if cancellation and cancellation.is_set():
+        raise InterruptedError("Source snapshot capture cancelled")
+    components = Path(path).parts
+    parent = "." if len(components) == 1 else str(Path(*components[:-1]))
+    with ExitStack() as pinned:
+        original_directories: list[tuple[int, int]] = []
+        try:
+            directory_fd = _open_workspace_directory(
+                root, parent, identities=original_directories, keep_open=pinned,
+            )
+        except FileNotFoundError:
+            return None
+        try:
+            expected_info = os.stat(
+                components[-1], dir_fd=directory_fd, follow_symlinks=False,
+            )
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(expected_info.st_mode):
+            raise OSError("Source snapshot target is not a regular file")
+        if expected_info.st_size > maximum:
+            raise OSError("Source snapshot target exceeds the configured byte limit")
+        data = _read_workspace_file(
+            directory_fd, components[-1], maximum, expected_info=expected_info,
+        )
+        if data is None:
+            raise OSError("Source snapshot target is not a safe regular file")
+        if len(data) > maximum:
+            raise OSError("Source snapshot target exceeds the configured byte limit")
+        current_directories: list[tuple[int, int]] = []
+        try:
+            current_fd = _open_workspace_directory(root, parent, identities=current_directories)
+            try:
+                current_info = os.stat(
+                    components[-1], dir_fd=current_fd, follow_symlinks=False,
+                )
+            finally:
+                os.close(current_fd)
+        except OSError as exc:
+            raise OSError("Workspace path changed during safe read") from exc
+        if original_directories != current_directories or not _same_file_state(expected_info, current_info):
+            raise OSError("Workspace path changed during safe read")
+        if cancellation and cancellation.is_set():
+            raise InterruptedError("Source snapshot capture cancelled")
+        return data
+
+
 def _read_workspace_file(
-    root: Path,
+    root: Path | int,
     relative: str,
     maximum: int,
     *,
@@ -916,7 +997,7 @@ def _read_workspace_file(
     directory_fd: int | None = None
     file_fd: int | None = None
     try:
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
         parent = "." if len(components) == 1 else str(Path(*components[:-1]))
         directory_fd = _open_workspace_directory(root, parent)
         file_fd = os.open(

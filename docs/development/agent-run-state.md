@@ -1,5 +1,82 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Single-host reassessment — 2026-11-28T03:02Z
+
+- Scope: the user's single-host completion request; clean `main` at
+  `6ffffa5c5e362602dc1faf8f827092b9e514aa3f`, no pre-existing local changes.
+  Local commits permitted; no push, host mutation, container run or privileged
+  action authorized. Earlier checkpoint sections below remain historical.
+- Authenticated GitHub logs confirm run 46099909816: each Python job ran 841
+  tests with 31 skips; current-source VFS/fault/owner and sanitizer results
+  passed. See the [verification report](phase-13-verification.md#latest-ci-reconciliation--run-46099909816-2026-11-28).
+  The A.5 production matrix remains NO-GO.
+- Read-only sandbox observations: hostname `home-server`; Podman and snap
+  LXD/LXC executables exist, but `/run/user`, `/sys/fs/cgroup` and snap sockets
+  are not visible, so their effective host runtime state cannot be qualified
+  here. Version attempts failed without executing a container. The previously
+  documented host state is historical, not a fresh host acceptance.
+- Active work: document a separate single-host acceptance target and the
+  dependency-ordered F-B/integration path; test the existing 26 Python-to-Rust
+  compatibility cases in the native CI job without changing runtime gates.
+  Next: run the selected fixture tests and finish the task-flow assessment.
+- Continuation: grouped full Python discovery passed 843 tests with four
+  opt-in skips (444 Core/general and 399 Broker/fixture tests) before the
+  next repair. A separate snapshot reviewer found that an unmanifested view
+  file could enter the index, a view could change between verification and
+  indexing, and FIFO substitution could block a read. Reproduced all three;
+  implemented manifest-bound captured indexing and nonblocking file opens.
+  Six focused checks and 109 snapshot/index/context/planner tests passed.
+  Grouped discovery ran 848 tests, OK with four opt-in skips (the unaffected
+  Broker group preceded the final snapshot directory-count correction); the
+  new CI compatibility gate separately ran 26 tests with no skips. Follow-up
+  source review found remaining view-identity, capture-resource/cancellation,
+  expiry, mutable-result and accepted-template indexing gaps. This is not
+  evidence of an accepted same-UID isolation boundary. Next: reproduce and
+  repair directly coupled findings where feasible, revalidate, and obtain a
+  focused review before the requested local commit.
+- Continuation at 2026-11-28T03:46Z, same HEAD, task files uncommitted:
+  the index pins and rechecks its view descriptor, checks snapshot availability,
+  returns independent query records, includes approved templates and reports
+  bounded/incomplete syntax capture. Focused snapshot/index regressions ran
+  51 tests and context/planner regressions 66 tests, all passed on Python 3.14;
+  all 117 passed on Python 3.12 and 22 index tests passed on Python 3.13.
+  Grouped discovery ran 856 tests, OK with four opt-in skips (457 Core/general,
+  399 Broker/fixture). The Core/general group and 26-test cross-language
+  no-skip gate also passed on Python 3.12. Web typecheck, 10 unit tests and
+  build passed; three browser tests skipped because Playwright Chromium was
+  unavailable. A follow-up security review is in progress.
+  Cancellation and duration checks cannot preempt `ast.parse`, individual
+  tokenizer operations or blocking filesystem calls; a supervised index/context
+  worker or equivalent hard bound remains necessary before F-B trusts it.
+  Next: incorporate the focused review, finish evidence, revalidate the
+  historical matrix and create the requested local commit. No host sandbox
+  has been accepted.
+- Follow-up at 2026-11-28T04:03Z: security review found syntax-record
+  amplification, retained-byte undercount, intermediate-directory
+  replacement, publication/expiry race, uppercase Python omission and
+  unstructured missing-object errors. The
+  applicable tests reproduced these; syntax record/name budgets, retained
+  accounting, directory-chain rechecks, suffix handling and error mapping were
+  repaired. View/staging accounting, crash reconciliation, expiry/publication
+  coordination and hard worker bounds remain open. The review agent failed
+  after returning findings, so the latest repairs lack a fresh independent
+  re-review. Final focused modules ran 126 tests on Python 3.12 and 3.14;
+  final Core/general ran 466 on both with four opt-in skips.
+- Final verification at 2026-11-28T04:08Z, base HEAD still `6ffffa5` with
+  the task diff uncommitted: commit-time storage accounting also omitted
+  expired retained snapshots. A regression reproduced the undercount; both
+  admission and commit now count them, and exact-capacity tests pass. Final
+  grouped discovery covered 865 tests: 861 passed and four opt-in skips.
+  The 399-test Broker group preceded the last snapshot-only query fix and does
+  not exercise that code; the 466-test Core group ran afterward on Python
+  3.12 and 3.14. Web and CI-gate details are in the verification report.
+  View/staging accounting, crash reconciliation, expiry/publication
+  coordination, hard worker bounds and fresh independent re-review remain
+  open. Next: independently review the fixes and finish the bounded
+  worker/storage design before F-B; obtain read-only host inventory and exact
+  authorization before any runtime acceptance. Do not activate F-B or a
+  host sandbox.
+
 - Updated UTC: 2026-11-28 (owner IPC/supervisor continuation; earlier update 00:47Z,
   session started 2026-11-27 23:56 UTC).
 - Goal: all authorized Phase 13 work, not just A.5.

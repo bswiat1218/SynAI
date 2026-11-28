@@ -155,11 +155,42 @@ request nonce replay remains independently rejected.
 
 `SnapshotSource` validates the stored manifest digest, rehashes every
 committed object, creates a Core-owned non-executable read-only source view
-when needed, and revalidates view paths through the existing
-`RepositoryIndex.read_file_bytes` no-follow reader. It passes only that
-directory to the existing Phase 2 index and Phase 3 `ContextEngine`; it does
-not import or execute project modules. Source bytes remain verified against
-the committed manifest. No live host workspace mount is used.
+when needed, and reads only manifest paths through the existing no-follow
+reader. The index pins the verified view directory, rechecks its identity and
+availability, captures and hashes its bytes before parsing them, ignores
+unmanifested files and retains a bounded in-memory snapshot for Phase 2
+queries and the Phase 3 `ContextEngine`. Accepted environment-template files
+are included. A later view replacement cannot introduce different source
+bytes into that captured index. Queries and context builds through
+`SnapshotSource` recheck every manifest path first and refuse missing, unsafe
+or modified files. File reads also pin and recheck the directory-chain
+identities; these checks are not an atomic same-UID isolation boundary. Direct
+indexed-source reads use captured bytes; direct byte reads recheck the view.
+Both refuse expired snapshots unless an active task retains them. Returned
+query records are independent copies. Call `close()` or use the adapter as a
+context manager to release its pinned descriptor. Direct byte reads refuse paths
+deeper than the index's configured maximum to bound pinned descriptors.
+Neither path imports or executes project modules, and no live host workspace
+mount is used.
+
+These checks do not protect Core storage or metadata from a hostile process
+with the same filesystem authority. Such a process can deny access or tamper
+with other state; the local planner's path validation also still consults the
+filesystem view. The index is not execution authorization or an isolation
+boundary. Syntax indexing has aggregate limits of 200,000 tokens, 20,000
+records and 8,388,608 characters in record string fields; identifiers longer
+than 512 characters are not parsed. A limit reports an incomplete scan and
+preserves the captured text. Cancellation and duration checks are cooperative.
+Python parsing, individual tokenizer operations and filesystem reads cannot be
+forcibly interrupted by these checks. A supervised, resource-bounded
+index/context worker or equivalent hard limit is still needed before untrusted
+F-B inputs can rely on deadline or cancellation as an availability guarantee.
+
+Snapshot admission and commit count available snapshots retained for active
+tasks even after their nominal expiry, but logical byte accounting does not
+include all view and staging copies. A crash can leave view staging behind,
+and expiry can race view publication. These are unresolved storage/recovery
+gaps, not physical quota enforcement.
 
 The adapter intentionally preserves Phase 2's assumptions: UTF-8 text,
 allowlisted extensions, 1 MiB/file, 64 MiB/index scan, and existing excluded

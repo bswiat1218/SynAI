@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import synai.intelligence.index as index_module
 from synai.config import ConversationEnvironment, Settings
 from synai.intelligence import IndexLimits, RepositoryIndex
 from synai.models import Session
@@ -94,6 +97,67 @@ class RepositoryIndexTests(unittest.TestCase):
             self.index.read_sources(("../outside.py",))
         with self.assertRaisesRegex(ValueError, "safe workspace-relative"):
             self.index.read_sources(("pkg/core.py", "pkg/core.py"))
+
+    def test_pinned_source_read_releases_opened_descriptors(self) -> None:
+        opened: set[int] = set()
+        real_open, real_dup = os.open, os.dup
+
+        def capture_open(*args, **kwargs):
+            descriptor = real_open(*args, **kwargs)
+            opened.add(descriptor)
+            return descriptor
+
+        def capture_dup(descriptor):
+            duplicate = real_dup(descriptor)
+            opened.add(duplicate)
+            return duplicate
+
+        with (
+            unittest.mock.patch.object(index_module.os, "open", side_effect=capture_open),
+            unittest.mock.patch.object(index_module.os, "dup", side_effect=capture_dup),
+        ):
+            self.index.read_file_bytes("pkg/core.py")
+            with unittest.mock.patch.object(index_module, "_read_workspace_file", side_effect=OSError("injected")):
+                with self.assertRaises(OSError):
+                    self.index.read_file_bytes("pkg/core.py")
+        self.assertGreater(len(opened), 2)
+        for descriptor in opened:
+            with self.assertRaises(OSError):
+                os.fstat(descriptor)
+
+    def test_fifo_replacement_between_stat_and_open_does_not_block(self) -> None:
+        target = self.root / "pkg" / "core.py"
+        original_read = index_module._read_workspace_file
+        replacement_ready = threading.Event()
+        finished = threading.Event()
+        outcome: dict[str, object] = {}
+
+        def replace_before_open(*args, **kwargs):
+            target.unlink()
+            os.mkfifo(target)
+            replacement_ready.set()
+            return original_read(*args, **kwargs)
+
+        def read() -> None:
+            try:
+                self.index.read_file_bytes("pkg/core.py")
+            except Exception as exc:
+                outcome["error"] = exc
+            finally:
+                finished.set()
+
+        with unittest.mock.patch.object(index_module, "_read_workspace_file", side_effect=replace_before_open):
+            worker = threading.Thread(target=read, daemon=True)
+            worker.start()
+            self.assertTrue(replacement_ready.wait(5), "FIFO replacement did not start")
+            completed_without_writer = finished.wait(3)
+            if not completed_without_writer:
+                descriptor = os.open(target, os.O_RDWR | os.O_NONBLOCK)
+                os.close(descriptor)
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(completed_without_writer, "Opening a substituted FIFO blocked")
+        self.assertIsInstance(outcome.get("error"), OSError)
 
     def test_definitions_references_callers_and_imports_report_static_limits(self) -> None:
         definitions = self.query("find_definition", {"name": "helper"})["results"]
@@ -208,6 +272,11 @@ class RepositoryIndexTests(unittest.TestCase):
             "maximum_directory_depth" in row["message"]
             for row in shallow.query("get_diagnostics", {})["results"]
         ))
+        self.assertEqual(shallow.read_file_bytes("pkg/core.py"), (self.root / "pkg" / "core.py").read_bytes())
+        with self.assertRaises(ValueError):
+            shallow.read_file_bytes("one/two/x.py")
+        with self.assertRaises(ValueError):
+            shallow.read_file_bytes(".")
         entries_limited = RepositoryIndex(self.root, IndexLimits(max_directory_entries=1))
         self.assertTrue(any(
             "maximum_directory_entries" in row["message"]
