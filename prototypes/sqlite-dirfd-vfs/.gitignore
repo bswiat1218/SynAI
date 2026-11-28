@@ -1,3 +1,4 @@
 dirfd_vfs.so
 test_probe.so
+dirfd_vfs_faults.so
 __pycache__/

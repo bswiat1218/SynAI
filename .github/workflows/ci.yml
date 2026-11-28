@@ -66,10 +66,12 @@ jobs:
           "$RUNNER_TEMP/registry-tests/bin/python" -m pip install -e .
           TMPDIR="$GITHUB_WORKSPACE" "$RUNNER_TEMP/registry-tests/bin/python" -B \
             -m unittest discover -s prototypes/sqlite-dirfd-vfs -p test_owner.py -v
+          TMPDIR="$GITHUB_WORKSPACE" SYNAI_REQUIRE_DIRFD_VFS=1 "$RUNNER_TEMP/registry-tests/bin/python" -B \
+            -m unittest -v tests.test_broker_registry_owner_vfs
       - name: Analyze native SQLite callbacks
         run: |
           set -eu
-          for source in dirfd_vfs test_probe; do
+          for source in dirfd_vfs test_probe test_faults; do
             gcc $(pkg-config --cflags sqlite3) -std=c11 -Wall -Wextra -Werror \
               -fanalyzer -fPIC -c "prototypes/sqlite-dirfd-vfs/$source.c" \
               -o "$RUNNER_TEMP/$source.o"
@@ -79,7 +81,9 @@ jobs:
           set -eu
           make -C prototypes/sqlite-dirfd-vfs -B \
             CFLAGS='-O1 -g -std=c11 -Wall -Wextra -Werror -fPIC -fsanitize=address,undefined -fno-sanitize-recover=all' \
-            LDFLAGS='-shared -Wl,-z,defs -fsanitize=address,undefined' all
-          ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
-          LD_PRELOAD="$(gcc -print-file-name=libasan.so)" \
-            /usr/bin/python3 -B -m unittest discover -s prototypes/sqlite-dirfd-vfs -p test_dirfd_vfs.py -v
+            LDFLAGS='-shared -Wl,-z,defs -fsanitize=address,undefined' all faults
+          export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
+          for suite in test_dirfd_vfs.py test_dirfd_vfs_faults.py; do
+            /usr/bin/python3 -B -m unittest discover -s prototypes/sqlite-dirfd-vfs -p "$suite" -v
+          done

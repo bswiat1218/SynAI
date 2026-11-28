@@ -77,6 +77,9 @@ class BrokerRegistry:
         self.failure_callback: Callable[[str], None] | None = None
         self.storage_check: Callable[[], bool] | None = None
         self.directory_factory: Callable[[], Directory] | None = None
+        # Explicit offline VFS binding (synai.broker.registry_vfs); None keeps
+        # the default SQLite VFS path unchanged.
+        self.connection_factory: Callable[[Directory, str], sqlite3.Connection] | None = None
         self._lock = threading.RLock()
         self._initializing_thread: int | None = None
         self._directory: Directory | None = None
@@ -555,10 +558,13 @@ class BrokerRegistry:
                 finally:
                     os.close(marker)
                 self._sync_directory()
-                connection = sqlite3.connect(
-                    f"file:/proc/self/fd/{directory.fd}/{self.path.name}?mode=rw",
-                    uri=True, timeout=2, isolation_level=None,
-                )
+                if self.connection_factory is not None:
+                    connection = self.connection_factory(directory, self.path.name)
+                else:
+                    connection = sqlite3.connect(
+                        f"file:/proc/self/fd/{directory.fd}/{self.path.name}?mode=rw",
+                        uri=True, timeout=2, isolation_level=None,
+                    )
                 directory.revalidate()
                 descriptor = directory.open(self.path.name, os.O_RDWR)
                 try:

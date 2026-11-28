@@ -36,6 +36,7 @@ from typing import Any
 
 from synai.broker.protocol import BrokerError, TaskClaim, canonical_json
 from synai.broker.registry import BrokerRegistry, RegistryTrust
+from synai.broker.registry_vfs import PinnedDirfdVfs
 
 
 MAGIC = b"SYNAI-REGOWN-1\n"
@@ -374,7 +375,8 @@ class RegistryOwnerServer:
                  broker_gid: int | None = None,
                  peer_credentials: PeerCredentials = socket_peer_credentials,
                  frame_timeout: float = 5.0, idle_timeout: float | None = None,
-                 max_response: int = MAX_RESPONSE_TOTAL) -> None:
+                 max_response: int = MAX_RESPONSE_TOTAL,
+                 pinned_vfs: PinnedDirfdVfs | None = None) -> None:
         self.key = _require_key(key)
         owner_uid = os.geteuid()
         if type(broker_uid) is not int or broker_uid == owner_uid:
@@ -387,6 +389,12 @@ class RegistryOwnerServer:
                 "registry_owner_custody_mismatch",
                 "Registry storage custody or Broker policy identity is inconsistent.", 500,
             )
+        if pinned_vfs is not None and not pinned_vfs.is_bound(registry):
+            raise BrokerError(
+                "registry_owner_custody_mismatch",
+                "Registry is not bound to the required pinned SQLite VFS.", 500,
+            )
+        self.pinned_vfs = pinned_vfs
         self.registry = registry
         self.broker_uid = broker_uid
         self.broker_gid = broker_gid

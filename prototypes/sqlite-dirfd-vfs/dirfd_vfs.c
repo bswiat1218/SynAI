@@ -573,9 +573,15 @@ static int file_shm_unmap(sqlite3_file *file, int delete_flag) {
     int rc = SQLITE_OK;
     for (int i = 0; i < SHM_REGIONS; ++i) {
         if (f->regions[i]) {
-            if (munmap(f->regions[i], SHM_REGION_SIZE) < 0)
+            /* A failed release is retried by later unmap/close calls, never
+               reported as success, and the region is never reissued. */
+            if (munmap(f->regions[i], SHM_REGION_SIZE) < 0) {
                 rc = SQLITE_IOERR_SHMMAP;
-            f->regions[i] = NULL;
+                if (!f->shm_error)
+                    f->shm_error = SQLITE_IOERR_SHMMAP;
+            } else {
+                f->regions[i] = NULL;
+            }
         }
     }
     if (f->shm_fd >= 0) {
