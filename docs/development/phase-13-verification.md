@@ -1,0 +1,384 @@
+# Phase 13 consolidated verification — 2026-11-28
+
+**PARTIALLY COMPLETE — EXTERNAL ACCEPTANCE BLOCKED.**
+Engineering and current-source native verification gaps also remain; this is
+not a claim that all offline implementation is finished.
+
+## Authority, checkout and environment
+
+Reconstructed clean `main` at
+`e145c319aa3a4aca8c345699a958a1decf674641`; local `origin/main` matched.
+`git ls-remote origin refs/heads/main` independently returned that same hash.
+No pull, reset, rebase, push, remote configuration change, or unrelated staging.
+The customization commit and all earlier test counts remain historical.
+
+`EXECUTION_PROFILE=PREAPPROVED_VM` supplied no exact operator approval manifest.
+A repository approval-name search found none. The Campaign 1 note is not
+authorization: P1A failed authentication, P1B is operator-reported logical
+inventory without retained raw output, and Stage A is unaccepted. No LXD removal,
+host-security mutation, VM preparation or later campaign was performed.
+
+All operations were Class A in the normal command sandbox:
+
+- Ubuntu 26.04.1; x86_64 kernel `7.0.0-42-generic`; effective capabilities zero,
+  NoNewPrivs=1, Seccomp=2.
+- Sandbox-visible `/`, `/home`, `/home/luser`, repository: UID 1000,
+  modes 0755/0700/0700/0755. `/tmp`: UID 65534, mode 1777.
+  These are sandbox observations, not deployed identity qualification.
+- `.venv/bin/python` executes Python 3.14.4, resolves to `/usr/bin/python3.14`,
+  prefix is the existing venv and base prefix `/usr`. `pyvenv.cfg` still
+  describes pyenv 3.12.11. Runtime dependency imports and `pip check` passed;
+  no venv replacement or host dependency installation.
+- Missing declared build backend was observed by `pip wheel`; only then
+  `setuptools>=77` was restored in the existing venv (84.2.1). `pip check` passed.
+- Rust/Cargo 1.99.0, GCC 15.2.0, SQLite runtime/pkg-config 3.46.1,
+  Node 22.22.1/npm 9.2.0.
+- GCC system headers, including `errno.h` and `sqlite3ext.h`, are unavailable
+  because `/usr/include` is not exposed in the command sandbox. The package
+  database is also not exposed; installed Podman version cannot be newly
+  established there. Its executable is present but was never invoked.
+  QEMU/virsh/Clang/sqlite3 CLI were not found on PATH.
+- `findmnt -T /home/luser/synai` reports a sandbox ext4 bind view,
+  `rw,nosuid,nodev,relatime`, not qualified project-quota storage.
+
+No services installed, privileges/identities/capabilities granted, workspace
+permissions changed, host storage altered, real quota syscall issued, container
+executed, or production Broker adapter activated.
+
+## Implemented repairs and evidence boundaries
+
+### Snapshot/import/export
+
+- Case-folded files, ancestors and directory aliases are rejected in either
+  manifest order. Export also rejects colliding empty directories.
+- Input immutability and metadata synchronization precede workspace rename.
+  Publication remains private Broker namespace visibility, not durable task
+  readiness. Final sync/cleanup failure retains uncertain/quarantined ownership;
+  it does not manufacture an absent workspace or remove evidence.
+- Finalization checks the import deadline. Preparation runs on existing owned
+  authority workers; descriptors remain held through physical completion.
+  Fresh lease/deadline validation precedes ready-state recording.
+- Combined additions/deletions obey Core's 500-entry acceptance ceiling.
+- Fsync tests identify exact post-metadata, post-workspace-rename and
+  post-staging-removal boundaries, including restart quarantine.
+- Every exceptional lease-monitor exit cancels and joins its exact operation,
+  including repeated cancellation and cleanup errors. Cleanup failures attach
+  bounded sanitized type/code notes while retaining the original exception.
+  Failed/cancelled result recording atomically fences preparing/ready tasks and
+  quarantines their slots without rewinding concurrent lifecycle transitions.
+- A quota-injection fixture now retains its original inode so immediate inode
+  reuse cannot turn its intended wrong-project injection into a false pass.
+
+### SQLite VFS and owner
+
+Actual bounded `pwrite` error/rollback/crash cases were added for DELETE and WAL
+using an owned child `RLIMIT_FSIZE`. Twenty tests passed against the retained
+October 14 VFS binary before the C probe changed. This does **not** verify
+changed native source.
+
+Separate review identified SHM allocation-pressure SIGBUS risk independent of
+same-UID truncation. Source now allocates each mapping's backing blocks under the
+growth lock and latches unresolved unlock failures. The probe checks allocation
+before mapped writes. **IMPLEMENTED_UNTESTED:** current-source C compilation,
+sanitizers/analyzer and allocation/unlock/fsync fault injection cannot run with
+masked headers. Both extensions must be rebuilt; the probe arity changed.
+
+Retained extension SHA-256:
+`d7f4d4c9db5b06082551cdfceba7f62c9cdcf74c1d8974661dc6240f313922c5`;
+retained probe SHA-256:
+`a53e47385e82897a573f71e94ebc96801c064d482b887f449efc3951dac2ea3a`.
+Neither is a newly built artifact.
+
+Seven behavioral owner feasibility tests use production schema/history and the existing
+VFS's loading SQLite engine. They establish selected compatibility prerequisites,
+not a protected owner or complete IPC service. A synthetic 60,000-slot example
+was withdrawn after review because valid configuration bounds slots to four.
+Growing historical records and opaque value admission still need bounded
+domain-response contracts, and policy identity must be separated from physical
+registry owner identity/sealing. No competing partial authority was installed.
+See [the prototype assessment](../../prototypes/sqlite-dirfd-vfs/README.md).
+
+### Test infrastructure
+
+Rust protocol fixtures now use a short disposable prefix: the prior prefix
+exceeded Unix socket path length when using the trusted repository temp base.
+Captured refusal was `cannot form socket address: File name too long`,
+exit 2. Startup exceptions retain already bounded child diagnostics after exact
+cleanup instead of obscuring the refusal.
+
+Owned loopback HTTP fixture clients no longer inherit ambient proxy routing.
+The Client Agent test scopes `NO_PROXY` to localhost for its real CLI requests;
+the environment is restored afterward. Browser tests passed with the same
+loopback-only environment. Production HTTP clients, network policy, seccomp and
+Bubblewrap were not changed or bypassed.
+
+[CI](../../.github/workflows/ci.yml) adds pinned Rust 1.99.0, an explicit SQLite
+3.45.1 header/runtime version gate on Ubuntu 24.04, debug/release tests/builds for
+all four crates, fmt, warnings-denied Clippy, forced C builds, GCC analysis,
+ASan/UBSan and owner tests with project dependencies. Runner package versions are
+recorded, not falsely described as immutable. No new workflow run was triggered
+or remotely verified; the recipe is source-reviewed only.
+
+## Executed verification
+
+Commands below are newly executed, not historical acceptance. Python fixture
+commands use `PYTHONDONTWRITEBYTECODE=1` and `-B`; Broker/protocol fixtures use
+validated `TMPDIR=/home/luser/synai`. Core/history fixtures use default `/tmp`
+because data under the source tree is deliberately forbidden.
+
+| Command / selector | Current-session result |
+| --- | --- |
+| `.venv/bin/python -B -m pip check` and declared dependency imports | Passed |
+| `TMPDIR=/home/luser/synai ... -m unittest discover -s tests -p test_broker_safety_transitions.py -v` | **23 passed**, no failures/errors/skips, 37.396s; historical safety baseline was rerun |
+| `... -m unittest test_broker_prepare_workers test_broker.SnapshotStagingTests` plus both final-sync selectors | **26 passed**, 15.518s at the first integrated repair checkpoint |
+| `... -m unittest discover -s prototypes/sqlite-dirfd-vfs -p test_owner.py -v` | Earlier **8 passed**, 1.051s; final **7 passed**, 1.044s after removing a source-string assertion and making the fixture base portable |
+| `make -C prototypes/sqlite-dirfd-vfs PYTHON=... test` / expanded old-binary suite | 19 baseline / 20 expanded passed; retained old binaries, not changed-C verification |
+| `make -C prototypes/sqlite-dirfd-vfs -B PYTHON=... test` | **BLOCKED**, missing `sqlite3ext.h`; no retry via alternate paths |
+| Four `cargo ... --locked --offline --manifest-path prototypes/<crate>/Cargo.toml` build/debug/release/fmt/clippy gates | All builds, fmt and Clippy passed |
+| ABI `test --lib`, `test --release --lib`, `test --doc` | 25 / 25 / 15 passed |
+| ABI full `cargo test` / header integration | 25 units passed, C integration failed: `errno.h`, `stdint.h`, `limits.h` absent |
+| Native `test --lib`, `test --release --lib`, `test --doc` | 58 each: 54 passed, 4 root-owned inventory fixture failures in each profile; 8 doctests passed |
+| Fixture `test --lib`, `test --release --lib`, `test --doc` | 21 / 21 / 0 passed |
+| Protocol library/release/docs | 0 standalone tests; goldens exercised by Python protocol suite |
+| ABI `--test transport_link`; native `--test production_boundary` debug/release | 1 / 1 / 1 passed; link-only/refusal, no quota syscall |
+| `cd web && npm run typecheck && npm test && npm run build` | Passed; 10 component tests |
+| `CI=1 npm run test:e2e && CI=1 npm run test:e2e:integration` | First browser setup blocked (loopback/proxy readiness, port 4179 reported in use); no assertions; integration command not reached |
+| `NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost CI=1 npm run test:e2e`, then `npm run test:e2e:integration` with that environment | **3 + 3 passed**, 8.3s / 35.9s, no failures/skips; Vite/Chromium and local FastAPI integration actually executed |
+| `... -m pip wheel --no-build-isolation --no-deps . -w /tmp/synai-phase13-wheel` | Passed after missing venv build dependency restored |
+| Wheel ZIP/metadata inspection | 75 entries; retired TUI/editor/host/launcher absent; no Textual; only three supported scripts |
+| In-memory `compile(...)` over source/tests/prototype Python | 112 sources compiled at repair checkpoint, no bytecode writes |
+| `git diff --check` | Passed at checkpoints |
+
+Full discovery was attempted, not represented as passing:
+
+1. Global trusted repository TMPDIR: **766 run, 38 failures, 139 errors,
+   4 skipped**, 202.596s. Most errors were intentional Core/history
+   source-overlap refusals, not production bugs. One inode-reuse fixture failure
+   was repaired; network/protocol setup failures were separately investigated.
+2. All non-Broker modules plus Core Broker-authority tests with default TMPDIR:
+   **494 run, 21 failures, 4 skipped**, 25.134s. Failures were Client Agent
+   proxy HTTP 502 plus protocol fixture startup; no errors.
+3. All other Broker modules with trusted TMPDIR: **280 run, 2 failures**,
+   203.906s. Failures: real-Uvicorn loopback test HTTP 502 and the subsequently
+   repaired inode-reuse fixture. No errors/skips.
+4. Protocol trusted-prefix investigation: 52 run, 20 startup failures; exact
+   diagnostic captured and short-prefix/diagnostic repair added.
+
+Final repaired regression results are recorded in the completion addendum.
+No failed invocation is erased by a later successful subset. Initial unittest
+module-selector attempts also exposed missing `PYTHONPATH=tests`; corrected
+selectors/discovery were used rather than changing application imports.
+
+Four optional integrations remain skipped: disposable Agent container, Core
+container isolation, container memory identity, and configured live Ollama.
+Expected injected errors, Starlette deprecation and asyncio slow-task messages
+are not live acceptance. A SQLite ResourceWarning and Python 3.14
+shield-cancellation diagnostics were observed in earlier runs; no claim of a
+warning-clean full suite is made.
+
+## Phase inventory and completion classification
+
+This inventory is not another A.5 matrix. The original
+[13-row matrix](../security/phase-13f-a5-acceptance.md) remains authoritative.
+
+| Documented milestone | Classification / remaining acceptance |
+| --- | --- |
+| Architecture baseline / former 13A | Design/history inspected; no new implementation authority inferred |
+| [13B](../phase-13b-web.md) | COMPLETE_VERIFIED for current offline authentication, bounded metadata, ownership/coordinator tests; production deployment not qualified |
+| [13C](../phase-13c-distributed.md) | COMPLETE_VERIFIED for current offline identities, pairing/auth separation, immutable snapshots and adapter tests |
+| [13D](../phase-13d-web-chat.md) | COMPLETE_VERIFIED for tested API/components/typecheck/build and six browser tests; LIVE_EVIDENCE_REQUIRED for configured Ollama |
+| [13E](../phase-13e-client-agent.md) | COMPLETE_VERIFIED for tested private state/binding/consent and actual local pairing/presence/upload/restart/revocation; deployed client/server qualification not inferred |
+| [13F-0](../phase-13f-0-cleanup.md) | COMPLETE_VERIFIED source/wheel retirement, installed-wheel app-factory health/readiness/login and client parser help; production service launch not qualified |
+| [13F-A/A.1](../phase-13f-a-sandbox-broker.md) | Restricted source/contract regressions present; LIVE_EVIDENCE_REQUIRED for runtime/security acceptance |
+| [13F-A.2](../security/phase-13f-a2-qualification.md) | Historical qualification package remains NOT READY; exact identity/storage/runtime acceptance requires external approval |
+| A.5 safety/lifetime/R1–R6/native continuations | Deterministic corrections retested where environment permits; native root-owned loader fixtures and current-C gates BLOCKED |
+| A.5 complete engineering/acceptance | IMPLEMENTED_UNTESTED C repairs; IMPLEMENTATION_MISSING complete protected owner IPC and crash-surviving supervisor; LIVE_EVIDENCE_REQUIRED / EXTERNAL_APPROVAL_REQUIRED for all live rows |
+| F-B, G, H and unspecified future features | Not authorized implementation; retain task execution/patch application disabled |
+
+## Independent review and unresolved gates
+
+Separate `SynAI Security Reviewer` invocations examined source, tests, call sites,
+VFS memory/locking and owner/CI claims. They did not execute tests or establish
+independent model identity, actual UID isolation or VM acceptance.
+
+Review prompted correction of publication-test boundaries, artifact cardinality,
+deadline/physical worker ownership, unsupported owner claims, missing owner CI,
+and SHM allocation/growth-lock error handling. Review opinions cannot close the
+changed-C compilation, failure-injection or memory-safety gate.
+
+The final separate, bounded error-surface source review found no high-confidence
+new issue in the monitor's sanitized diagnostic notes/exact joins or the VFS's
+sticky failed-unlock handling. It did not independently execute tests or
+establish model identity. Its suggested Broker negatives were added: real logger
+failure, joined-operation failure, non-BrokerError containment and repeated
+cancellation during failing containment. Native repeated-unmapping failure
+remains unverified; reachable cleanup is not proof of successful release.
+An earlier terminal-review attempt was incomplete because its prompt
+accidentally prohibited reads; it was never counted as a clean review.
+Resuming that synchronous agent was unsupported by the tool, not a permission
+denial. The narrower new error-surface review permitted read-only tools.
+
+Remaining blockers:
+
+- Missing independently supplied exact VM/boot/image/device/operations/resource/
+  supervision/recovery approval; Campaign 1 P1A/P1B evidence gaps preserved.
+- Protected owner identity, ancestry/ACL/mount custody, Broker/task denial,
+  complete bounded domain IPC and compatibility/persistence contract absent.
+  Hostile same-UID registry replacement/truncation remains HIGH; no adapter.
+- Native inventory loader requires root-owned deployment ancestry. The sandbox
+  presents `/` and `/home` as UID 1000; changing fixture TMPDIR cannot supply
+  that authority. No bypass/identity change or production source substitution.
+- Real filesystem UUID/project/mount/namespace acquisition, GETQUOTA/GETINFO
+  qualification and empirical byte/inode/write denial/reserve accounting absent.
+- Crash-surviving exact process-instance supervisor/descriptor ownership and
+  independent physical completion across restart/reboot absent.
+- Podman 5.7.0 historical manuals do not establish created-never-started copy,
+  pre-start rootfs continuity, full writable-domain charging or exact containment.
+  No installed source or real runtime experiment newly qualifies them.
+- Current C build/probe/sanitizer/analyzer and allocation/unlock/fsync failure
+  injection blocked by unavailable sandbox headers. Source repairs are not
+  memory-safety or durability acceptance.
+- Earlier loopback proxy failures were fixture environment failures, not
+  permission denials; the corrected direct fixture runs passed. Browser logs
+  still contain Vite disconnect/proxy warnings and two ASGI disconnect
+  tracebacks; assertions passed, but warning-clean execution is not claimed.
+
+Storage policy unchanged: 7.5 GiB hard entitlements, 8 GiB continuous reserve,
+256 MiB allowance, 15.75 GiB initially available, 241,664 required available
+inodes, 128 GiB future planning ceiling.
+
+**GO/NO-GO:** isolated-VM acceptance **NO-GO**; production Broker **NO-GO**;
+subsequent task-execution/patch milestones **NO-GO**. Continuing bounded Class A
+repair and verification is permitted when its missing environment prerequisites
+are restored; it never supplies VM or production approval.
+
+## Final Class A completion addendum
+
+Engineering/test/CI checkpoint:
+`00d02300b6d292b58ac9fc31dc2b24b68343871c`, on local `main`, parent
+`e145c319aa3a4aca8c345699a958a1decf674641`. The subsequent documentation-only
+handoff commit records this report; its exact HEAD is provided in the final
+handoff. No push was performed. Initially clean checkout; no user changes were
+discarded. Sixteen task files are in the engineering checkpoint; generated
+frontend caches are restored and old ignored native extensions preserved.
+
+Final full discovery used the standard unittest loader/runner with two fixture
+groups: default temp storage for Core/history, trusted repository temp storage
+for Broker/protocol. It changes neither application guards nor test selections.
+The session-only runner is retained with the evidence:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests:. .venv/bin/python -B \
+  /home/luser/.copilot/session-state/4e39da9b-bf1f-4e6c-b9f6-1ed5d06e54e1/files/phase13/run_discovery.py
+```
+
+**780 run: 776 passed, 4 optional skips, no failures/errors, 276.014s.**
+After collection, two diagnostic negatives were added without changing Broker
+source; the final prepare module ran **12/12 passed**, 29.688s (ten overlap the
+full run). Final discovery counts **782 cases**: the verified union is
+**778 passed + 4 skipped**, not 780 + 12 distinct tests. Two final-sync tests
+were also rerun after explicitly closing their restarted registry fixture:
+**2/2 passed**, 4.019s.
+
+```sh
+TMPDIR=/home/luser/synai PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests \
+  .venv/bin/python -B -m unittest test_broker_prepare_workers -v
+TMPDIR=/home/luser/synai PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests \
+  .venv/bin/python -B -m unittest \
+  test_broker.BrokerServiceTests.test_final_import_sync_failure_never_records_ready_and_quarantines \
+  test_broker.BrokerServiceTests.test_final_import_cleanup_sync_failure_never_records_ready_and_quarantines -v
+```
+
+Earlier final split runs are retained: non-Broker **442 run, 1 failure,
+4 skipped**, 23.007s; Broker **285 run, 1 failure**, 219.484s; protocol
+**53 passed**, 29.020s. The two HTTP failures were resolved by fixture-only
+loopback proxy exclusions before the passing complete union. The first
+session-runner invocation also lacked the source package import path:
+**608 run, 26 import errors, 4 skips**, 164.447s. Explicit source/test import
+paths fixed the harness; this was not a sandbox denial or application repair.
+
+All four Rust crates used the existing Cargo binary and these exact action
+selectors, with their separate manifests:
+
+```sh
+for crate in quota-inspector-abi quota-inspector-native quota-inspector quota-inspector-protocol; do
+  manifest="prototypes/$crate/Cargo.toml"
+  for action in 'test --lib' 'test --doc' build 'build --release' 'test --release --lib'; do
+    /home/luser/.cargo/bin/cargo $action --locked --offline --manifest-path "$manifest"
+  done
+  /home/luser/.cargo/bin/cargo fmt --manifest-path "$manifest" --check
+  /home/luser/.cargo/bin/cargo clippy --locked --offline --all-targets --manifest-path "$manifest" -- -D warnings
+done
+/home/luser/.cargo/bin/cargo test --locked --offline --manifest-path prototypes/quota-inspector-abi/Cargo.toml --test transport_link
+/home/luser/.cargo/bin/cargo test --locked --offline --manifest-path prototypes/quota-inspector-native/Cargo.toml --test production_boundary
+/home/luser/.cargo/bin/cargo test --locked --offline --release --manifest-path prototypes/quota-inspector-native/Cargo.toml --test production_boundary
+```
+
+The result table above remains authoritative for these commands: native
+root-ancestry failures and the missing installed-header integration are **not**
+converted to skips or passes. Current C source/probe remains uncompiled.
+This is not an all-mandatory-tests-passed claim.
+
+Final Python compilation covers **112 source/test/prototype files**, without
+bytecode writes; source/staged whitespace checks pass. Final-source wheel
+rebuild also passed:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B -m pip wheel \
+  --no-build-isolation --no-deps . -w /tmp/synai-phase13-wheel-final
+```
+
+Wheel SHA-256:
+`61f9b98de6a2303f7ec21e1a547703ced6c9b232716a38df6686a5a6a7108a6a`.
+It has 75 entries and its Broker app/snapshot bytes match the engineering
+checkpoint; only `synai-web`, `synai-client`, `synai-broker` console scripts.
+The earlier wheel predates the final worker repairs and is not the final source
+artifact. Neither wheel is a production deployment approval.
+
+An initial installed-wheel smoke incorrectly assumed `synai-web --help` was a
+parser-only operation. That entrypoint does not parse argv and the child
+attempted default startup, exited 3, and was reaped. Its captured stderr was not
+printed/retained; no root cause or successful readiness is inferred. The probe
+is not accepted and default startup was not retried. Subsequent smoke must use
+explicit owned fixture configuration, never default production configuration.
+
+The corrected **explicitly owned installed-wheel smoke passed**, exit 0 in
+2.474s:
+
+```sh
+time .venv/bin/python -I -B /tmp/synai-phase13-installed-wheel-smoke.py \
+  /tmp/synai-phase13-wheel-final/synai-0.3.0-py3-none-any.whl
+```
+
+It used a local `--no-index --no-deps --no-compile --target` installation and
+isolated imports; installed Web/Broker/snapshot files matched the wheel bytes.
+Client parser help exited 0 without changing the preexisting owned HOME
+inventory. Neither Web nor Broker has a parser-help path, so their mains were
+not invoked by this corrected probe. The Web **app-factory fixture** used
+explicit owned data/auth/config, an injected unavailable provider, no inference
+or Broker control and loopback port 50401. Health/readiness/login returned 200;
+authenticated status, CSRF token and HttpOnly cookie were verified with
+credentials redacted. Exact owned child PID 29 was terminated and joined;
+logged graceful lifespan shutdown plus Uvicorn's SIGTERM re-raise explains exit
+-15. This is ordinary owned-child fixture evidence, not blocked-kernel
+completion, production CLI launch or Broker isolation acceptance.
+
+Two earlier corrected-harness failures are retained: an erroneous empty-HOME
+assumption and an erroneous zero-exit-after-SIGTERM assumption. They are not
+accepted runs. Owned install/data/home were removed after confirmed join.
+Successful and failed smoke logs plus the runnable helper are copied into
+session evidence; original scratch artifacts can be cleaned without losing
+those records.
+
+Retained evidence is under
+`/home/luser/.copilot/session-state/4e39da9b-bf1f-4e6c-b9f6-1ed5d06e54e1/files/phase13/`.
+It includes complete-discovery/focused/failed-attempt logs, Rust output, final
+wheel, installed-wheel smoke logs/helper and browser `.last-run.json` status records. Browser console diagnostics
+remain in the agent's tool output, not separate retained stdout files; status
+records alone do not prove diagnostic cleanliness. The Campaign 1 raw-evidence
+gap remains wholly separate and unresolved.
+
+The goal is **partially achieved, not Phase 13 complete**. Mandatory missing
+implementation, current-native validation, independent qualification and all
+VM/kernel/runtime gates remain as listed above and in the original 13-row
+matrix. No approval or successful production execution was manufactured.
