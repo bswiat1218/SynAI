@@ -1,7 +1,12 @@
 /* A separate test-only extension invokes the VFS ABI in the loading engine. */
+#define _POSIX_C_SOURCE 200809L
+#define _FILE_OFFSET_BITS 64
 #include <sqlite3ext.h>
 static SQLITE_EXTENSION_INIT1
 #include <string.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
 
 #define REQUIRE(condition) do { \
     if (!(condition)) { failure = #condition; goto cleanup; } \
@@ -9,7 +14,6 @@ static SQLITE_EXTENSION_INIT1
 
 static void probe(sqlite3_context *context, int argc, sqlite3_value **argv) {
     (void)argc;
-    (void)argv;
     const char *failure = NULL;
     sqlite3_vfs *vfs = sqlite3_vfs_find("dirfd_prototype");
     sqlite3_file *first = NULL, *second = NULL;
@@ -19,6 +23,9 @@ static void probe(sqlite3_context *context, int argc, sqlite3_value **argv) {
     unsigned char buffer[16];
     char pathname[8];
     void volatile *map1 = NULL, *map2 = NULL, *other_region = NULL;
+    struct stat shm;
+    sqlite3_int64 root = sqlite3_value_int64(argv[0]);
+    REQUIRE(sqlite3_value_type(argv[0]) == SQLITE_INTEGER && root >= 0 && root <= INT_MAX);
     REQUIRE(vfs != NULL);
     first = sqlite3_malloc(vfs->szOsFile);
     second = sqlite3_malloc(vfs->szOsFile);
@@ -74,12 +81,16 @@ static void probe(sqlite3_context *context, int argc, sqlite3_value **argv) {
     REQUIRE(map1 == NULL);
     REQUIRE(first->pMethods->xShmMap(first, 0, 32768, 1, &map1) == SQLITE_OK);
     REQUIRE(map1 != NULL);
+    REQUIRE(fstatat((int)root, "native.db-shm", &shm, AT_SYMLINK_NOFOLLOW) == 0);
+    REQUIRE(shm.st_size == 32768 && shm.st_blocks * 512 >= shm.st_size);
     ((volatile unsigned char *)map1)[1000] = 73;
     first->pMethods->xShmBarrier(first);
     REQUIRE(second->pMethods->xShmMap(second, 0, 32768, 0, &map2) == SQLITE_OK);
     REQUIRE(map2 != NULL && ((volatile unsigned char *)map2)[1000] == 73);
     REQUIRE(second->pMethods->xShmMap(second, 1, 32768, 1, &other_region) == SQLITE_OK);
     REQUIRE(other_region != NULL);
+    REQUIRE(fstatat((int)root, "native.db-shm", &shm, AT_SYMLINK_NOFOLLOW) == 0);
+    REQUIRE(shm.st_size == 65536 && shm.st_blocks * 512 >= shm.st_size);
     ((volatile unsigned char *)other_region)[123] = 19;
     REQUIRE(first->pMethods->xShmMap(first, 1, 32768, 0, &other_region) == SQLITE_OK);
     REQUIRE(((volatile unsigned char *)other_region)[123] == 19);
@@ -163,7 +174,7 @@ cleanup:
 int sqlite3_testprobe_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
     SQLITE_EXTENSION_INIT2(api);
     (void)error;
-    return sqlite3_create_function(db, "dirfd_vfs_native_probe", 0,
+    return sqlite3_create_function(db, "dirfd_vfs_native_probe", 1,
                                     SQLITE_UTF8 | SQLITE_DIRECTONLY,
                                     NULL, probe, NULL, NULL);
 }

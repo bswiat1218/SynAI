@@ -94,10 +94,14 @@ class DirfdTests(unittest.TestCase):
             loader.enable_load_extension(True)
             loader.load_extension(str(HERE / "test_probe.so"))
             loader.enable_load_extension(False)
-            self.assertEqual(
-                loader.execute("select dirfd_vfs_native_probe()").fetchone(),
-                ("rollback and WAL/SHM ABI OK",),
-            )
+            fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                self.assertEqual(
+                    loader.execute("select dirfd_vfs_native_probe(?)", (fd,)).fetchone(),
+                    ("rollback and WAL/SHM ABI OK",),
+                )
+            finally:
+                os.close(fd)
         self.assertEqual(descriptor_count(), before)
         self.assertFalse((self.root / "native.db").exists())
         self.assertFalse((self.root / "unsupported").exists())
@@ -204,6 +208,62 @@ os._exit(0)
             self.assertEqual(db.execute("pragma integrity_check").fetchone(), ("ok",))
         self.assertFalse(journal.exists())
 
+    def test_write_io_failure_preserves_committed_data_after_rollback_and_process_crash(self):
+        script = """
+import os, resource, signal, sqlite3, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from test_dirfd_vfs import load, connect, descriptor_count
+root, name, mode, crash = Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5] == "crash"
+loader = load(root)
+loader.close()
+before = descriptor_count()
+db = connect(name)
+assert db.execute("pragma journal_mode=" + mode).fetchone() == (mode,)
+db.execute("pragma synchronous=full")
+db.execute("pragma wal_autocheckpoint=0")
+db.execute("pragma cache_size=4")
+db.execute("create table t(x blob)")
+db.execute("insert into t values(?)", (b"committed",))
+db.execute("begin immediate")
+old_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+limit = max(p.stat().st_size for p in root.glob(name + "*")) + 8192
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (limit, old_limit[1]))
+try:
+    db.execute("update t set x=?", (b"uncommitted" * 100000,))
+    db.execute("commit")
+except sqlite3.OperationalError as error:
+    assert error.sqlite_errorcode == sqlite3.SQLITE_IOERR_WRITE, (
+        error.sqlite_errorcode, str(error)
+    )
+else:
+    raise AssertionError("bounded pwrite did not report SQLITE_IOERR_WRITE")
+assert all(p.stat().st_size <= limit for p in root.glob(name + "*"))
+if crash:
+    os._exit(0)
+resource.setrlimit(resource.RLIMIT_FSIZE, old_limit)
+if db.in_transaction:
+    db.rollback()
+db.close()
+assert descriptor_count() == before, "I/O failure leaked file descriptors"
+db = connect(name)
+assert db.execute("select x from t").fetchall() == [(b"committed",)]
+assert db.execute("pragma integrity_check").fetchone() == ("ok",)
+db.close()
+"""
+        for mode in ("delete", "wal"):
+            for outcome in ("rollback", "crash"):
+                name = f"io-failure-{mode}-{outcome}.db"
+                with self.subTest(mode=mode, outcome=outcome):
+                    subprocess.run(
+                        [sys.executable, "-c", script, str(HERE), str(self.root), name, mode, outcome],
+                        check=True, timeout=20,
+                    )
+                    with self.db(name) as db:
+                        self.assertEqual(db.execute("select x from t").fetchall(), [(b"committed",)])
+                        self.assertEqual(db.execute("pragma integrity_check").fetchone(), ("ok",))
+
     def test_wal_two_connections_and_all_checkpoints(self):
         name = "wal.db"
         before = descriptor_count()
@@ -212,6 +272,8 @@ os._exit(0)
             writer.execute("pragma wal_autocheckpoint=0")
             writer.execute("pragma synchronous=full")
             writer.execute("create table t(x)")
+            shm = (self.root / f"{name}-shm").stat()
+            self.assertGreaterEqual(shm.st_blocks * 512, shm.st_size)
             writer.execute("insert into t values(1)")
             reader.execute("begin")
             self.assertEqual(reader.execute("select * from t").fetchall(), [(1,)])

@@ -117,7 +117,7 @@ class BrokerCliLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(watchdog.get_loop(), serving.get_loop())
                 self.service.quota_manager.verify_startup = Mock(return_value=(True, ()))
                 await self.wait_for(lambda: self.service.quota_manager.verify_startup.call_count >= 2)
-                async with httpx.AsyncClient() as client:
+                async with httpx.AsyncClient(trust_env=False) as client:
                     response = await client.get(f"http://127.0.0.1:{port}/health")
                 self.assertEqual(response.status_code, 426)
                 self.service.quota_manager.verify_startup.return_value = (False, ("inspector_unavailable",))

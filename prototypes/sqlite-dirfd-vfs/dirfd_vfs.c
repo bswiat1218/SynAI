@@ -43,6 +43,7 @@ typedef struct DirFile {
     int type;
     int readonly;
     int shm_fd;
+    int shm_error;
     int wal_known;
     dev_t wal_dev;
     ino_t wal_ino;
@@ -478,6 +479,8 @@ static int file_shm_map(sqlite3_file *file, int region, int size, int extend,
     if (region < 0 || region >= SHM_REGIONS || size != SHM_REGION_SIZE ||
         page <= 0 || SHM_REGION_SIZE % page != 0 || (extend != 0 && extend != 1))
         return SQLITE_IOERR_SHMMAP;
+    if (f->shm_error)
+        return f->shm_error;
     int rc = open_shm_file(f);
     if (rc != SQLITE_OK)
         return rc;
@@ -490,6 +493,7 @@ static int file_shm_map(sqlite3_file *file, int region, int size, int extend,
     if (rc != SQLITE_OK)
         return rc == SQLITE_BUSY ? rc : SQLITE_IOERR_SHMLOCK;
     struct stat st;
+    void *mapped = NULL;
     off_t needed = (off_t)(region + 1) * size;
     if (fstat(f->shm_fd, &st) < 0) {
         rc = SQLITE_IOERR_SHMSIZE;
@@ -506,19 +510,32 @@ static int file_shm_map(sqlite3_file *file, int region, int size, int extend,
             rc = SQLITE_IOERR_SHMSIZE;
     }
     if (rc == SQLITE_OK) {
-        void *mapped = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED,
-                            f->shm_fd, (off_t)region * size);
-        if (mapped == MAP_FAILED) {
-            rc = SQLITE_IOERR_SHMMAP;
+        /* Logical growth alone can SIGBUS on mapped writes under quota pressure. */
+        int allocated;
+        do {
+            allocated = fallocate(f->shm_fd, 0, (off_t)region * size, size);
+        } while (allocated < 0 && errno == EINTR);
+        if (allocated < 0) {
+            rc = SQLITE_IOERR_SHMSIZE;
         } else {
-            f->regions[region] = mapped;
-            *out = mapped;
+            mapped = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                          f->shm_fd, (off_t)region * size);
+            if (mapped == MAP_FAILED) {
+                mapped = NULL;
+                rc = SQLITE_IOERR_SHMMAP;
+            }
         }
     }
 release:
     if (fd_lock(f->shm_fd, F_UNLCK, SHM_GROW, 1) != SQLITE_OK) {
-        *out = NULL;
-        return SQLITE_IOERR_SHMLOCK;
+        f->shm_error = SQLITE_IOERR_SHMLOCK;
+        if (mapped && munmap(mapped, (size_t)size) < 0)
+            f->regions[region] = mapped;
+        return f->shm_error;
+    }
+    if (mapped) {
+        f->regions[region] = mapped;
+        *out = mapped;
     }
     return rc;
 }
@@ -534,6 +551,8 @@ static int file_shm_lock(sqlite3_file *file, int offset, int count, int flags) {
         return SQLITE_IOERR_SHMLOCK;
     if (f->shm_fd < 0)
         return SQLITE_IOERR_SHMLOCK;
+    if ((flags & SQLITE_SHM_LOCK) && f->shm_error)
+        return f->shm_error;
     /* Unlock remains available on errors so a failed transaction releases authority. */
     if ((flags & SQLITE_SHM_LOCK) &&
         (!same_file(f->fd, f->name) || !same_file(f->shm_fd, f->shm_name)))

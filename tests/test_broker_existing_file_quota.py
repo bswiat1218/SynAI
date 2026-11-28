@@ -221,7 +221,8 @@ class ExistingFileQuotaTests(unittest.TestCase):
 
     def test_existing_and_new_workspace_files_use_same_file_authority(self):
         path = self.file("workspace")
-        with self.authority() as directory:
+        # Retain the old inode so the per-inode fixture cannot misclassify its reuse.
+        with path.open("rb"), self.authority() as directory:
             execute_file_operation(directory, "write_file", {
                 "path": path.name, "content": "new",
                 "expected_sha256": hashlib.sha256(b"historical").hexdigest(),

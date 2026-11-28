@@ -322,3 +322,149 @@ recorded full ASan/UBSan run passed the same 19 tests.
 Files: `dirfd_vfs.c`, `test_probe.c`, `test_dirfd_vfs.py`, `Makefile`, `.gitignore`,
 and this `README.md`. Generated `.so` files/bytecode are ignored; `make clean`
 removes them.
+
+## 2026-11-28 Class A repair checkpoint
+
+Newly executed against the retained October 14 extension: the original 19 tests
+and one new write-failure test passed (20 tests). The new test restricts only an
+owned disposable child with `RLIMIT_FSIZE`, observes `SQLITE_IOERR_WRITE`, and
+checks committed-data integrity after both rollback and abrupt process exit in
+DELETE and WAL modes. This is actual `pwrite` failure/process-crash evidence,
+not ENOSPC/EDQUOT enforcement or power-loss acceptance.
+
+Fresh separate source review identified a second SIGBUS risk independent of
+hostile truncation: `ftruncate` establishes logical SHM size but does not
+guarantee backing allocation. The current source now allocates each region with
+Linux `fallocate` under the existing growth lock before returning a mapping.
+Allocation errors return `SQLITE_IOERR_SHMSIZE` without a pointer. An unresolved
+growth unlock latches `SQLITE_IOERR_SHMLOCK`; tentative mappings are not published
+and later map/lock acquisition cannot reinterpret that failure as success.
+Unlock/unmap/close remain available for resource release.
+
+The native probe now receives a borrowed test-root descriptor and checks
+allocated blocks **before the first mapped write**, at one and two regions.
+The registered probe arity changed from zero to one. Both extensions must be
+rebuilt together; an old `test_probe.so` is not compatible with the new test.
+
+**Changed C is IMPLEMENTED_UNTESTED, not accepted.** The current command sandbox
+does not expose `/usr/include`, including `errno.h` and `sqlite3ext.h`. An actual
+forced `make` rebuild failed; no alternate-path or unsandboxed workaround was
+attempted. Current-source compilation, the changed native probe, ASan/UBSan,
+GCC analyzer, and allocation/unlock/fsync fault injection remain blocked.
+The retained `dirfd_vfs.so` SHA-256 is
+`d7f4d4c9db5b06082551cdfceba7f62c9cdcf74c1d8974661dc6240f313922c5`.
+Its test passes do not validate these source repairs. Deterministic CI now
+includes forced builds and sanitizer/analyzer checks, but was not executed in
+this session.
+
+Same-UID namespace mutation and mapped-SHM truncation remain HIGH production
+blockers. `fallocate` does not solve identity separation, complete owner IPC,
+quota enforcement, or crash/power-loss acceptance. No production adapter was
+activated. See [the consolidated run report](../../docs/development/phase-13-verification.md)
+and [the original acceptance matrix](../../docs/security/phase-13f-a5-acceptance.md).
+
+## Protected-owner feasibility assessment (offline, 2026-11-27)
+
+**Owner implementation/production activation remains NO-GO pending the
+policy/storage identity split and complete owner-boundary design. No owner
+module, IPC endpoint, activation path, production adapter, second ledger or
+schema change was added.** This assessment does not establish that a compatible
+bounded owner transport is impossible.
+
+`test_owner.py` exercises existing domain methods with an in-memory SQLite
+fixture. Following focused reviewer correction, the fixture uses the exact
+current production DDL for all six tables and indexes, with foreign keys
+enabled and ownership/reference checks. It overrides `connect()` and omits
+filesystem provisioning, migrations, recovery, seals and durability checks.
+Its single slot has valid `QuotaSlot` metadata; the configuration is not a
+validated deployment. It is **not** an owner implementation, isolation or
+storage/durability-compatibility proof. The corrected evidence is:
+
+* Direct Registry-domain calls accept opaque `result_json` (including non-JSON
+  strings) and container evidence larger than 2 MiB. There is no separate
+  method-level string cap on these fields; SQLite limits and the production
+  registry's 512 MiB storage ceiling still apply. The tests demonstrate API
+  admission, **not** that the current BrokerService generates oversized values.
+  `complete_operation()` returns `None`; its subsequent history query returns
+  the stored value intact. This is not an oversized mutation-response proof.
+* A Registry-level lifecycle model accumulates **513 removed container/task
+  records through sequential reuse of one configured slot**, with
+  `max_active_tasks=1`. Real Registry authorization/signature, transition,
+  reservation, removal, pending-release and release methods are used; simulated
+  cleanup evidence does not establish actual runtime termination. Ownership
+  and foreign-key checks pass throughout, and the in-memory DB remains below
+  the production size ceiling. `container_records()` returns the complete
+  historical collection without a paging argument or SQL limit. Historical
+  growth is distinct from the bounded concurrently assigned inventory; it is
+  not a claim of infinite growth despite the storage ceiling.
+* Fixed inventory responses are **not unbounded merely because they lack
+  pagination**. Valid configuration permits at most four quota slots; the
+  required six non-task storage roles plus task-slot roles are fixed by policy.
+  Slot configurations, pending releases and the assigned-task set selected by
+  `quarantine_all_for_storage_loss()` must retain those reachable bounds.
+  The earlier 60,000-assigned-slot fixture violated valid configuration and
+  has been removed; its oversized quarantine-response claim is withdrawn.
+* The 2 MiB comparison is the existing Broker **request** ceiling
+  (`MAX_REQUEST_BYTES`), not an approved owner-response limit. Historical
+  collection growth and opaque-value admission require a complete transport
+  and resource-budget design; they do not independently prove infeasibility.
+* Existing `_verify_sidecar()` requires `config.service_uid/service_gid`, while
+  `_identity()` checks the effective filesystem owner. Simply assigning a
+  distinct storage-owner UID fails the existing sidecar check; changing the
+  policy's service UID also changes `_policy_digest()` and invalidates the
+  existing seal. A modeled distinct-owner check produces
+  `registry_identity_mismatch` (503). No identity was provisioned or changed.
+* Production `connect()` still opens the `/proc/self/fd/...` pathname using
+  ordinary SQLite. There is no injectable, owner-local pinned-engine
+  connection factory preserving that entire persistence boundary.
+
+Before implementation can claim complete compatibility, resolve the bounded
+result/evidence and historical collection contract, preserving fixed inventory
+bounds: specify either compatible bounded streaming/reassembly with finite
+aggregate/time/memory budgets, or an explicitly
+approved API change with pagination and hard value/row limits. Also specify
+how owner filesystem identity is separated from the existing Broker policy
+identity without silently changing historical seal/adoption authority. These
+are prerequisites for the complete owner boundary, not reasons to expose an
+arbitrary-SQL endpoint, truncate responses, copy only some Registry operations,
+or cap replies after committing and declare compatibility.
+
+Newly executed command from repository root:
+
+```sh
+TMPDIR=/home/luser/synai PYTHONDONTWRITEBYTECODE=1 \
+  .venv/bin/python -B -m unittest discover \
+  -s prototypes/sqlite-dirfd-vfs -p test_owner.py -v
+```
+
+The earlier **10-test** results included the now-withdrawn unreachable fixture
+and are superseded by the corrected focused rerun: **8 tests passed in
+1.004 s**; `git diff --check` also passed. The required `.venv` interpreter is
+CPython **3.14.4**, SQLite **3.46.1**, and exposes both extension-loading methods.
+A disposable child genuinely loads the **existing ignored `dirfd_vfs.so`**,
+hands off a borrowed dirfd, closes its loading connection, then performs a
+WAL transaction and integrity check through the named VFS in the same engine.
+This proves the available loading prerequisite, not full Registry/VFS
+compatibility or a fresh C build. No C source, Makefile, parent-owned
+`test_dirfd_vfs.py`, service, quota syscall, installation, privilege, identity
+or existing file mode was changed.
+
+The existing loaded extension's SHA-256 at revalidation was
+`d7f4d4c9db5b06082551cdfceba7f62c9cdcf74c1d8974661dc6240f313922c5`.
+
+Unimplemented gates: complete owner-domain API and strict bounded framing;
+peer-credential authentication before framing; serialized owner
+transactions/durable acknowledgments; independently reviewed error/row
+compatibility; protected socket custody; separate non-login owner identity and
+Broker/task write denial; owner restart, quota/filesystem and physical durability
+qualification. No production/shared-UID activation exists. Same-UID loading and
+hypothetical UID models are not isolation evidence.
+
+Final behavioral prerequisite rerun: **7 tests passed in 1.044 s**, after
+removing a source-string assertion that did not test behavior and deriving the
+child fixture temp base from the repository location. The earlier 8-test result
+is retained above, not overwritten. Separate focused source reviews are recorded
+in the consolidated report; neither independent-model identity nor live
+isolation/durability acceptance was established. Repeated native cleanup failure
+still needs fault injection: reachable `xShmUnmap`/`xClose` does not establish
+successful physical release when `munmap` itself keeps failing.

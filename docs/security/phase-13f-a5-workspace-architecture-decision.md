@@ -7,6 +7,16 @@ quota syscalls or changes, VM provisioning, container execution, service
 installation, production readiness changes, or client patch application.
 Execution refusals remain unchanged.
 
+Historical authorization above is not rewritten by the 2026-11-28 continuation.
+The current Phase 13 prompt separately authorizes Class A implementation and
+tests, but supplies no validated VM approval. New importer repairs place input
+immutability and metadata sync before final workspace rename; final sync or
+lease/result ambiguity keeps the existing ledger uncertain/quarantined.
+Publication in private Broker storage is not durable readiness. Owned workers
+retain descriptors until physical completion, and no copied workspace or test
+result authorizes Podman start. Current evidence and remaining review/native
+gates are in [the consolidated report](../development/phase-13-verification.md).
+
 This design extends the existing Phase 13F-A.5 architecture and 13-row
 [acceptance matrix](phase-13f-a5-acceptance.md). It does not create a second
 task ledger or alter the existing registry schema.

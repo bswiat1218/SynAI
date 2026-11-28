@@ -183,6 +183,9 @@ class ClientStateAndWorkspaceTests(unittest.TestCase):
 
 class ClientAgentNetworkIntegrationTests(unittest.TestCase):
     def test_pair_connect_preview_deny_upload_restart_and_revoke(self) -> None:
+        self.enterContext(patch.dict(os.environ, {
+            "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
+        }))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             with socket.socket() as listener:
@@ -193,7 +196,7 @@ class ClientAgentNetworkIntegrationTests(unittest.TestCase):
             core.start()
             self.addCleanup(lambda: core.stop() if core.thread.is_alive() else None)
 
-            admin = httpx.Client(base_url=base_url, timeout=5, follow_redirects=False)
+            admin = httpx.Client(base_url=base_url, timeout=5, follow_redirects=False, trust_env=False)
             self.addCleanup(admin.close)
             login = admin.post(
                 "/api/v1/auth/login",

@@ -939,13 +939,6 @@ class BrokerService:
                         self._invalidate_storage_readiness("storage_assurance_lost")
                 if not storage_ready:
                     await self._handle_storage_assurance_loss(storage_reasons)
-                    operation.cancel()
-                    try:
-                        await operation
-                    except (
-                        asyncio.CancelledError, BrokerError, OSError, TimeoutError,
-                    ):
-                        pass
                     raise BrokerError(
                         "storage_inspection_unavailable",
                         "Storage assurance was lost during task execution.",
@@ -962,35 +955,107 @@ class BrokerService:
                 else:
                     reason = None
                 if valid is not True:
-                    try:
-                        await self.runtime.terminate_owned(claim.task_id)
-                    except BrokerError:
-                        self.registry.mark_container(claim.task_id, "quarantined")
-                    operation.cancel()
-                    try:
-                        await operation
-                    except (asyncio.CancelledError, BrokerError):
-                        pass
                     if reason is not None:
                         raise BrokerError("lease_authority_unavailable", "Core lease authority was lost during task execution.", 503) from reason
                     raise BrokerError("stale_fence", "Task authorization was revoked during execution.", 409)
-        except asyncio.CancelledError:
-            if not operation.done():
-                try:
-                    await self.runtime.terminate_owned(claim.task_id)
-                except BrokerError:
-                    self.registry.mark_container(claim.task_id, "quarantined")
+        except BaseException as error:
+            def bounded_identifier(value: str) -> str:
+                return "".join(
+                    character if character.isascii() and (character.isalnum() or character == "_")
+                    else "_" for character in value[:64]
+                )
+
+            def note_failure(kind: str, failure: BaseException) -> None:
+                code = failure.code if isinstance(failure, BrokerError) else "unavailable"
+                error.add_note(
+                    f"{kind}: type={bounded_identifier(type(failure).__name__)}; "
+                    f"code={bounded_identifier(code)}",
+                )
+
+            async def stop_and_join() -> None:
+                # Revoke the exact operation before any cleanup await. In
+                # particular, a pending retrieval must not later start staging.
+                pending = not operation.done()
                 operation.cancel()
                 try:
-                    await operation
-                except (asyncio.CancelledError, BrokerError):
-                    pass
+                    if pending and claim.tool_kind != "prepare":
+                        try:
+                            await self.runtime.terminate_owned(claim.task_id)
+                        except BrokerError as containment_error:
+                            note_failure("operation_containment", containment_error)
+                            self.registry.mark_container(claim.task_id, "quarantined")
+                finally:
+                    # Containment errors cannot abandon an owned operation or
+                    # its physical AuthorityWorkers job.
+                    if not operation.done():
+                        await asyncio.wait({operation})
+                    if not operation.cancelled():
+                        joined_error = operation.exception()
+                        if joined_error is not None and joined_error is not error:
+                            note_failure("operation_join", joined_error)
+
+            cleanup = asyncio.create_task(stop_and_join())
+            join_cancelled = False
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    # Repeated caller cancellation cannot abandon the join;
+                    # retain one bounded note rather than one per cancellation.
+                    if not join_cancelled:
+                        note_failure("operation_join_interrupted", asyncio.CancelledError())
+                        join_cancelled = True
+                except BaseException:
+                    # The completed cleanup exception is recorded below.
+                    break
+            cleanup_error = asyncio.CancelledError() if cleanup.cancelled() else cleanup.exception()
+            if cleanup_error is not None:
+                note_failure("operation_cleanup", cleanup_error)
+                previous_diagnostic = self.last_diagnostic_failure
+                try:
+                    self._invalidate_storage_readiness("operation_cleanup_unresolved")
+                    self._diagnostic_error("Monitored operation containment remained unresolved")
+                except Exception as diagnostic_error:
+                    note_failure("cleanup_diagnostic", diagnostic_error)
+                else:
+                    if self.last_diagnostic_failure is not previous_diagnostic:
+                        # _diagnostic_error already surfaced a logger failure
+                        # in readiness; attach only its bounded type/code here.
+                        diagnostic_type = self.last_diagnostic_failure["error_type"]
+                        error.add_note(
+                            f"cleanup_diagnostic: type={bounded_identifier(str(diagnostic_type))}; "
+                            "code=diagnostic_emission_failed",
+                        )
             raise
 
     def _finish_incomplete_preparation(self, task_id: str, state: Literal["failed", "uncertain"]) -> None:
-        task = self.registry.task(task_id)
-        if task["state"] == "preparing":
-            self.registry.transition(task_id, state)
+        # One transaction in the existing ledger: a failed result publication
+        # cannot leave ready+allocated authority. Guard states so a concurrent
+        # lifecycle transition is not rolled back to preparation.
+        now = int(time.time())
+        with self.registry.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                task = connection.execute(
+                    "SELECT state FROM broker_tasks WHERE task_id = ?", (task_id,),
+                ).fetchone()
+                if task is None:
+                    raise BrokerError("task_not_found", "Task identity was not found.", 404)
+                connection.execute(
+                    "UPDATE broker_tasks SET state = ?, updated_at = ? "
+                    "WHERE task_id = ? AND state IN ('preparing', 'ready')",
+                    (state, now, task_id),
+                )
+                if task["state"] != "removed":
+                    connection.execute(
+                        "UPDATE broker_slots SET state = 'quarantined', updated_at = ? "
+                        "WHERE task_id = ? AND state != 'free'",
+                        (now, task_id),
+                    )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
 
     async def _execute(
         self,
@@ -1044,18 +1109,40 @@ class BrokerService:
             )
             provenance = SnapshotProvenance.from_claim(claim)
             mark_side_effect()
-            try:
+            def stage() -> None:
+                # The worker owns the directory for its entire physical lifetime;
+                # cancellation must join it before closing staging descriptors.
                 with self.quota_manager.create_task_root(claim.task_id) as task_root:
                     stage_snapshot(
                         task_root, manifest, files, provenance,
                         deadline=import_deadline,
                     )
+
+            try:
+                await self.authority_workers.run(stage)
             except OSError as exc:
                 raise BrokerError(
                     "snapshot_import_failed",
                     "Authenticated snapshot staging did not complete.",
                     507 if exc.errno == 28 else 503,
                 ) from exc
+            if time.monotonic() >= import_deadline:
+                raise BrokerError("snapshot_deadline", "Snapshot staging exceeded its deadline.", 503)
+            if self.lease_validator is None:
+                raise BrokerError("lease_authority_unavailable", "Current task lease authority is unavailable.", 503)
+            try:
+                current_lease = await asyncio.wait_for(
+                    self.lease_validator(claim, signature),
+                    timeout=min(3, max(0.001, import_deadline - time.monotonic())),
+                )
+            except (OSError, TimeoutError) as exc:
+                raise BrokerError(
+                    "lease_authority_unavailable", "Core lease authority was lost during preparation.", 503,
+                ) from exc
+            if current_lease is not True:
+                raise BrokerError("stale_fence", "Task authority was revoked during preparation.", 409)
+            if time.monotonic() >= import_deadline:
+                raise BrokerError("snapshot_deadline", "Snapshot preparation exceeded its deadline.", 503)
             self.registry.transition(claim.task_id, "ready")
             return {
                 "state": "ready", "snapshot_id": claim.snapshot_id,

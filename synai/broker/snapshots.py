@@ -91,6 +91,23 @@ def validate_relative_path(value: object) -> str:
     return value
 
 
+def _register_tree_path(
+    path: str,
+    is_directory: bool,
+    paths: dict[str, tuple[str, bool]],
+    error_code: str,
+) -> None:
+    parts = path.split("/")
+    for index in range(1, len(parts) + 1):
+        current = "/".join(parts[:index])
+        directory = index < len(parts) or is_directory
+        normalized = current.casefold()
+        previous = paths.get(normalized)
+        if previous is not None and (previous != (current, directory) or not directory):
+            raise BrokerError(error_code, "Tree paths collide or a file is used as a directory.", 422)
+        paths[normalized] = (current, directory)
+
+
 def validate_snapshot(
     manifest: object,
     expected_snapshot: str,
@@ -115,7 +132,7 @@ def validate_snapshot(
     entries = manifest["files"]
     if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_FILES or not isinstance(files, dict) or len(files) != len(entries):
         raise BrokerError("snapshot_manifest_invalid", "Snapshot file list is outside its bounds.", 422)
-    normalized: set[str] = set()
+    tree_paths: dict[str, tuple[str, bool]] = {}
     total = 0
     declared: set[str] = set()
     directory_names: set[str] = set()
@@ -125,16 +142,11 @@ def validate_snapshot(
         if not isinstance(entry, dict) or set(entry) != {"path", "file_type", "size_bytes", "sha256"}:
             raise BrokerError("snapshot_manifest_invalid", "Snapshot file entry is invalid.", 422)
         path = validate_relative_path(entry["path"])
-        normalized_path = unicodedata.normalize("NFC", path).casefold()
-        if normalized_path in normalized or path in declared:
-            raise BrokerError("snapshot_path_collision", "Snapshot paths collide.", 422)
-        normalized.add(normalized_path)
+        _register_tree_path(path, False, tree_paths, "snapshot_path_collision")
         declared.add(path)
         parts = PurePosixPath(path).parts
         for index in range(1, len(parts)):
             parent = "/".join(parts[:index])
-            if parent in declared:
-                raise BrokerError("snapshot_path_collision", "A file path is also used as a directory.", 422)
             directory_names.add(parent)
         size = entry["size_bytes"]
         digest = entry["sha256"]
@@ -156,9 +168,6 @@ def validate_snapshot(
         raise BrokerError("snapshot_size_invalid", "Snapshot total size or file set is inconsistent.", 422)
     if len(directory_names) > MAX_DIRECTORIES or 1 + len(entries) + len(directory_names) > MAX_IMPORT_INODES:
         raise BrokerError("snapshot_inode_limit", "Snapshot tree exceeds its inode bound.", 413)
-    for path in declared:
-        if any(path.startswith(other + "/") for other in declared if other != path):
-            raise BrokerError("snapshot_path_collision", "A file path conflicts with a descendant.", 422)
     return manifest
 
 
@@ -222,14 +231,21 @@ def stage_snapshot(
                     raise BrokerError("snapshot_storage_limit", "Task staging allocated blocks exceed their hard bound.", 413)
                 os.fsync(staging.fd)
             # Keep workspace publication last. Until it exists the task cannot become ready.
-            for name in ("snapshot", "manifest.json", "provenance.json"):
-                os.rename(name, name, src_dir_fd=staging.fd, dst_dir_fd=root.fd)
-            os.rename("workspace", "workspace", src_dir_fd=staging.fd, dst_dir_fd=root.fd)
+            _check_import_deadline(deadline)
+            os.rename("snapshot", "snapshot", src_dir_fd=staging.fd, dst_dir_fd=root.fd)
             with root.child_directory("snapshot") as source:
-                _make_immutable(source)
+                _make_immutable(source, deadline)
+            for name in ("manifest.json", "provenance.json"):
+                os.rename(name, name, src_dir_fd=staging.fd, dst_dir_fd=root.fd)
+            os.fsync(staging.fd)
+            os.fsync(root.fd)
+            _check_import_deadline(deadline)
+            os.rename("workspace", "workspace", src_dir_fd=staging.fd, dst_dir_fd=root.fd)
+            os.fsync(staging.fd)
             os.fsync(root.fd)
             os.rmdir(staging_name, dir_fd=root.fd)
             os.fsync(root.fd)
+            _check_import_deadline(deadline)
         return root.path / "workspace"
 
 
@@ -283,12 +299,18 @@ def _stage_file(
         _stage_file(child, "/".join(parts[1:]), data, mode, state, deadline)
 
 
-def _make_immutable(directory: Directory) -> None:
+def _check_import_deadline(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise BrokerError("snapshot_deadline", "Snapshot import exceeded its deadline.", 503)
+
+
+def _make_immutable(directory: Directory, deadline: float) -> None:
+    _check_import_deadline(deadline)
     for name in os.listdir(directory.fd):
         info = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
         if stat.S_ISDIR(info.st_mode):
             with directory.child_directory(name) as child:
-                _make_immutable(child)
+                _make_immutable(child, deadline)
         elif not stat.S_ISREG(info.st_mode):
             raise BrokerError("snapshot_file_invalid", "Snapshot entry changed during staging.", 409)
     directory.revalidate()
@@ -343,9 +365,13 @@ def _walk_verified(
     prefix: str = "",
     *,
     state: dict[str, int] | None = None,
+    tree_paths: dict[str, tuple[str, bool]] | None = None,
+    collision_code: str = "snapshot_path_collision",
 ) -> Iterator[tuple[str, bytes, os.stat_result]]:
     if state is None:
         state = {"directories": 0, "files": 0, "allocated_bytes": 0}
+    if tree_paths is None:
+        tree_paths = {}
     if time.monotonic() > deadline:
         raise BrokerError("snapshot_deadline", "Filesystem traversal exceeded its deadline.", 503)
     directory.revalidate()
@@ -356,6 +382,7 @@ def _walk_verified(
     for name in names:
         validate_relative_path(prefix + name)
         before = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
+        _register_tree_path(prefix + name, stat.S_ISDIR(before.st_mode), tree_paths, collision_code)
         if stat.S_ISDIR(before.st_mode):
             if (
                 before.st_uid != directory.owner_uid
@@ -367,7 +394,10 @@ def _walk_verified(
             if state["directories"] > MAX_DIRECTORIES:
                 raise BrokerError("snapshot_inode_limit", "Filesystem traversal exceeds its directory bound.", 413)
             with directory.child_directory(name) as child:
-                yield from _walk_verified(child, deadline, prefix + name + "/", state=state)
+                yield from _walk_verified(
+                    child, deadline, prefix + name + "/", state=state,
+                    tree_paths=tree_paths, collision_code=collision_code,
+                )
         elif stat.S_ISREG(before.st_mode) and before.st_nlink == 1:
             state["files"] += 1
             if state["files"] > MAX_FILES:
@@ -463,17 +493,14 @@ def changed_files(
     changes: list[dict[str, object]] = []
     total = 0
     encoded_output = 0
-    normalized_seen: set[str] = set()
     if len(before) > MAX_FILES:
         raise BrokerError("artifact_limit", "Snapshot manifest exceeds the file bound.", 413)
     with directory_access(workspace) as root:
         state = {"directories": 0, "files": 0, "allocated_bytes": 0}
-        for relative, data, info in _walk_verified(root, deadline, state=state):
+        for relative, data, info in _walk_verified(
+            root, deadline, state=state, collision_code="artifact_path_collision",
+        ):
             relative = validate_relative_path(relative)
-            normalized = unicodedata.normalize("NFC", relative).casefold()
-            if relative in seen or normalized in normalized_seen:
-                raise BrokerError("artifact_path_collision", "Task output contains duplicate paths.", 422)
-            normalized_seen.add(normalized)
             if total + len(data) > maximum or info.st_blocks * 512 > MAX_ALLOCATED_STAGING_BYTES:
                 raise BrokerError("artifact_limit", "Task artifacts exceed the configured bound.", 413)
             if len(data) > MAX_FILE_BYTES:
@@ -493,12 +520,16 @@ def changed_files(
                 if encoded_output > output_limit:
                     raise BrokerError("artifact_output_limit", "Changed-file artifacts exceed the operation output limit.", 413)
                 changes.append(entry)
+                if len(changes) > MAX_FILES:
+                    raise BrokerError("artifact_limit", "Changed-file evidence exceeds its entry bound.", 413)
     for path, entry in before.items():
         if path not in seen:
             changes.append({
                 "path": path, "preimage_sha256": entry["sha256"],
                 "postimage_sha256": None, "size_bytes": 0,
             })
+            if len(changes) > MAX_FILES:
+                raise BrokerError("artifact_limit", "Changed-file evidence exceeds its entry bound.", 413)
             encoded_output += len(canonical_json(changes[-1]))
             if encoded_output > output_limit:
                 raise BrokerError("artifact_output_limit", "Changed-file manifest exceeds the operation output limit.", 413)

@@ -340,6 +340,10 @@ class FixtureHarness:
                     raise FixtureSupervisionError(
                         "Fixture startup failed with exact child lifetime unresolved", self,
                     ) from error
+            if self.diagnostics:
+                error.add_note(
+                    "Fixture child diagnostics: " + self.diagnostics.decode("utf-8", errors="replace"),
+                )
             raise
 
     def _diagnostic_bytes(self, data: bytes):
@@ -445,6 +449,14 @@ class SupervisorLifetimeTests(unittest.TestCase):
         self.children = []
         self.real_popen = subprocess.Popen
         self.addCleanup(self.reap_children)
+
+    def test_startup_refusal_retains_bounded_child_diagnostics(self):
+        source = "import sys; sys.stderr.write('fixture refused: invalid inventory'); sys.exit(2)"
+        with patch("subprocess.Popen", side_effect=self.child_factory(source)):
+            with self.assertRaises(AssertionError) as error:
+                FixtureHarness(self.parent)
+        self.assertIn("invalid inventory", "\n".join(error.exception.__notes__))
+        self.assertEqual(self.children[0].returncode, 2)
 
     def reap_children(self):
         for child in self.children:
@@ -637,7 +649,7 @@ class SupervisorLifetimeTests(unittest.TestCase):
 )
 class RustUnixCompatibilityTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="synai-offline-inspector-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="qi-")
         self.addCleanup(self.temporary.cleanup)
         self.parent = Path(self.temporary.name)
         self.parent.chmod(0o700)

@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import socket
+import stat
 import tempfile
 import time
 import unittest
@@ -1125,6 +1126,131 @@ class SnapshotStagingTests(unittest.TestCase):
             self.assertTrue(partial.is_dir())
             self.assertTrue((partial / "provenance.json").is_file())
 
+    def test_workspace_is_published_only_after_immutable_input_and_metadata_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            task_root_path = Path(directory) / "task"
+            task_root_path.mkdir(mode=0o700)
+            real_rename = os.rename
+            events: list[str] = []
+            real_fsync = os.fsync
+
+            def record_sync(fd: int) -> None:
+                real_fsync(fd)
+                if os.fstat(fd).st_ino == task_root_path.stat().st_ino:
+                    events.append("root_sync")
+
+            def check_publication(source: str, target: str, **kwargs: int) -> None:
+                if source == "workspace":
+                    snapshot = task_root_path / "snapshot"
+                    self.assertEqual(stat.S_IMODE(snapshot.stat().st_mode), 0o500)
+                    self.assertEqual(stat.S_IMODE((snapshot / "src").stat().st_mode), 0o500)
+                    self.assertGreater(events.index("root_sync", events.index("provenance.json")), events.index("provenance.json"))
+                events.append(source)
+                real_rename(source, target, **kwargs)
+
+            with Directory(task_root_path) as task_root, patch.object(
+                snapshots_module.os, "rename", side_effect=check_publication,
+            ), patch.object(snapshots_module.os, "fsync", side_effect=record_sync):
+                stage_snapshot(task_root, self.manifest, {"src/module.py": self.content}, self.provenance)
+
+    def test_prepublication_immutability_or_parent_sync_failure_keeps_workspace_private(self) -> None:
+        for failure in ("immutability", "parent_sync"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                task_root_path = Path(directory) / "task"
+                task_root_path.mkdir(mode=0o700)
+                real_fsync = os.fsync
+
+                def fail_parent_sync(fd: int) -> None:
+                    if (
+                        os.fstat(fd).st_ino == task_root_path.stat().st_ino
+                        and (task_root_path / "provenance.json").exists()
+                        and not (task_root_path / "workspace").exists()
+                    ):
+                        raise OSError("injected publication parent sync failure")
+                    real_fsync(fd)
+
+                with Directory(task_root_path) as task_root:
+                    fault = (
+                        patch.object(snapshots_module, "_make_immutable", side_effect=OSError("immutable failure"))
+                        if failure == "immutability" else
+                        patch.object(snapshots_module.os, "fsync", side_effect=fail_parent_sync)
+                    )
+                    with fault, self.assertRaises(OSError):
+                        stage_snapshot(task_root, self.manifest, {"src/module.py": self.content}, self.provenance)
+                self.assertFalse((task_root_path / "workspace").exists())
+                self.assertTrue((task_root_path / f".importing-{self.provenance.import_operation_id}").exists())
+
+    def test_expired_finalization_never_publishes_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            task_root_path = Path(directory) / "task"
+            task_root_path.mkdir(mode=0o700)
+            real_immutable = snapshots_module._make_immutable
+            real_clock = time.monotonic
+            offset = 0
+
+            def expire_after_immutability(root: Directory, deadline: float) -> None:
+                nonlocal offset
+                real_immutable(root, deadline)
+                offset = 120
+
+            with Directory(task_root_path) as task_root, patch.object(
+                snapshots_module, "_make_immutable", side_effect=expire_after_immutability,
+            ), patch.object(snapshots_module.time, "monotonic", side_effect=lambda: real_clock() + offset):
+                with self.assertRaises(BrokerError) as error:
+                    stage_snapshot(task_root, self.manifest, {"src/module.py": self.content}, self.provenance)
+            self.assertEqual(error.exception.code, "snapshot_deadline")
+            self.assertFalse((task_root_path / "workspace").exists())
+
+    def test_combined_additions_and_deletions_respect_core_entry_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            workspace.mkdir(mode=0o700)
+            for index in range(499):
+                path = workspace / f"new-{index}.py"
+                path.write_bytes(b"")
+                os.chmod(path, 0o600)
+            changes = changed_files(workspace, self.manifest)
+            self.assertEqual(len(changes), 500)
+            self.assertEqual(sum(entry["postimage_sha256"] is None for entry in changes), 1)
+            (workspace / "one-too-many.py").write_bytes(b"")
+            os.chmod(workspace / "one-too-many.py", 0o600)
+            with self.assertRaises(BrokerError) as error:
+                changed_files(workspace, self.manifest)
+            self.assertEqual(error.exception.code, "artifact_limit")
+
+    def test_casefolded_file_ancestors_and_directory_aliases_are_rejected(self) -> None:
+        for paths in (
+            ("src", "SRC/file"), ("SRC/file", "src"),
+            ("src/a.py", "SRC/b.py"), ("SRC/b.py", "src/a.py"),
+        ):
+            with self.subTest(paths=paths):
+                files = {path: self.content for path in paths}
+                manifest = {**self.manifest, "files": [
+                    {**self.manifest["files"][0], "path": path} for path in paths
+                ], "total_bytes": len(self.content) * len(paths)}
+                with self.assertRaises(BrokerError) as error:
+                    validate_snapshot(
+                        manifest, self.provenance.snapshot_id,
+                        hashlib.sha256(canonical_json(manifest)).hexdigest(), files,
+                    )
+                self.assertEqual(error.exception.code, "snapshot_path_collision")
+
+    def test_export_rejects_casefolded_directory_aliases_including_empty_directories(self) -> None:
+        for empty in (False, True):
+            with self.subTest(empty=empty), tempfile.TemporaryDirectory() as directory:
+                workspace = Path(directory) / "workspace"
+                workspace.mkdir(mode=0o700)
+                for name in ("src", "SRC"):
+                    (workspace / name).mkdir(mode=0o700)
+                (workspace / "src/a.py").write_bytes(self.content)
+                os.chmod(workspace / "src/a.py", 0o600)
+                if not empty:
+                    (workspace / "SRC/b.py").write_bytes(self.content)
+                    os.chmod(workspace / "SRC/b.py", 0o600)
+                with self.assertRaises(BrokerError) as error:
+                    changed_files(workspace, {"files": []})
+                self.assertEqual(error.exception.code, "artifact_path_collision")
+
     def test_expired_import_and_file_parent_collision_fail_closed(self) -> None:
         with self.assertRaises(BrokerError):
             validate_snapshot(
@@ -2067,6 +2193,67 @@ class BrokerServiceTests(unittest.IsolatedAsyncioTestCase):
             restarted.task_slot(request.task_id, allow_quarantined=True)["state"],
             "quarantined",
         )
+
+    async def test_final_import_sync_failure_never_records_ready_and_quarantines(self) -> None:
+        await self._assert_final_import_sync_failure(stage_removed=False)
+
+    async def test_final_import_cleanup_sync_failure_never_records_ready_and_quarantines(self) -> None:
+        await self._assert_final_import_sync_failure(stage_removed=True)
+
+    async def _assert_final_import_sync_failure(self, *, stage_removed: bool) -> None:
+        original = claim("prepare", {})
+        request = replace(original, snapshot_digest=self.snapshots.prepare_manifest(original.snapshot_id))
+        real_fsync = os.fsync
+        failed = False
+        published_parent: int | None = None
+        task_root_path: Path | None = None
+        real_rename = os.rename
+
+        def record_publication(source: str, target: str, **kwargs: int) -> None:
+            nonlocal published_parent, task_root_path
+            real_rename(source, target, **kwargs)
+            if source == "workspace":
+                published_parent = os.fstat(kwargs["dst_dir_fd"]).st_ino
+                task_root_path = Path(os.readlink(f"/proc/self/fd/{kwargs['dst_dir_fd']}"))
+
+        def fail_published_parent(fd: int) -> None:
+            nonlocal failed
+            if published_parent == os.fstat(fd).st_ino and not failed and (
+                not any(name.startswith(".importing-") for name in os.listdir(fd))
+            ) == stage_removed:
+                self.assertIn("workspace", os.listdir(fd))
+                failed = True
+                raise OSError("injected final publication sync failure")
+            real_fsync(fd)
+
+        payload = OperationRequest(
+            schema_version=1, claim=request.to_dict(),
+            claim_signature=sign_claim(request, CLAIM_PRIVATE),
+            kind="prepare", arguments={},
+        )
+        with patch.object(snapshots_module.os, "fsync", side_effect=fail_published_parent), patch.object(
+            snapshots_module.os, "rename", side_effect=record_publication,
+        ):
+            with self.assertRaises(BrokerError) as error:
+                await self.service.dispatch(payload)
+        self.assertTrue(failed)
+        self.assertIsNotNone(task_root_path)
+        self.assertTrue((task_root_path / "workspace").is_dir())
+        self.assertEqual(error.exception.code, "snapshot_import_failed")
+        self.assertEqual(self.service.registry.task(request.task_id)["state"], "uncertain")
+        self.assertEqual(
+            self.service.registry.task_slot(request.task_id, allow_quarantined=True)["state"],
+            "quarantined",
+        )
+        restarted = BrokerRegistry(self.selected)
+        try:
+            restarted.initialize(storage_verified=True, provision=True, adopt_legacy=True)
+            self.assertEqual(restarted.task(request.task_id)["state"], "uncertain")
+            self.assertEqual(
+                restarted.task_slot(request.task_id, allow_quarantined=True)["state"], "quarantined",
+            )
+        finally:
+            restarted.close()
 
     async def test_collected_artifacts_are_persisted_inside_the_assigned_slot(self) -> None:
         initial = claim("prepare", {})
