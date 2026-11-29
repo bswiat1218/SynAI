@@ -174,6 +174,9 @@ class ProductionTaskRunner:
         self.limits = limits or RunnerLimits()
         if self.limits.execution_seconds + CLEANUP_GRACE_SECONDS > tasks.execution_ttl_seconds:
             raise ValueError("Execution budget must leave cleanup time within the execution authority lifetime")
+        # At the deadline one in-flight operation may still run for a full timeout, then remove needs another.
+        if 2 * adapter.operation_timeout > CLEANUP_GRACE_SECONDS:
+            raise ValueError("Broker operation timeout must leave room for in-flight work and remove in cleanup grace")
         self.planner_limits = planner_limits
         self.review_limits = review_limits or ReviewLimits()
         self.tool_schemas = [

@@ -1,7 +1,9 @@
 # Phase 13F-B: production task authorization and Core-to-Broker adapter
 
-**Status: offline foundation implemented and tested against a deterministic
-Broker double. Production execution is disabled. Production Broker is NO-GO.**
+**Status: offline foundation implemented and repository CI-verified
+(`8092e01`, run 46208511690), tested against a deterministic Broker double.
+Real Broker transport is not implemented, host isolation is not accepted, and
+production Agent Tasks are not enabled. Production Broker is NO-GO.**
 
 The only production transport is `DisabledBrokerTransport`, which refuses every
 request before anything is sent. No route, Chat path, UI control or app factory
@@ -61,7 +63,9 @@ approval: `approval_authority_changed`, `approval_superseded`,
 - Approval expiry bounds the decision-to-admission window.
 - At admission, the Broker authorization and lease are fixed to
   `admission + execution_ttl_seconds`. The default is 1800 s budget plus 300 s
-  cleanup grace, and the runner budget must fit inside it.
+  cleanup grace. The runner budget must fit inside it, and two Broker
+  operation timeouts (one in-flight operation plus `remove`) must fit inside
+  the grace.
 - After admission, live authority requires that the production authorization
   row is unrevoked and unexpired.
 
@@ -173,7 +177,41 @@ Uncertain operations are never retried. Core never receives a runtime socket.
 ## Verification
 
 The deterministic `tests/broker_double.py` `FakeBroker` mirrors the order of
-`BrokerService.dispatch` checks, and `tests/test_production_tasks.py` drives the
-real authority, claim ledger, adapter and runner through it. This is protocol
-evidence only. **It is not production sandbox, isolation or cleanup evidence.**
-See `docs/development/phase-13-verification.md`.
+the checks in `BrokerService.dispatch`. `tests/test_production_tasks.py` drives
+the real authority, claim ledger, adapter and runner through it.
+
+- **Repository CI.** Commit `8092e0198ce570519060715eb64dd1ae2215c7df` passed
+  [run 46208511690](https://github.com/bswiat1218/SynAI/actions/runs/46208511690):
+  all three jobs succeeded.
+- **Closeout review.** It added one runner budget check (C1).
+
+This is protocol evidence only. **It is not production sandbox, isolation or
+cleanup evidence.** Results, review findings and the closeout re-check are in
+[Phase 13F-B verification](development/phase-13-verification.md#phase-13f-b-production-task-authority--2026-11-28).
+
+## First real disposable task prerequisites
+
+| Area | State |
+| --- | --- |
+| Offline implementation | Completed. |
+| Repository CI | Verified. |
+| Real Broker transport | Not implemented. |
+| Host isolation | Not accepted. |
+| Production Agent Tasks | Not enabled. |
+
+Production Broker remains **NO-GO**. Each step below needs its own explicit
+authorization and evidence, in order.
+
+| # | Prerequisite | Kind | Exit evidence |
+| --- | --- | --- | --- |
+| 1 | Read-only host inventory: kernel, identity, cgroup v2 delegation, LSM, Podman/crun versions, image digest, storage layout | **Host** (read-only, operator-approved) | Recorded facts; no host modification |
+| 2 | Accepted Broker isolation and resource/storage boundaries: rootless containers, no egress, CPU/memory/pids limits, physical storage quota or dedicated volume, power-loss recovery | **Host** (explicit approval for any configuration change) | Independent review of real-runtime evidence; Broker readiness stays false until accepted |
+| 3 | Production mTLS Broker transport replacing `DisabledBrokerTransport`, with pinned identities and the existing versioned protocol | **Offline code** first, then **host** acceptance | Transport tests against `BrokerService`; real-host handshake evidence |
+| 4 | Verified allocation cleanup and reconciliation: Broker-side exact-allocation absence evidence; operator-authenticated reconciliation API; proven lease-monitor cleanup after revocation; resolves R2 | **Offline code** (protocol, API, tests), then **host** (real cleanup proof) | Uncertain tasks resolve only on verified absence; slot release is proven |
+| 5 | Task API/UI connection: authenticated, CSRF-protected create/approve/report routes and a separate Agent Task UI | **Offline code** | Web tests; execution control stays disabled while readiness is false; Chat stays tool-free |
+| 6 | Live disposable end-to-end acceptance on the accepted host with a disposable project | **Host** (explicit approval) | Exact commit, image, host identity, configuration and evidence, plus independent review |
+
+Steps 3–5 have offline portions that can proceed without host access. Steps
+1, 2, 6 and the host portions of 3–4 require explicit operator approval of
+the exact environment and operations. Client patch application remains a later
+milestone.

@@ -6,6 +6,124 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Phase 13F-B production task authority — 2026-11-28
+
+| Status item | State |
+| --- | --- |
+| Offline implementation | **Completed.** |
+| Repository CI | **Verified.** |
+| Real Broker transport | **Not implemented.** The only production transport is `DisabledBrokerTransport`. |
+| Host isolation | **Not accepted.** |
+| Production Agent Tasks | **Not enabled.** Production Broker remains **NO-GO**. |
+
+Design: [Phase 13F-B](../phase-13f-b-production-task-authority.md).
+
+### Commit and CI
+
+- **Commit:** implementation commit `8092e0198ce570519060715eb64dd1ae2215c7df` was committed and pushed manually by the operator. The previous Copilot session's commit and documentation edits had been refused by the permission system.
+- **CI run:** [run 46208511690](https://github.com/bswiat1218/SynAI/actions/runs/46208511690), triggered by `push`.
+  - **Confirmed here via the public GitHub API:** `head_sha` is `8092e01…`; the run concluded `success`; the `tests`, `deterministic-native` and `toolcache-trust-diagnostic` jobs each concluded `success`.
+  - **User-reported, job logs not read here:** the Python 3.12 job ran 1,040 tests with 31 skips and zero failures.
+
+### What was implemented
+
+- **Durable task and approval records.** Schema v12 adds durable SUPERVISED task and plan-approval records. An approval is bound to:
+  - principal, project, device and binding;
+  - exact snapshot and manifest;
+  - context, plan and plan digest;
+  - model route, policy;
+  - Broker target, image digest and profiles;
+  - operation and path scope.
+
+  The authority digest over these fields is recomputed before every consequential action. AGENT and AUTONOMOUS modes are refused.
+- **Lifecycle.** A restart-safe lifecycle provides:
+  - version-checked transitions;
+  - monotonic owner leases with a bounded heartbeat;
+  - an operation journal;
+  - one global execution slot that `uncertain` keeps holding;
+  - restart recovery that never replays an operation;
+  - operator reconciliation from durable Core-recorded results only.
+- **Broker claim hooks.** `CoreBrokerAuthority` checks production authority inside every claim issuance, live-claim validation, running mark and result record.
+- **Broker adapter.** `BrokerExecutionAdapter` and `BrokerToolAdapter` provide structured kinds only, claim-bound replies, a reply bound of 2 MiB, and durable-result and per-kind schema checks. Unknown outcomes become `uncertain`, which is never retried.
+- **Task runner.** `ProductionTaskRunner` reuses the existing agent components. Repository intelligence goes only through `SnapshotWorker`.
+
+The full contract is in the design document.
+
+### Evidence class
+
+All lifecycle evidence uses the deterministic `tests/broker_double.py`. It is
+protocol-integration evidence, **not** sandbox, isolation, storage or cleanup
+evidence.
+
+### Earlier local runs (pre-push, Python 3.12.3, recorded from the original session)
+
+| Run | Result |
+| --- | --- |
+| `tests.test_production_tasks` | 42 OK |
+| `tests.test_web_distributed` + `tests.test_web_snapshot_journal` | 140 OK |
+| Local full discovery | 1,040 run. Failures and errors only in the 13 Broker/quota modules that the local sandbox blocks. CI (above) is the authoritative full-suite result. |
+
+### Closeout review (this run, 2026-11-28)
+
+**Reviewer.** This was a re-inspection of `8092e01` by the closeout agent, not an independent-model review. The SynAI Security Reviewer's re-check of R1 and R3 during implementation could not run because its file reads were denied. That re-check was completed here, directly.
+
+**Findings**
+
+| Finding | Problem | Resolution | Closeout check |
+| --- | --- | --- | --- |
+| M1 | Execution and cleanup authority expired with the approval. | Fixed at admission. Live authority checks the production authorization row. | Confirmed. |
+| M2 | The same owner could take over a live lease, and there was no heartbeat. | Live takeover is refused. The heartbeat has a horizon. | Confirmed. |
+| L1 | Recovery could reclassify a task whose owner was still live. | Live-owned tasks are skipped and reported as `owned`. | Confirmed. |
+| R1 | Reconciliation could accept evidence-free or adapter-rejected results. | See the R1 notes below. | Confirmed. |
+| R3 | A hung model call could hold the lease. | See the R3 notes below. | Confirmed. |
+| R2 | Uncertainty after a timeout, transport failure or start cannot be resolved from Core records. | **Accepted blocker.** The slot is held, failing closed, until Broker-side exact-allocation absence evidence exists. | Unchanged. |
+| C1 (new) | The runner budget check ignored the Broker operation timeout. At the deadline, one in-flight operation (up to one timeout) and then `remove` (another timeout) must fit in the 300 s cleanup grace. A timeout above 150 s (the adapter accepts up to 600 s) could let cleanup outlive execution authority. That fails closed to `uncertain`, so it is not unsafe, but the check was incorrect. | `ProductionTaskRunner` now refuses `2 × operation_timeout > CLEANUP_GRACE_SECONDS`. The default is 60 s. | The regression in `test_runner_budget_must_fit_execution_authority` fails without the fix and passes with it. |
+
+**R1 notes.** Reconciliation now resolves an operation only when all of these hold:
+- the operation is an argument-free lifecycle kind;
+- its `error_code` does not start with `broker_result_` (adapter-rejected);
+- the stored result digest matches;
+- the stored claim parses and its digest matches the stored claim;
+- the claim's `tool_kind` matches the operation;
+- `_validate_result_schema` passes again.
+
+The closeout checks also found:
+- The digest encodings match those used by `issue_claim` and `validate_and_record_result`.
+- Every adapter integrity failure is journaled as `broker_result_invalid`.
+- An operation with no claim or an unsupported kind stays unresolved.
+
+**R3 notes.**
+- The model call runs under `asyncio.timeout`, clamped to at least 0. Its `TimeoutError` becomes `_Stop("timed_out", "task_deadline")` inside `_tool_loop`, so outer Broker-timeout handlers never see it.
+- The heartbeat horizon is fixed when the run starts, and the heartbeat's own cancellation is suppressed.
+- In the default configuration, cleanup fits in the grace period; C1 now enforces this.
+
+**Residual observation, no change.** `_record_local` swallows ownership loss. If the lease is lost at the moment the adapter rejects a reply, the `broker_result_*` code is not persisted. Reconciliation may then accept Core's own durable record for that argument-free operation. That record was validated by Core under live authority and is schema-revalidated. This is accepted: Core-validated durable evidence is the standard reconciliation already relies on.
+
+**Behaviors confirmed by code inspection and the passing tests named:**
+
+| Behavior | Evidence |
+| --- | --- |
+| Task and plan approval binding | `test_denial_expiry_principal_and_presented_plan_binding`, `test_plan_change_after_approval_supersedes_the_approval`, `test_tampered_persisted_plan_cannot_be_admitted`, `test_route_policy_and_target_changes_invalidate_authorization`. |
+| Claim issuance and fencing | `test_claim_forgery_tamper_and_cross_task_replay_are_rejected`, `test_competing_owner_and_stale_owner_are_refused`, `test_restart_after_claim_issuance_fences_claim_without_replay`. |
+| Cancellation after dispatch → `uncertain` | `test_timeout_interruption_and_cancellation_are_uncertain`. |
+| Cancellation between operations → `cancelled` with `remove` | `test_cancellation_between_operations_cleans_up`. |
+| Revocation during execution never completes; slot held | `test_revocation_during_execution_never_reports_completion`. |
+| `uncertain` keeps the slot | `test_restart_after_dispatch_is_uncertain_and_holds_the_slot`. |
+| Durable result integrity | `test_malformed_oversized_mismatched_and_tampered_results_are_uncertain`, `test_unrecorded_broker_change_is_a_scope_violation`, `test_collected_preimage_must_match_the_exact_snapshot`. |
+| Reconciliation needs verified removal evidence and never contacts the Broker | `test_reconciliation_uses_only_durable_broker_records`, `test_reconciliation_revalidates_durable_results_and_refuses_rejected_ones`, `test_reconciliation_refuses_without_removal_evidence`. |
+
+**Commands executed this run** (Python 3.12.3, `.venv-3.12-ubuntu`):
+- `python -B -m unittest tests.test_production_tasks tests.test_web_distributed tests.test_web_snapshot_journal`: 182 tests, OK.
+- The C1 regression, run with the library fix temporarily stashed: 1 failure, as expected. It passes with the fix.
+
+**Not run this run:** local full discovery. The only code change is a constructor check plus assertions in an existing test, so the test count is unchanged. Local full discovery is sandbox-limited for the 13 Broker/quota modules. CI on the closeout commit is required to re-verify the full suite.
+
+### Remaining production blockers
+
+Production Broker stays **NO-GO**. The prerequisites for the first real
+disposable task are listed in
+[the design document](../phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites).
+
 ## Hard-bounded index/context worker — 2026-11-28
 
 **Offline implementation verified locally; host/production acceptance remains

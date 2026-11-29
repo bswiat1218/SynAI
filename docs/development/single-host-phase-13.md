@@ -164,8 +164,11 @@ existing runtime, stop rather than fall back to host execution or LXD.
    essential evidence below exists. Test fake runtime, failure injection and
    crash boundaries first; then use an explicitly authorized disposable
    host environment for actual runtime acceptance.
-3. **Phase 13F-B authority and adapter.** *Offline foundation implemented
-   (fake-Broker evidence only; real transport and host acceptance outstanding).*
+3. **Phase 13F-B authority and adapter.** *Offline foundation implemented and
+   repository CI-verified (`8092e01`, run 46208511690). The evidence is
+   fake-Broker only. Real transport, cleanup reconciliation and host
+   acceptance are outstanding; see the
+   [first-task prerequisites](../phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites).*
    Add a production Core task
    lifecycle and durable approval record bound to project, device/binding,
    exact snapshot/digest, plan/digest, policy, selected model/route, image,

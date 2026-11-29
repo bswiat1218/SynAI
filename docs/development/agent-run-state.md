@@ -1,5 +1,26 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Phase 13F-B closeout — 2026-11-28T20:10-05:00
+
+- **Authority and scope.** This run follows the user's closeout request. It covers documentation, plus a narrowly justified fix for a defect the review demonstrated. Commit locally only; no push and no host changes.
+- **Starting point.** Started from a clean `main` equal to `origin/main` at `8092e01`. The operator committed and pushed 13F-B manually after the previous session's commit and doc edits were refused.
+- **CI.** [Run 46208511690](https://github.com/bswiat1218/SynAI/actions/runs/46208511690) on `8092e01`: `tests`, `deterministic-native` and `toolcache-trust-diagnostic` each concluded success, confirmed through the public API. The count of 1,040 tests with 31 skips is user-reported.
+- **Status.**
+  - Offline implementation: **completed**.
+  - Repository CI: **verified**.
+  - Real Broker transport: **not implemented**.
+  - Host isolation: **not accepted**.
+  - Production Agent Tasks: **not enabled**.
+  - Broker and production sandbox: **NO-GO**.
+- **Review and fix.** The deferred re-check of R1 and R3 was done directly; it was not an independent-model review. Both fixes are confirmed.
+  - New finding C1: the runner budget ignored the Broker operation timeout. Fixed in `synai/web/task_lifecycle.py` with a regression in `tests/test_production_tasks.py`.
+  - R2 remains an accepted blocker.
+  - Details: [closeout review](phase-13-verification.md#closeout-review-this-run-2026-11-28).
+- **Tests this run** (Python 3.12.3): `tests.test_production_tasks`, `tests.test_web_distributed` and `tests.test_web_snapshot_journal` passed, 182 tests OK. The C1 regression fails without the fix. Local full discovery was not re-run.
+- **Next action:**
+  1. Push the closeout commit after operator authorization, then confirm that CI passes on it.
+  2. Then begin [first-task prerequisite](../phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites) 1: a read-only host inventory, which needs operator approval. Offline items 3–5 can proceed in parallel.
+
 ## CI worker interpreter trust correction — 2026-11-28T22:20Z
 
 - Authority: user CI-correction request; started clean `main` = `origin/main`

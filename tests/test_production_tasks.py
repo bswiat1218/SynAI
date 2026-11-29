@@ -35,6 +35,7 @@ from synai.web.broker_adapter import (
 from synai.web.broker_authority import CoreBrokerAuthority
 from synai.web.distributed import DistributedError
 from synai.web.task_authority import (
+    CLEANUP_GRACE_SECONDS,
     ExecutionTarget,
     ProductionTaskAuthority,
     TaskOwner,
@@ -476,6 +477,12 @@ class AuthorizationTests(ProductionTaskHarness):
     def test_runner_budget_must_fit_execution_authority(self):
         with self.assertRaises(ValueError):
             self.make_runner(limits=RunnerLimits(execution_seconds=self.tasks.execution_ttl_seconds))
+        # An in-flight operation plus remove must both fit in the cleanup grace after the deadline.
+        self.adapter = BrokerExecutionAdapter(
+            self.tasks, self.authority, self.broker, operation_timeout=CLEANUP_GRACE_SECONDS / 2 + 1,
+        )
+        with self.assertRaises(ValueError):
+            self.make_runner()
 
     def test_integration_gate_cannot_authorize_production_tasks(self):
         task_id = self.create()
