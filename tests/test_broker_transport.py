@@ -521,7 +521,7 @@ class TransportFixture(ProductionTaskHarness):
             ).fetchone()
         return row[0], row[1]
 
-    def assert_uncertain_fenced(self, task_id: str, code: str) -> None:
+    def assert_uncertain_fenced(self, task_id: str, code: str, *, now: int | None = None) -> None:
         task = self.tasks.task(task_id)
         self.assertEqual((task["state"], task["failure_code"]), ("uncertain", code))
         self.assertEqual(self.slot_holder(), task_id)
@@ -529,7 +529,7 @@ class TransportFixture(ProductionTaskHarness):
         # The uncertain task cannot be resumed and fences every other admission.
         with self.assertRaises(DistributedError):
             self.run_async(self.make_runner(owner_id="0f" * 16).execute(task_id))
-        outcome = self.tasks.reconcile_uncertain(task_id)
+        outcome = self.tasks.reconcile_uncertain(task_id, now=now)
         self.assertEqual((outcome["state"], outcome["reconciled"]), ("uncertain", False))
         self.assertEqual(self.slot_holder(), task_id)
 
@@ -800,7 +800,7 @@ class MutualTLSIntegrationTests(MutualTLSBrokerFixture):
         self.assertEqual((huge.status_code, huge.json()["error"]["code"]), (413, "request_too_large"))
         self.assertEqual(len(self.service.fake.log), len(kinds))
 
-    def test_reconciliation_evidence_is_bound_to_the_observed_broker_leaf(self):
+    def test_reconciliation_refuses_before_dispatch_without_stream_leaf_pinning(self):
         leaf = x509.load_pem_x509_certificate(self.pki.broker[0].read_bytes())
         served = hashlib.sha256(leaf.public_bytes(serialization.Encoding.DER)).hexdigest()
         fake = self.service.fake
@@ -811,41 +811,46 @@ class MutualTLSIntegrationTests(MutualTLSBrokerFixture):
         self.assertEqual(report["state"], "uncertain", report)
         fake.faults = {}
 
-        async def reconcile(identity: str) -> dict[str, Any]:
+        async def reconcile(identity: str) -> None:
             async with MutualTLSBrokerTransport(self.config()) as transport:
                 service = TaskReconciliationService(
                     self.tasks, self.authority, transport, broker_identity=identity, allow_removal=True,
                 )
-                return await service.request_evidence(
-                    task_id, mode="remove", principal_token_hash=self.web_principal, confirm_task_id=task_id,
-                )
+                try:
+                    view = service.inspect(task_id, project_id=self.project_id, principal_token_hash=self.web_principal)
+                    self.assertEqual(view["capabilities"], {"broker_evidence": False, "allocation_removal": False})
+                    with self.assertRaises(DistributedError) as refused:
+                        await service.request_evidence(
+                            task_id, project_id=self.project_id, mode="remove",
+                            principal_token_hash=self.web_principal, confirm_task_id=task_id,
+                        )
+                    self.assertEqual(refused.exception.code, "broker_peer_pinning_unavailable")
+                    with self.assertRaises(BrokerTransportUnavailable) as direct:
+                        await transport.reconcile({}, "signature")
+                    self.assertEqual(str(direct.exception), "broker_peer_pinning_unavailable")
+                finally:
+                    service.close()
 
         # A trusted chain is not enough: evidence must come from the configured Broker deployment.
-        pinned_elsewhere = self.run_async(reconcile("0" * 64))
-        self.assertEqual(
-            (pinned_elsewhere["releasable"], pinned_elsewhere["error_code"]), (False, "broker_identity_mismatch"),
-        )
+        posts_before = self.counter.posts
+        self.run_async(reconcile("0" * 64))
+        self.assertEqual(self.counter.posts, posts_before, "wrong Broker leaf received signed reconciliation")
         self.assertEqual(self.slot_holder(), task_id)
-        evidence = self.run_async(reconcile(served))
-        self.assertTrue(evidence["releasable"], evidence)
-        service = TaskReconciliationService(self.tasks, self.authority, DisabledBrokerTransport(), broker_identity=served)
-        outcome = service.decide(
-            task_id, evidence_id=evidence["evidence_id"], decision="release",
-            idempotency_key="mtls-release-0001", principal_token_hash=self.web_principal, confirm_task_id=task_id,
-        )
-        self.assertTrue(outcome["released"])
-        self.assertIsNone(self.slot_holder())
+        self.run_async(reconcile(served))
+        self.assertEqual(self.counter.posts, posts_before)
+        self.assertEqual(self.slot_holder(), task_id)
 
     def test_production_claims_fail_closed_without_production_authority(self):
         self.servers.run(self.core_listener.stop())
         self.start_core(targets=())
         task_id, _ = self.approved()
         report = self.execute(task_id, self.config())
-        self.assertEqual((report["state"], report["failure_code"]), ("failed", "stale_fence"), report)
+        self.assertEqual((report["state"], report["failure_code"]),
+                         ("uncertain", "broker_prepare_allocation_unknown"), report)
         self.assertIsNone(self.control_app.state.production_authority)
         self.assertEqual(self.service.fake.log, [])
         self.assertNotIn("issued", self.claim_states(task_id))
-        self.assertIsNone(self.slot_holder())
+        self.assertEqual(self.slot_holder(), task_id)
 
     def test_invalid_cross_task_and_cross_project_claims_are_refused(self):
         task_id, _ = self.approved()
@@ -1012,7 +1017,9 @@ class MutualTLSIntegrationTests(MutualTLSBrokerFixture):
 
         self.run_async(scenario())
         self.assertEqual(self.operation(task_id, "start"), ("uncertain", "operation_cancelled_in_flight"))
-        self.assert_uncertain_fenced(task_id, "execution_cancelled_in_flight")
+        row = self.tasks.task(task_id)
+        self.assertIsNotNone(row["owner_id"])
+        self.assert_uncertain_fenced(task_id, "execution_cancelled_in_flight", now=row["owner_expires_at"] + 1)
         self.assertEqual([r["kind"] for r in self.service.fake.requests].count("start"), 1)
 
     def test_transport_shutdown_with_in_flight_request_is_uncertain(self):
@@ -1151,10 +1158,12 @@ class WireFailureTests(TransportFixture):
         self.scripted.faults = {"prepare": "redirect"}
         task_id, _ = self.approved()
         report = self.execute(task_id, self.transport_config(self.port))
-        self.assertEqual((report["state"], report["failure_code"]), ("failed", "broker_redirect_refused"))
+        self.assertEqual((report["state"], report["failure_code"]),
+                         ("uncertain", "broker_prepare_allocation_unknown"))
         self.assertEqual(len(self.scripted.posts), 1)
-        self.assertEqual(self.claim_states(task_id), ["failed"])
-        self.assertIsNone(self.slot_holder())
+        self.assertEqual(self.claim_states(task_id), ["uncertain"])
+        self.assertEqual(self.broker.log, [])
+        self.assertEqual(self.slot_holder(), task_id)
 
     def test_timeout_and_refusal_before_transmission_are_unavailable(self):
         silent_port = _free_port()

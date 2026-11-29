@@ -6,12 +6,14 @@ SynAI 2.0 is a web-first Ollama coding platform with FastAPI, a React/TypeScript
 
 - Browser Chat with authenticated streaming, conversation persistence and no tool execution.
 - Command Center, Workbench, projects, device status and immutable snapshots.
+- Agent Task workbench and authenticated control-plane contracts, verified offline only.
 - `synai-client`: locally authorized Linux workspace snapshots with per-upload consent.
 - Offline supervised snapshot indexing/context with hard subprocess resource
   limits; see [worker architecture](docs/development/index-context-worker.md).
 - `synai-broker`: isolated execution service, subject to Phase 13F-A runtime security acceptance.
 
-**Browser-driven coding tasks and client-side patch application remain future phases.** They are not enabled by installing the Broker.
+**Real Agent Task execution and client-side patch application remain unavailable.**
+They are not enabled by installing the Broker.
 
 For the personal `home-server` scope, proposed completion path and current
 execution blockers, see the [single-host reassessment](docs/development/single-host-phase-13.md).

@@ -345,10 +345,39 @@ class ProductionTaskCreateRequest(StrictSchema):
     target_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     goal: str = Field(min_length=1, max_length=16_384)
     idempotency_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    creation_generation: StrictInt = Field(ge=0, le=2**53 - 1)
+
+
+class ProductionTaskCreationPendingResponse(StrictSchema):
+    task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    project_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    snapshot_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    target_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    goal: str = Field(min_length=1, max_length=16_384)
+    idempotency_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+
+
+class ProductionTaskCreationResponse(StrictSchema):
+    generation: StrictInt = Field(ge=0, le=2**53 - 1)
+    pending: ProductionTaskCreationPendingResponse | None
+
+
+class ProductionTaskCreationAcknowledgeRequest(StrictSchema):
+    task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    generation: StrictInt = Field(ge=0, le=2**53 - 1)
+
+
+class ProductionTaskCreationAcknowledgeResponse(StrictSchema):
+    acknowledged: Literal[True] = True
+    generation: StrictInt = Field(ge=0, le=2**53 - 1)
 
 
 class ProductionTaskCommandRequest(StrictSchema):
     idempotency_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+
+
+class ProductionTaskExecutionReservationRequest(ProductionTaskCommandRequest):
+    expected_state_version: StrictInt = Field(ge=1, le=2**53 - 1)
 
 
 class ProductionTaskDecisionRequest(ProductionTaskCommandRequest):
@@ -414,6 +443,10 @@ class ProductionTaskDetailResponse(ProductionTaskSummaryResponse):
     image_profile_id: str | None
     resource_profile: str
     cancellation_requested: bool
+    preparation_requested: bool
+    execution_reserved: bool
+    execution_requested: bool
+    execution_reservation_invalid: bool
     plan: dict[str, object] | None
     route_models: dict[str, str] = Field(max_length=8)
     approval: ProductionTaskApprovalResponse | None

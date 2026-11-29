@@ -470,6 +470,10 @@ class BrokerRegistry:
             """)
             connection.execute("BEGIN IMMEDIATE")
             try:
+                for row in connection.execute(
+                    "SELECT task_id FROM broker_slots WHERE state = 'release_pending' AND task_id IS NOT NULL",
+                ).fetchall():
+                    self._fence_pending_slot_release(connection, row["task_id"], int(time.time()))
                 connection.execute(
                     "UPDATE broker_operations SET state = 'uncertain', updated_at = ? "
                         "WHERE state IN ('claimed', 'running')",
@@ -722,6 +726,9 @@ class BrokerRegistry:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                # The claim must survive both the lock wait and the allocation transaction.
+                timestamp = max(timestamp, int(time.time()))
+                claim.validate(timestamp)
                 replay = connection.execute(
                     "SELECT 1 FROM broker_operations WHERE operation_id = ? OR claim_id = ? "
                     "OR replay_nonce = ? OR request_id = ?",
@@ -747,8 +754,14 @@ class BrokerRegistry:
                         )
                     marks = ",".join("?" for _ in configured_ids)
                     slot = connection.execute(
-                        f"SELECT * FROM broker_slots WHERE state = 'free' "
-                        f"AND slot_id IN ({marks}) ORDER BY slot_id LIMIT 1",
+                        f"SELECT s.* FROM broker_slots s WHERE s.state = 'free' "
+                        f"AND s.slot_id IN ({marks}) AND NOT EXISTS ("
+                        "SELECT 1 FROM broker_tasks t JOIN broker_operations o ON o.task_id = t.task_id "
+                        "WHERE t.slot_id = s.slot_id AND o.state IN ('claimed', 'running', 'uncertain')) "
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM broker_tasks t JOIN broker_reconciliation_requests r ON r.task_id = t.task_id "
+                        "WHERE t.slot_id = s.slot_id AND r.evidence_json IS NULL) "
+                        "ORDER BY s.slot_id LIMIT 1",
                         configured_ids,
                     ).fetchone()
                     if slot is None:
@@ -804,6 +817,7 @@ class BrokerRegistry:
                     )
                 else:
                     self._validate_task(task, claim)
+                    self._require_operation_custody(connection, claim.task_id, claim.operation_id, claim.tool_kind)
                 connection.execute(
                     "INSERT INTO broker_operations(operation_id, claim_id, replay_nonce, request_id, "
                     "task_id, kind, state, request_digest, claim_json, claim_signature, created_at, updated_at) "
@@ -815,6 +829,8 @@ class BrokerRegistry:
                         signature, timestamp, timestamp,
                     ),
                 )
+                timestamp = max(timestamp, int(time.time()))
+                claim.validate(timestamp)
                 connection.commit()
             except sqlite3.IntegrityError as exc:
                 connection.rollback()
@@ -827,13 +843,269 @@ class BrokerRegistry:
     def begin_operation(self, operation_id: str) -> None:
         self.require_execution_authority()
         with self.connect() as connection:
-            cursor = connection.execute(
-                "UPDATE broker_operations SET state = 'running', updated_at = ? "
-                "WHERE operation_id = ? AND state = 'claimed'",
-                (int(time.time()), operation_id),
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                operation = connection.execute(
+                    "SELECT task_id, kind, state FROM broker_operations WHERE operation_id = ?",
+                    (operation_id,),
+                ).fetchone()
+                if operation is None or operation["state"] != "claimed":
+                    raise BrokerError("operation_state_invalid", "Operation is not claimable for dispatch.", 409)
+                self._require_operation_custody(
+                    connection, operation["task_id"], operation_id, operation["kind"],
+                )
+                cursor = connection.execute(
+                    "UPDATE broker_operations SET state = 'running', updated_at = ? "
+                    "WHERE operation_id = ? AND state = 'claimed'",
+                    (int(time.time()), operation_id),
+                )
+                if cursor.rowcount != 1:
+                    raise BrokerError("operation_state_invalid", "Operation is not claimable for dispatch.", 409)
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+    @staticmethod
+    def _insert_uncertain_custody(
+        connection: sqlite3.Connection, task_id: str, kind: str, now: int,
+    ) -> None:
+        if connection.execute(
+            "SELECT 1 FROM broker_operations WHERE task_id = ? AND kind = ? AND state = 'uncertain' LIMIT 1",
+            (task_id, kind),
+        ).fetchone() is not None:
+            return
+        operation_id, claim_id, nonce, request_id = (secrets.token_hex(16) for _ in range(4))
+        connection.execute(
+            "INSERT INTO broker_operations(operation_id, claim_id, replay_nonce, request_id, "
+            "task_id, kind, state, request_digest, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'uncertain', ?, ?, ?)",
+            (
+                operation_id, claim_id, nonce, request_id, task_id, kind,
+                hashlib.sha256(f"{kind}:{task_id}:{operation_id}".encode()).hexdigest(), now, now,
+            ),
+        )
+
+    @classmethod
+    def _fence_pending_slot_release(cls, connection: sqlite3.Connection, task_id: str, now: int) -> None:
+        if connection.execute(
+            "SELECT 1 FROM broker_slots WHERE task_id = ? AND state = 'release_pending' LIMIT 1",
+            (task_id,),
+        ).fetchone() is not None:
+            cls._insert_uncertain_custody(connection, task_id, "release_recovery", now)
+
+    @staticmethod
+    def _slot_has_other_custody(connection: sqlite3.Connection, slot_id: str, task_id: str) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM broker_tasks t WHERE t.slot_id = ? AND t.task_id != ? AND ("
+            "EXISTS (SELECT 1 FROM broker_operations o WHERE o.task_id = t.task_id "
+            "AND o.state IN ('claimed', 'running', 'uncertain')) OR "
+            "EXISTS (SELECT 1 FROM broker_reconciliation_requests r WHERE r.task_id = t.task_id "
+            "AND r.evidence_json IS NULL)) LIMIT 1",
+            (slot_id, task_id),
+        ).fetchone() is not None
+
+    def require_running_operation_custody(self, task_id: str, operation_id: str) -> None:
+        self.require_execution_authority()
+        with self.connect() as connection:
+            task = connection.execute(
+                "SELECT state, slot_id, allocation_id, slot_owner_token_hash "
+                "FROM broker_tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            operation = connection.execute(
+                "SELECT task_id, kind, state FROM broker_operations WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchone()
+            slot = None if task is None or not task["slot_id"] else connection.execute(
+                "SELECT state, task_id, allocation_id, owner_token_hash FROM broker_slots WHERE slot_id = ?",
+                (task["slot_id"],),
+            ).fetchone()
+            if (
+                task is None or operation is None
+                or operation["task_id"] != task_id or operation["state"] != "running"
+                or operation["kind"] not in {"cancel", "terminate", "remove", "complete"}
+                or task["state"] == "uncertain"
+                or slot is None or slot["state"] not in {"allocated", "release_pending"}
+                or slot["task_id"] != task_id or slot["allocation_id"] != task["allocation_id"]
+                or not isinstance(slot["owner_token_hash"], str) or not slot["owner_token_hash"]
+                or not isinstance(task["slot_owner_token_hash"], str) or not task["slot_owner_token_hash"]
+                or not hmac.compare_digest(slot["owner_token_hash"], task["slot_owner_token_hash"])
+                or self._has_other_unresolved_operation(connection, task_id, operation_id)
+                or self._slot_has_other_custody(connection, task["slot_id"], task_id)
+                or connection.execute(
+                    "SELECT 1 FROM broker_reconciliation_requests WHERE task_id = ? "
+                    "AND evidence_json IS NULL LIMIT 1", (task_id,),
+                ).fetchone() is not None
+            ):
+                raise BrokerError(
+                    "worker_custody_unresolved", "Running operation custody is no longer current.", 409,
+                )
+
+    def require_reconciliation_custody(self, request: ReconciliationRequest) -> None:
+        self._require_ownership_authority()
+        if not isinstance(request, ReconciliationRequest) or request.mode != "remove":
+            raise BrokerError("reconciliation_fenced", "Reconciliation authority was superseded.", 409)
+        with self.connect() as connection:
+            request.validate(int(time.time()))
+            recorded = connection.execute(
+                "SELECT task_id, allocation_id, mode, lease_generation, request_digest, evidence_json "
+                "FROM broker_reconciliation_requests WHERE request_id = ?",
+                (request.request_id,),
+            ).fetchone()
+            task = connection.execute(
+                "SELECT state, slot_id, allocation_id, slot_owner_token_hash, fencing_token_hash "
+                "FROM broker_tasks WHERE task_id = ?", (request.task_id,),
+            ).fetchone()
+            slot = None if task is None or not task["slot_id"] else connection.execute(
+                "SELECT state, task_id, allocation_id, owner_token_hash FROM broker_slots WHERE slot_id = ?",
+                (task["slot_id"],),
+            ).fetchone()
+            if (
+                recorded is None or recorded["evidence_json"] is not None
+                or (recorded["task_id"], recorded["allocation_id"], recorded["mode"],
+                    recorded["lease_generation"]) != (
+                        request.task_id, request.allocation_id, request.mode, request.lease_generation,
+                    )
+                or not isinstance(recorded["request_digest"], str)
+                or not hmac.compare_digest(recorded["request_digest"], request.digest())
+                or task is None or task["state"] not in {"cleaning_up", "removed"}
+                or task["allocation_id"] != request.allocation_id
+                or not isinstance(task["fencing_token_hash"], str)
+                or not hmac.compare_digest(task["fencing_token_hash"], reconciliation_fence(request.request_id))
+                or slot is None or slot["state"] not in {"allocated", "quarantined"}
+                or slot["task_id"] != request.task_id or slot["allocation_id"] != request.allocation_id
+                or not isinstance(slot["owner_token_hash"], str) or not slot["owner_token_hash"]
+                or not isinstance(task["slot_owner_token_hash"], str) or not task["slot_owner_token_hash"]
+                or not hmac.compare_digest(slot["owner_token_hash"], task["slot_owner_token_hash"])
+                or connection.execute(
+                    "SELECT 1 FROM broker_operations WHERE task_id = ? "
+                    "AND state IN ('claimed', 'running', 'uncertain') LIMIT 1", (request.task_id,),
+                ).fetchone() is not None
+                or self._slot_has_other_custody(connection, task["slot_id"], request.task_id)
+            ):
+                raise BrokerError(
+                    "reconciliation_fenced", "Reconciliation custody is no longer current.", 409,
+                )
+
+    def begin_containment(self, task_id: str, *, allow_removed: bool = False) -> str:
+        operation_id, claim_id, nonce, request_id = (
+            secrets.token_hex(16) for _ in range(4)
+        )
+        reassigned = False
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                task = connection.execute(
+                    "SELECT t.state, t.slot_id, s.state AS slot_state, s.task_id AS slot_task_id, "
+                    "c.container_id, c.lifecycle_state "
+                    "FROM broker_tasks t LEFT JOIN broker_slots s ON s.slot_id = t.slot_id "
+                    "JOIN broker_containers c ON c.task_id = t.task_id WHERE t.task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                pending = connection.execute(
+                    "SELECT 1 FROM broker_reconciliation_requests WHERE task_id = ? "
+                    "AND evidence_json IS NULL LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if (
+                    task is not None and task["state"] == "removed" and allow_removed
+                    and task["slot_task_id"] not in {None, task_id}
+                ):
+                    now = int(time.time())
+                    self._insert_uncertain_custody(connection, task_id, "slot_recovery", now)
+                    self._insert_uncertain_custody(connection, task["slot_task_id"], "slot_recovery", now)
+                    connection.execute(
+                        "UPDATE broker_operations SET state = 'uncertain', updated_at = ? "
+                        "WHERE task_id = ? AND state IN ('claimed', 'running')",
+                        (now, task["slot_task_id"]),
+                    )
+                    connection.execute(
+                        "UPDATE broker_tasks SET state = 'uncertain', updated_at = ? "
+                        "WHERE task_id = ? AND state != 'removed'",
+                        (now, task["slot_task_id"]),
+                    )
+                    connection.execute(
+                        "UPDATE broker_slots SET state = 'quarantined', updated_at = ? "
+                        "WHERE slot_id = ? AND task_id = ? AND state != 'free'",
+                        (now, task["slot_id"], task["slot_task_id"]),
+                    )
+                    connection.commit()
+                    reassigned = True
+                elif (
+                    task is None or task["slot_id"] is None or task["slot_state"] is None
+                    or not task["container_id"]
+                    or (
+                        task["state"] == "removed"
+                        and (
+                            not allow_removed or task["lifecycle_state"] != "removed"
+                            or task["slot_state"] == "release_pending"
+                            or (task["slot_state"] == "free" and task["slot_task_id"] is not None)
+                            or (task["slot_state"] != "free" and task["slot_task_id"] != task_id)
+                        )
+                    )
+                    or (
+                        task["state"] != "removed"
+                        and (
+                            task["slot_state"] == "free" or task["slot_task_id"] != task_id
+                            or task["lifecycle_state"] == "removed"
+                        )
+                    )
+                    or pending is not None
+                    or self._has_other_unresolved_operation(connection, task_id, operation_id)
+                    or self._slot_has_other_custody(connection, task["slot_id"], task_id)
+                ):
+                    raise BrokerError(
+                        "worker_custody_unresolved",
+                        "Container containment cannot establish exclusive worker custody.",
+                        409,
+                    )
+                else:
+                    now = int(time.time())
+                    connection.execute(
+                        "INSERT INTO broker_operations(operation_id, claim_id, replay_nonce, request_id, "
+                        "task_id, kind, state, request_digest, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, 'containment', 'running', ?, ?, ?)",
+                        (
+                            operation_id, claim_id, nonce, request_id, task_id,
+                            hashlib.sha256(f"containment:{task_id}:{operation_id}".encode()).hexdigest(),
+                            now, now,
+                        ),
+                    )
+                    connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+        if reassigned:
+            raise BrokerError(
+                "worker_custody_unresolved",
+                "The previous task's quota slot was reassigned before verification.",
+                409,
             )
-            if cursor.rowcount != 1:
-                raise BrokerError("operation_state_invalid", "Operation is not claimable for dispatch.", 409)
+        return operation_id
+
+    @staticmethod
+    def _has_other_unresolved_operation(
+        connection: sqlite3.Connection, task_id: str, operation_id: str,
+    ) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM broker_operations WHERE task_id = ? AND operation_id != ? "
+            "AND state IN ('claimed', 'running', 'uncertain') LIMIT 1",
+            (task_id, operation_id),
+        ).fetchone() is not None
+
+    @classmethod
+    def _require_operation_custody(
+        cls, connection: sqlite3.Connection, task_id: str, operation_id: str, kind: str,
+    ) -> None:
+        if kind not in {"cancel", "terminate"} and cls._has_other_unresolved_operation(
+            connection, task_id, operation_id,
+        ):
+            raise BrokerError(
+                "worker_custody_unresolved",
+                "Another task operation has unresolved custody; only containment is allowed.",
+                409,
+            )
 
     @staticmethod
     def _validate_task(task: sqlite3.Row | None, claim: TaskClaim) -> None:
@@ -935,13 +1207,32 @@ class BrokerRegistry:
                 connection.rollback()
                 raise
 
-    def bind_container(self, task_id: str, allocation_id: str, container_id: str) -> None:
-        if not container_id or len(container_id) > 128 or any(ch not in "0123456789abcdef" for ch in container_id):
+    @staticmethod
+    def _require_container_id(container_id: str) -> None:
+        if (
+            not isinstance(container_id, str) or not container_id or len(container_id) > 128
+            or any(ch not in "0123456789abcdef" for ch in container_id)
+        ):
             raise BrokerError("runtime_response_invalid", "Podman returned an invalid container identity.", 502)
+
+    def bind_container(self, task_id: str, allocation_id: str, container_id: str) -> None:
+        self._require_container_id(container_id)
         with self.connect() as connection:
             cursor = connection.execute(
                 "UPDATE broker_containers SET container_id = ?, lifecycle_state = 'owned' "
                 "WHERE task_id = ? AND allocation_id = ? AND lifecycle_state = 'allocating' "
+                "AND container_id IS NULL",
+                (container_id, task_id, allocation_id),
+            )
+            if cursor.rowcount != 1:
+                raise BrokerError("container_ownership_invalid", "Container allocation is not registered.", 409)
+
+    def bind_quarantined_container(self, task_id: str, allocation_id: str, container_id: str) -> None:
+        self._require_container_id(container_id)
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE broker_containers SET container_id = ?, lifecycle_state = 'quarantined' "
+                "WHERE task_id = ? AND allocation_id = ? AND lifecycle_state IN ('allocating', 'quarantined') "
                 "AND container_id IS NULL",
                 (container_id, task_id, allocation_id),
             )
@@ -1093,11 +1384,19 @@ class BrokerRegistry:
 
     def quarantine_slot(self, task_id: str) -> None:
         with self.connect() as connection:
-            connection.execute(
-                "UPDATE broker_slots SET state = 'quarantined', updated_at = ? "
-                "WHERE task_id = ? AND state != 'free'",
-                (int(time.time()), task_id),
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                now = int(time.time())
+                self._fence_pending_slot_release(connection, task_id, now)
+                connection.execute(
+                    "UPDATE broker_slots SET state = 'quarantined', updated_at = ? "
+                    "WHERE task_id = ? AND state != 'free'",
+                    (now, task_id),
+                )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
 
     def quarantine_all_for_storage_loss(self, reason: str) -> tuple[str, ...]:
         if not reason or len(reason) > 128:
@@ -1110,6 +1409,8 @@ class BrokerRegistry:
                     "SELECT task_id FROM broker_slots WHERE task_id IS NOT NULL "
                     "AND state != 'free' ORDER BY task_id",
                 ).fetchall())
+                for task_id in tasks:
+                    self._fence_pending_slot_release(connection, task_id, now)
                 connection.execute(
                     "UPDATE broker_operations SET state = 'uncertain', updated_at = ? "
                     "WHERE state IN ('claimed', 'running') AND task_id IN "
@@ -1174,6 +1475,8 @@ class BrokerRegistry:
                 ).fetchone()
                 if task is None or task["state"] != "removed" or not task["slot_id"]:
                     raise BrokerError("slot_release_refused", "Task is not safely terminal for quota-slot release.", 409)
+                if self._slot_has_other_custody(connection, task["slot_id"], task_id):
+                    raise BrokerError("worker_custody_unresolved", "Quota-slot custody is unresolved.", 409)
                 container = connection.execute(
                     "SELECT lifecycle_state FROM broker_containers WHERE task_id = ?",
                     (task_id,),
@@ -1206,11 +1509,16 @@ class BrokerRegistry:
                 connection.rollback()
                 raise
 
-    def release_slot(self, task_id: str, evidence: str) -> None:
+    def release_slot(
+        self, task_id: str, evidence: str, *,
+        operation_id: str | None = None, result_json: str | None = None, deadline: int | None = None,
+    ) -> None:
         self.require_execution_authority()
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                if type(deadline) is not int or deadline <= int(time.time()):
+                    raise BrokerError("claim_invalid", "Claim expired before slot release.", 409)
                 task = connection.execute(
                     "SELECT state, slot_id FROM broker_tasks WHERE task_id = ?", (task_id,),
                 ).fetchone()
@@ -1218,8 +1526,13 @@ class BrokerRegistry:
                     "SELECT * FROM broker_slots WHERE task_id = ?", (task_id,),
                 ).fetchone()
                 unresolved = connection.execute(
-                    "SELECT 1 FROM broker_operations WHERE task_id = ? "
-                    "AND state IN ('claimed', 'running', 'uncertain') LIMIT 1",
+                    "SELECT operation_id, kind, state FROM broker_operations WHERE task_id = ? "
+                    "AND state IN ('claimed', 'running', 'uncertain')",
+                    (task_id,),
+                ).fetchall()
+                pending_reconciliation = connection.execute(
+                    "SELECT 1 FROM broker_reconciliation_requests WHERE task_id = ? "
+                    "AND evidence_json IS NULL LIMIT 1",
                     (task_id,),
                 ).fetchone()
                 container = connection.execute(
@@ -1230,17 +1543,30 @@ class BrokerRegistry:
                     task is None or task["state"] != "removed"
                     or slot is None or slot["state"] != "release_pending"
                     or slot["slot_id"] != task["slot_id"]
-                    or unresolved is not None
+                    or len(unresolved) != 1
+                    or unresolved[0]["operation_id"] != operation_id
+                    or unresolved[0]["kind"] not in {"cancel", "remove"}
+                    or unresolved[0]["state"] != "running"
+                    or pending_reconciliation is not None
+                    or (task["slot_id"] and self._slot_has_other_custody(connection, task["slot_id"], task_id))
                     or (container is not None and container["lifecycle_state"] != "removed")
                     or not evidence or len(evidence) > 4096
+                    or not isinstance(result_json, str) or not result_json or len(result_json) > 8192
                 ):
                     raise BrokerError("slot_release_refused", "Quota slot is not safe to return to the free pool.", 409)
+                connection.execute(
+                    "UPDATE broker_operations SET state = 'completed', result_json = ?, updated_at = ? "
+                    "WHERE operation_id = ? AND state = 'running'",
+                    (result_json, int(time.time()), operation_id),
+                )
                 connection.execute(
                     "UPDATE broker_slots SET state = 'free', task_id = NULL, allocation_id = NULL, "
                     "owner_token_hash = NULL, release_evidence = ?, updated_at = ? "
                     "WHERE slot_id = ? AND state = 'release_pending'",
                     (evidence, int(time.time()), task["slot_id"]),
                 )
+                if deadline <= int(time.time()):
+                    raise BrokerError("claim_invalid", "Claim expired before slot release.", 409)
                 connection.commit()
             except BaseException:
                 connection.rollback()
@@ -1278,6 +1604,7 @@ class BrokerRegistry:
                     (state, now, task_id),
                 )
                 if task["state"] != "removed":
+                    self._fence_pending_slot_release(connection, task_id, now)
                     connection.execute(
                         "UPDATE broker_slots SET state = 'quarantined', updated_at = ? "
                         "WHERE task_id = ? AND state != 'free'",
@@ -1295,6 +1622,10 @@ class BrokerRegistry:
                 "AND state IN ('claimed', 'running', 'uncertain') LIMIT 1",
                 (task_id,),
             ).fetchone() is not None
+
+    def task_has_other_unresolved_operations(self, task_id: str, operation_id: str) -> bool:
+        with self.connect() as connection:
+            return self._has_other_unresolved_operation(connection, task_id, operation_id)
 
     def mark_container(self, task_id: str, state: str, *, termination: str | None = None,
                        cleanup: str | None = None) -> None:
@@ -1383,6 +1714,8 @@ class BrokerRegistry:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                now = max(now, int(time.time()))
+                parsed.validate(now)
                 try:
                     connection.execute(
                         "INSERT INTO broker_reconciliation_requests(request_id, task_id, allocation_id, "
@@ -1394,6 +1727,21 @@ class BrokerRegistry:
                     )
                 except sqlite3.IntegrityError as exc:
                     raise BrokerError("request_replayed", "Reconciliation request was already used.", 409) from exc
+                pending = connection.execute(
+                    "SELECT 1 FROM broker_reconciliation_requests WHERE task_id = ? "
+                    "AND evidence_json IS NULL AND request_id != ? LIMIT 1",
+                    (task_id, request["request_id"]),
+                ).fetchone()
+                if pending is not None:
+                    connection.execute(
+                        "UPDATE broker_reconciliation_requests SET evidence_json = ? WHERE request_id = ?",
+                        ('{"refused_before_cleanup":"worker_custody_unresolved"}', request["request_id"]),
+                    )
+                    view = self._reconciliation_view(connection, task_id)
+                    view["binding"] = "custody_unresolved"
+                    parsed.validate(max(now, int(time.time())))
+                    connection.commit()
+                    return view
                 task = connection.execute(
                     "SELECT * FROM broker_tasks WHERE task_id = ?", (task_id,),
                 ).fetchone()
@@ -1406,6 +1754,34 @@ class BrokerRegistry:
                 )):
                     binding = "mismatch"
                 else:
+                    slot = connection.execute(
+                        "SELECT state, task_id, allocation_id, owner_token_hash "
+                        "FROM broker_slots WHERE slot_id = ?",
+                        (task["slot_id"],),
+                    ).fetchone() if task["slot_id"] else None
+                    if (
+                        not task["slot_id"] or slot is None
+                        or slot["state"] not in {"free", "allocated", "quarantined"}
+                        or slot["task_id"] not in {None, task_id}
+                        or (slot["state"] == "free") != (slot["task_id"] is None)
+                        or (
+                            slot["state"] == "free" and (
+                                task["state"] != "removed" or request["mode"] == "remove"
+                                or slot["allocation_id"] is not None or slot["owner_token_hash"] is not None
+                            )
+                        )
+                        or (
+                            slot["task_id"] == task_id and (
+                                slot["allocation_id"] != task["allocation_id"]
+                                or not isinstance(slot["owner_token_hash"], str) or not slot["owner_token_hash"]
+                                or not isinstance(task["slot_owner_token_hash"], str) or not task["slot_owner_token_hash"]
+                                or not hmac.compare_digest(slot["owner_token_hash"], task["slot_owner_token_hash"])
+                            )
+                        )
+                    ) or (
+                        task["slot_id"] and self._slot_has_other_custody(connection, task["slot_id"], task_id)
+                    ):
+                        binding = "custody_unresolved"
                     container = connection.execute(
                         "SELECT allocation_id, image_digest, snapshot_digest, resource_profile "
                         "FROM broker_containers WHERE task_id = ?",
@@ -1425,6 +1801,14 @@ class BrokerRegistry:
                     binding = "operation_active"
                 if binding == "ok" and request["lease_generation"] <= task["lease_generation"]:
                     binding = "stale_generation"
+                if binding != "ok" and (
+                    request["mode"] == "remove"
+                    or binding in {"operation_active", "stale_generation", "custody_unresolved"}
+                ):
+                    connection.execute(
+                        "UPDATE broker_reconciliation_requests SET evidence_json = ? WHERE request_id = ?",
+                        (f'{{"refused_before_cleanup":"{binding}"}}', request["request_id"]),
+                    )
                 if binding == "ok":
                     connection.execute(
                         "UPDATE broker_tasks SET lease_generation = ?, fencing_token_hash = ?, updated_at = ? "
@@ -1445,6 +1829,7 @@ class BrokerRegistry:
                             (now, task_id, task["allocation_id"]),
                         )
                 view = self._reconciliation_view(connection, task_id)
+                parsed.validate(max(now, int(time.time())))
                 connection.commit()
             except BaseException:
                 connection.rollback()
@@ -1452,17 +1837,35 @@ class BrokerRegistry:
         view["binding"] = binding
         return view
 
-    def finish_reconciliation(
-        self, task_id: str, allocation_id: str, request_id: str, evidence: str,
-    ) -> None:
+    def finish_reconciliation(self, request: ReconciliationRequest, evidence: str) -> None:
         """Atomically record proven absence and return the exact quarantined slot to the pool."""
         self._require_ownership_authority()
+        if not isinstance(request, ReconciliationRequest) or request.mode != "remove":
+            raise BrokerError("reconciliation_fenced", "Reconciliation authority was superseded.", 409)
         if not evidence or len(evidence) > 4096:
             raise BrokerError("slot_release_evidence_invalid", "Reconciliation evidence is invalid.", 500)
-        now = int(time.time())
+        task_id, allocation_id, request_id = request.task_id, request.allocation_id, request.request_id
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                now = int(time.time())
+                request.validate(now)
+                recorded = connection.execute(
+                    "SELECT task_id, allocation_id, mode, lease_generation, request_digest, evidence_json "
+                    "FROM broker_reconciliation_requests WHERE request_id = ?",
+                    (request_id,),
+                ).fetchone()
+                if (
+                    recorded is None
+                    or (recorded["task_id"], recorded["allocation_id"], recorded["mode"],
+                        recorded["lease_generation"]) != (
+                            task_id, allocation_id, request.mode, request.lease_generation,
+                        )
+                    or not isinstance(recorded["request_digest"], str)
+                    or not hmac.compare_digest(recorded["request_digest"], request.digest())
+                    or recorded["evidence_json"] is not None
+                ):
+                    raise BrokerError("reconciliation_fenced", "Reconciliation authority was superseded.", 409)
                 task = connection.execute(
                     "SELECT * FROM broker_tasks WHERE task_id = ?", (task_id,),
                 ).fetchone()
@@ -1477,6 +1880,15 @@ class BrokerRegistry:
                     (task_id,),
                 ).fetchone() is not None:
                     raise BrokerError("operation_active", "A Broker operation is still active.", 409)
+                if connection.execute(
+                    "SELECT 1 FROM broker_operations WHERE task_id = ? AND state = 'uncertain' LIMIT 1",
+                    (task_id,),
+                ).fetchone() is not None:
+                    raise BrokerError(
+                        "worker_custody_unresolved", "Uncertain operation custody is not proven.", 409,
+                    )
+                if task["slot_id"] and self._slot_has_other_custody(connection, task["slot_id"], task_id):
+                    raise BrokerError("worker_custody_unresolved", "Quota-slot custody is unresolved.", 409)
                 container = connection.execute(
                     "SELECT container_id FROM broker_containers WHERE task_id = ?", (task_id,),
                 ).fetchone()
@@ -1502,21 +1914,24 @@ class BrokerRegistry:
                     (evidence, f"verified_absent:{evidence}", task_id, allocation_id),
                 )
                 connection.execute(
-                    "UPDATE broker_operations SET state = 'reconciled', updated_at = ? "
-                    "WHERE task_id = ? AND state = 'uncertain'",
-                    (now, task_id),
-                )
-                connection.execute(
                     "UPDATE broker_tasks SET state = 'removed', updated_at = ? WHERE task_id = ?",
                     (now, task_id),
                 )
                 if task["slot_id"]:
-                    connection.execute(
+                    released = connection.execute(
                         "UPDATE broker_slots SET state = 'free', task_id = NULL, allocation_id = NULL, "
                         "owner_token_hash = NULL, release_evidence = ?, updated_at = ? "
-                        "WHERE slot_id = ? AND task_id = ? AND allocation_id = ? AND state != 'free'",
-                        (evidence, now, task["slot_id"], task_id, allocation_id),
+                        "WHERE slot_id = ? AND task_id = ? AND allocation_id = ? "
+                        "AND owner_token_hash = ? AND state IN ('allocated', 'quarantined')",
+                        (evidence, now, task["slot_id"], task_id, allocation_id, task["slot_owner_token_hash"]),
                     )
+                    if released.rowcount != 1:
+                        raise BrokerError(
+                            "worker_custody_unresolved", "Exact quota-slot release was not established.", 409,
+                        )
+                else:
+                    raise BrokerError("worker_custody_unresolved", "Task quota-slot identity is missing.", 409)
+                request.validate(max(now, int(time.time())))
                 connection.commit()
             except BaseException:
                 connection.rollback()
@@ -1528,6 +1943,7 @@ class BrokerRegistry:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                self._fence_pending_slot_release(connection, task_id, now)
                 connection.execute(
                     "UPDATE broker_tasks SET state = 'uncertain', updated_at = ? "
                     "WHERE task_id = ? AND allocation_id = ? AND state = 'cleaning_up'",

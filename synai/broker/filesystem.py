@@ -287,23 +287,34 @@ def read_file(directory: Directory, name: str, maximum: int) -> bytes:
         os.close(descriptor)
 
 
-def write_new(directory: Directory, name: str, data: bytes, mode: int = 0o600) -> None:
+def write_new(
+    directory: Directory, name: str, data: bytes, mode: int = 0o600,
+    *, before_write: Callable[[], None] | None = None,
+) -> None:
+    if before_write is not None:
+        before_write()
     descriptor = directory.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
         view = memoryview(data)
         while view:
             if directory.file_verifier is not None:
                 directory.verify_file(name, descriptor)
+            if before_write is not None:
+                before_write()
             written = os.write(descriptor, view)
             if written <= 0:
                 raise OSError("Filesystem write made no progress")
             view = view[written:]
+        if before_write is not None:
+            before_write()
         os.fsync(descriptor)
         if directory.file_verifier is not None:
             directory.verify_file(name, descriptor)
     finally:
         os.close(descriptor)
     directory.revalidate()
+    if before_write is not None:
+        before_write()
     os.fsync(directory.fd)
 
 
@@ -325,7 +336,7 @@ def walk_files(directory: Directory, prefix: str = "") -> Iterator[tuple[str, by
             raise BrokerError("artifact_unsupported_file", "Workspace contains unsupported filesystem entries.", 422)
 
 
-def remove_tree(directory: Directory) -> None:
+def remove_tree(directory: Directory, *, before_remove: Callable[[], None] | None = None) -> None:
     # Refuse the complete tree before deleting anything when an entry is unsafe.
     for _ in walk_files(directory):
         pass
@@ -334,15 +345,21 @@ def remove_tree(directory: Directory) -> None:
         info = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
         if stat.S_ISDIR(info.st_mode):
             with directory.child_directory(name) as child:
+                if before_remove is not None:
+                    before_remove()
                 os.fchmod(child.fd, 0o700)
-                remove_tree(child)
+                remove_tree(child, before_remove=before_remove)
                 child.revalidate()
+                if before_remove is not None:
+                    before_remove()
                 os.rmdir(name, dir_fd=directory.fd)
         elif stat.S_ISREG(info.st_mode) and info.st_uid == directory.owner_uid:
             descriptor = directory.open(name, os.O_RDONLY | os.O_NONBLOCK)
             try:
                 if mount_identity(descriptor)[:2] != (info.st_dev, info.st_ino):
                     raise BrokerError("filesystem_identity_changed", "Cleanup entry was substituted.", 409)
+                if before_remove is not None:
+                    before_remove()
                 os.unlink(name, dir_fd=directory.fd)
                 directory.forget_file(name)
             finally:

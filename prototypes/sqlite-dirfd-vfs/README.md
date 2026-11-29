@@ -489,6 +489,17 @@ successful physical release when `munmap` itself keeps failing.
 
 ## Owner domain IPC implemented (Class A, not activated, 2026-11-28)
 
+**2026-11-29 correction:** deterministic owner-IPC tests reproduced that an
+authenticated Broker peer could submit fabricated physical-cleanup evidence.
+Both owner-proxy slot release and reconciliation finish now refuse until
+independent cleanup custody is available. Peer claims of worker completion
+or terminal container/task custody, container reservation/binding and
+reconciliation-evidence settlement also refuse; owner-clock authority and
+unresolved-operation fences remain fail-closed. The historical API-compatibility
+and lifecycle results below predate those refusals and do not establish physical
+termination or release authority. The changed protected-owner/VFS fixture has
+not been rerun in a trusted native environment on this diff.
+
 This supersedes the "unimplemented gates" list above only for the items that
 were actually implemented. The text above is kept as history.
 

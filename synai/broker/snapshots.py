@@ -11,7 +11,7 @@ import unicodedata
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from synai.broker.protocol import BrokerError, TaskClaim, canonical_json
 from synai.broker.filesystem import Directory, directory_access, read_file, walk_files, write_new
@@ -178,6 +178,7 @@ def stage_snapshot(
     provenance: SnapshotProvenance,
     *,
     deadline: float | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> Path:
     provenance.validate()
     if (
@@ -192,6 +193,14 @@ def stage_snapshot(
         manifest, provenance.snapshot_id, provenance.snapshot_digest, files,
         expected_project=provenance.project_id, deadline=deadline,
     )
+
+    def checked_mkdir(directory: Directory, name: str) -> Directory:
+        _check_import_authority(deadline, cancelled)
+        return directory.mkdir(name)
+
+    def require_current() -> None:
+        _check_import_authority(deadline, cancelled)
+
     with directory_access(task_root) as root:
         if os.listdir(root.fd):
             raise BrokerError("task_workspace_exists", "Assigned task directory is not empty.", 409)
@@ -200,17 +209,21 @@ def stage_snapshot(
         if available < required:
             raise BrokerError("snapshot_storage_exhausted", "Task workspace has insufficient available storage.", 507)
         staging_name = f".importing-{provenance.import_operation_id}"
-        with root.mkdir(staging_name) as staging:
-            write_new(staging, "manifest.json", canonical_json(manifest), 0o400)
-            write_new(staging, "provenance.json", canonical_json(provenance.to_dict()), 0o400)
-            with staging.mkdir("snapshot") as source, staging.mkdir("workspace") as work:
+        with checked_mkdir(root, staging_name) as staging:
+            _check_import_authority(deadline, cancelled)
+            write_new(staging, "manifest.json", canonical_json(manifest), 0o400, before_write=require_current)
+            _check_import_authority(deadline, cancelled)
+            write_new(
+                staging, "provenance.json", canonical_json(provenance.to_dict()), 0o400,
+                before_write=require_current,
+            )
+            with checked_mkdir(staging, "snapshot") as source, checked_mkdir(staging, "workspace") as work:
                 state = {"allocated_bytes": 0, "inodes": 6}
                 for entry in manifest["files"]:
-                    if time.monotonic() > deadline:
-                        raise BrokerError("snapshot_deadline", "Snapshot import exceeded its deadline.", 503)
+                    _check_import_authority(deadline, cancelled)
                     path = validate_relative_path(entry["path"])
-                    _stage_file(source, path, files[path], 0o400, state, deadline)
-                    _stage_file(work, path, files[path], 0o600, state, deadline)
+                    _stage_file(source, path, files[path], 0o400, state, deadline, cancelled)
+                    _stage_file(work, path, files[path], 0o600, state, deadline, cancelled)
                 source_allocated, _ = _verify_tree(
                     source, manifest, deadline, allocated_limit=MAX_ALLOCATED_STAGING_BYTES,
                 )
@@ -231,21 +244,23 @@ def stage_snapshot(
                     raise BrokerError("snapshot_storage_limit", "Task staging allocated blocks exceed their hard bound.", 413)
                 os.fsync(staging.fd)
             # Keep workspace publication last. Until it exists the task cannot become ready.
-            _check_import_deadline(deadline)
+            _check_import_authority(deadline, cancelled)
             os.rename("snapshot", "snapshot", src_dir_fd=staging.fd, dst_dir_fd=root.fd)
             with root.child_directory("snapshot") as source:
-                _make_immutable(source, deadline)
+                _make_immutable(source, deadline, cancelled)
             for name in ("manifest.json", "provenance.json"):
+                _check_import_authority(deadline, cancelled)
                 os.rename(name, name, src_dir_fd=staging.fd, dst_dir_fd=root.fd)
             os.fsync(staging.fd)
             os.fsync(root.fd)
-            _check_import_deadline(deadline)
+            _check_import_authority(deadline, cancelled)
             os.rename("workspace", "workspace", src_dir_fd=staging.fd, dst_dir_fd=root.fd)
             os.fsync(staging.fd)
             os.fsync(root.fd)
+            _check_import_authority(deadline, cancelled)
             os.rmdir(staging_name, dir_fd=root.fd)
             os.fsync(root.fd)
-            _check_import_deadline(deadline)
+            _check_import_authority(deadline, cancelled)
         return root.path / "workspace"
 
 
@@ -256,19 +271,18 @@ def _stage_file(
     mode: int,
     state: dict[str, int] | None = None,
     deadline: float | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> None:
     if state is None:
         state = {"allocated_bytes": 0, "inodes": 0}
     parts = PurePosixPath(path).parts
     if len(parts) == 1:
-        if deadline is not None and time.monotonic() > deadline:
-            raise BrokerError("snapshot_deadline", "Snapshot import exceeded its deadline.", 503)
+        _check_import_authority(deadline, cancelled)
         descriptor = root.open(parts[0], os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         try:
             view = memoryview(data)
             while view:
-                if deadline is not None and time.monotonic() > deadline:
-                    raise BrokerError("snapshot_deadline", "Snapshot import exceeded its deadline.", 503)
+                _check_import_authority(deadline, cancelled)
                 written = os.write(descriptor, view)
                 if written <= 0:
                     raise OSError("Snapshot staging write made no progress")
@@ -286,6 +300,7 @@ def _stage_file(
         root.revalidate()
         os.fsync(root.fd)
         return
+    _check_import_authority(deadline, cancelled)
     try:
         child = root.mkdir(parts[0])
         if state is not None:
@@ -296,24 +311,27 @@ def _stage_file(
     except FileExistsError:
         child = root.child_directory(parts[0])
     with child:
-        _stage_file(child, "/".join(parts[1:]), data, mode, state, deadline)
+        _stage_file(child, "/".join(parts[1:]), data, mode, state, deadline, cancelled)
 
 
-def _check_import_deadline(deadline: float) -> None:
-    if time.monotonic() >= deadline:
+def _check_import_authority(deadline: float | None, cancelled: Callable[[], bool] | None = None) -> None:
+    if cancelled is not None and cancelled():
+        raise BrokerError("snapshot_cancelled", "Snapshot import authority was cancelled.", 409)
+    if deadline is not None and time.monotonic() >= deadline:
         raise BrokerError("snapshot_deadline", "Snapshot import exceeded its deadline.", 503)
 
 
-def _make_immutable(directory: Directory, deadline: float) -> None:
-    _check_import_deadline(deadline)
+def _make_immutable(directory: Directory, deadline: float, cancelled: Callable[[], bool] | None = None) -> None:
+    _check_import_authority(deadline, cancelled)
     for name in os.listdir(directory.fd):
         info = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
         if stat.S_ISDIR(info.st_mode):
             with directory.child_directory(name) as child:
-                _make_immutable(child, deadline)
+                _make_immutable(child, deadline, cancelled)
         elif not stat.S_ISREG(info.st_mode):
             raise BrokerError("snapshot_file_invalid", "Snapshot entry changed during staging.", 409)
     directory.revalidate()
+    _check_import_authority(deadline, cancelled)
     os.fchmod(directory.fd, 0o500)
     os.fsync(directory.fd)
 

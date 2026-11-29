@@ -7,9 +7,11 @@ surface and fail-closed behaviour of the non-activated owner component.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
+import sqlite3
 import struct
 import tempfile
 import threading
@@ -17,16 +19,25 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from cryptography.hazmat.primitives import serialization
 
 from synai.broker import registry_owner as owner_module
-from synai.broker.protocol import BrokerError, sign_claim
+from synai.broker.protocol import BrokerError, sign_claim, verify_claim
+from synai.broker.reconciliation import (
+    ReconciliationRequest,
+    sign_reconciliation_request,
+    verify_reconciliation_request,
+)
 from synai.broker.registry import BrokerRegistry, RegistryTrust
 from synai.broker.registry_owner import (
     MAC_BYTES, MAGIC, NONCE_BYTES, OPERATIONS, OwnerRow, RegistryOwnerClient,
     RegistryOwnerServer, _handshake_mac,
 )
-from tests.test_broker import CLAIM_PRIVATE, claim, config
+from tests.test_broker import CLAIM_PRIVATE, CLAIM_PUBLIC, claim, config
+from tests.test_broker_reconciliation import HASH, SIGNER, reconciliation_request
 
 
 KEY = bytes(range(1, 33))
@@ -84,6 +95,230 @@ class OwnerHarness:
                 raise AssertionError("owner connection thread did not finish")
 
 
+class RegistryOwnerProxyCompatibilityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.registry = Mock(spec=BrokerRegistry)
+        self.registry.storage_owner = (EUID, EGID)
+        self.registry.config = SimpleNamespace(service_uid=BROKER_UID)
+        self.server = RegistryOwnerServer(
+            self.registry, KEY, broker_uid=BROKER_UID, peer_credentials=broker_credentials,
+            frame_timeout=2.0,
+        )
+        self.harness = OwnerHarness(self.server)
+        self.addCleanup(self.harness.join)
+
+    def test_quarantined_identity_uses_authenticated_owner_proxy(self):
+        client = self.harness.client()
+        client.bind_quarantined_container(TASK, ALLOCATION, "c" * 64)
+        self.registry.bind_quarantined_container.assert_called_once_with(TASK, ALLOCATION, "c" * 64)
+
+    def test_exact_reconciliation_request_is_refused_through_authenticated_owner_proxy(self):
+        client = self.harness.client()
+        request = reconciliation_request()
+        with self.assertRaises(BrokerError) as refused:
+            client.finish_reconciliation(request, "evidence")
+        self.assertEqual(refused.exception.code, "registry_owner_custody_unverified")
+        self.registry.finish_reconciliation.assert_not_called()
+
+    def test_owner_ignores_peer_clock_for_claim_and_reconciliation(self):
+        client = self.harness.client()
+        future = int(time.time()) + 60
+        client.consume_request_nonce("a" * 32, future + 3600)
+        nonce_time = self.registry.consume_request_nonce.call_args.args[1]
+        self.assertLessEqual(abs(nonce_time - int(time.time())), 2)
+        selected = claim("status", {}, now=future)
+
+        def verify_task(request, signature, now=None, *, eligible_slot_ids=None):
+            verify_claim(request, signature, CLAIM_PUBLIC, now)
+            return "a" * 64
+
+        self.registry.authorize.side_effect = verify_task
+        with self.assertRaises(BrokerError) as refused:
+            client.authorize(selected, sign_claim(selected, CLAIM_PRIVATE), now=future)
+        self.assertEqual(refused.exception.code, "claim_invalid")
+
+        request = reconciliation_request(now=future)
+
+        def verify_reconciliation(body, signature, now):
+            verify_reconciliation_request(
+                ReconciliationRequest.from_dict(body), signature, CLAIM_PUBLIC, now,
+            )
+            return {}
+
+        self.registry.begin_reconciliation.side_effect = verify_reconciliation
+        with self.assertRaises(BrokerError) as refused:
+            client.begin_reconciliation(request.to_dict(), sign_reconciliation_request(request, SIGNER), future)
+        self.assertEqual(refused.exception.code, "reconciliation_request_expired")
+
+    def test_owner_refuses_unproven_container_and_reconciliation_custody(self):
+        self.registry.task_has_unresolved_operations.return_value = False
+        client = self.harness.client()
+        for operation in (
+            lambda: client.reserve_container(TASK, ALLOCATION),
+            lambda: client.bind_container(TASK, ALLOCATION, "c" * 64),
+            lambda: client.transition(TASK, "running"),
+            lambda: client.store_reconciliation_evidence("4" * 32, "{}"),
+        ):
+            with self.subTest(operation=operation):
+                with self.assertRaises(BrokerError) as refused:
+                    operation()
+                self.assertEqual(refused.exception.code, "registry_owner_custody_unverified")
+        self.registry.reserve_container.assert_not_called()
+        self.registry.bind_container.assert_not_called()
+        self.registry.store_reconciliation_evidence.assert_not_called()
+
+    def test_owner_proxy_does_not_invent_containment_custody(self):
+        client = self.harness.client()
+        with self.assertRaises(BrokerError) as refused:
+            client.begin_containment(TASK, allow_removed=True)
+        self.assertEqual(refused.exception.code, "worker_custody_unresolved")
+        with self.assertRaises(BrokerError):
+            client._call("begin_containment", task_id=TASK)
+        self.registry.begin_containment.assert_not_called()
+
+
+class RegistryOwnerUntrustedEvidenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.db = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE broker_tasks (
+                task_id TEXT PRIMARY KEY, allocation_id TEXT, snapshot_digest TEXT, image_digest TEXT,
+                profile TEXT, lease_generation INTEGER, fencing_token_hash TEXT, state TEXT,
+                updated_at INTEGER, slot_id TEXT, slot_owner_token_hash TEXT
+            );
+            CREATE TABLE broker_slots (
+                slot_id TEXT PRIMARY KEY, state TEXT, task_id TEXT, allocation_id TEXT,
+                owner_token_hash TEXT, release_evidence TEXT, updated_at INTEGER
+            );
+            CREATE TABLE broker_containers (
+                task_id TEXT PRIMARY KEY, allocation_id TEXT, image_digest TEXT, snapshot_digest TEXT,
+                resource_profile TEXT, container_id TEXT, lifecycle_state TEXT, cleanup_evidence TEXT,
+                reconciliation_evidence TEXT
+            );
+            CREATE TABLE broker_operations (
+                task_id TEXT, operation_id TEXT, claim_id TEXT, kind TEXT, state TEXT,
+                created_at INTEGER, updated_at INTEGER
+            );
+            CREATE TABLE broker_reconciliation_requests (
+                request_id TEXT PRIMARY KEY, task_id TEXT, allocation_id TEXT, mode TEXT,
+                lease_generation INTEGER, request_digest TEXT, evidence_json TEXT, created_at INTEGER
+            );
+        """)
+        self.request = reconciliation_request(task_id=TASK, allocation_id=ALLOCATION)
+        self.db.execute(
+            "INSERT INTO broker_tasks VALUES (?, ?, ?, ?, ?, 1, ?, 'ready', 0, 'slot', ?)",
+            (TASK, ALLOCATION, HASH, self.request.image_digest, self.request.resource_profile, "b" * 64, "c" * 64),
+        )
+        self.db.execute(
+            "INSERT INTO broker_slots VALUES ('slot', 'allocated', ?, ?, ?, NULL, 0)",
+            (TASK, ALLOCATION, "c" * 64),
+        )
+        registry = object.__new__(BrokerRegistry)
+        registry.failure_code = None
+        registry.trust = RegistryTrust.COMPLETE
+        registry.storage_owner = (EUID, EGID)
+        registry.config = SimpleNamespace(
+            service_uid=BROKER_UID,
+            claim_key=SIGNER.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw),
+        )
+
+        @contextlib.contextmanager
+        def connect():
+            yield self.db
+
+        registry.connect = connect
+        server = RegistryOwnerServer(registry, KEY, broker_uid=BROKER_UID, peer_credentials=broker_credentials)
+        self.harness = OwnerHarness(server)
+        self.addCleanup(self.harness.join)
+
+    def test_authenticated_peer_cannot_fabricate_reconciliation_cleanup(self):
+        client = self.harness.client()
+        client.begin_reconciliation(
+            self.request.to_dict(), sign_reconciliation_request(self.request, SIGNER), int(time.time()),
+        )
+        with self.assertRaises(BrokerError) as refused:
+            client.finish_reconciliation(self.request, "fabricated-cleanup-evidence")
+        self.assertEqual(refused.exception.code, "registry_owner_custody_unverified")
+        self.assertEqual(self.db.execute("SELECT state FROM broker_slots").fetchone()[0], "quarantined")
+
+    def test_authenticated_peer_cannot_fabricate_normal_slot_release(self):
+        self.db.execute("UPDATE broker_tasks SET state = 'removed'")
+        self.db.execute("UPDATE broker_slots SET state = 'release_pending'")
+        client = self.harness.client()
+        with self.assertRaises(BrokerError) as refused:
+            client.release_slot(TASK, "fabricated-cleanup-evidence")
+        self.assertEqual(refused.exception.code, "registry_owner_custody_unverified")
+        self.assertEqual(self.db.execute("SELECT state FROM broker_slots").fetchone()[0], "release_pending")
+
+    def test_authenticated_peer_cannot_claim_worker_completion(self):
+        self.db.execute("ALTER TABLE broker_operations ADD COLUMN result_json TEXT")
+        self.db.execute(
+            "INSERT INTO broker_operations(task_id, operation_id, claim_id, kind, state, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'prepare', 'running', 0, 0)",
+            (TASK, "2" * 32, "3" * 32),
+        )
+        client = self.harness.client()
+        for state in ("completed", "failed_before_effects"):
+            with self.subTest(state=state):
+                with self.assertRaises(BrokerError) as refused:
+                    client.complete_operation("2" * 32, state)
+                self.assertEqual(refused.exception.code, "registry_owner_custody_unverified")
+                self.assertEqual(self.db.execute("SELECT state FROM broker_operations").fetchone()[0], "running")
+        client.complete_operation("2" * 32, "uncertain")
+        self.assertEqual(self.db.execute("SELECT state FROM broker_operations").fetchone()[0], "uncertain")
+
+    def test_authenticated_peer_cannot_bypass_unresolved_preparation_custody(self):
+        self.db.execute(
+            "INSERT INTO broker_operations(task_id, operation_id, claim_id, kind, state, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'prepare', 'running', 0, 0)",
+            (TASK, "2" * 32, "3" * 32),
+        )
+        self.db.execute("UPDATE broker_tasks SET state = 'preparing'")
+        client = self.harness.client()
+        with self.assertRaises(BrokerError) as refused:
+            client.transition(TASK, "ready")
+        self.assertEqual(refused.exception.code, "registry_owner_custody_unverified")
+        self.assertEqual(self.db.execute("SELECT state FROM broker_tasks").fetchone()[0], "preparing")
+        self.db.execute("UPDATE broker_tasks SET state = 'ready'")
+        with self.assertRaises(BrokerError) as refused:
+            client.reserve_container(TASK, ALLOCATION)
+        self.assertEqual(refused.exception.code, "registry_owner_custody_unverified")
+        self.assertTrue(client.task_has_other_unresolved_operations(TASK, "4" * 32))
+        self.assertFalse(client.task_has_other_unresolved_operations(TASK, "2" * 32))
+
+    def test_authenticated_peer_cannot_claim_container_or_task_removal(self):
+        self.db.execute("ALTER TABLE broker_containers ADD COLUMN termination_evidence TEXT")
+        self.db.execute(
+            "INSERT INTO broker_containers(task_id, allocation_id, container_id, lifecycle_state) "
+            "VALUES (?, ?, ?, 'owned')",
+            (TASK, ALLOCATION, "c" * 64),
+        )
+        client = self.harness.client()
+        for state in ("terminated", "removed"):
+            for operation in (
+                lambda: client.mark_container(TASK, state, cleanup="fabricated"),
+                lambda: client.record_reconciliation(TASK, state, "fabricated"),
+            ):
+                with self.subTest(state=state, operation=operation):
+                    with self.assertRaises(BrokerError) as refused:
+                        operation()
+                    self.assertEqual(refused.exception.code, "registry_owner_custody_unverified")
+                    self.assertEqual(self.db.execute("SELECT lifecycle_state FROM broker_containers").fetchone()[0],
+                                     "owned")
+        client.mark_container(TASK, "quarantined")
+        with self.assertRaises(BrokerError) as refused:
+            client.mark_container(TASK, "owned")
+        self.assertEqual(refused.exception.code, "registry_owner_custody_unverified")
+        self.assertEqual(self.db.execute("SELECT lifecycle_state FROM broker_containers").fetchone()[0], "quarantined")
+        client.transition(TASK, "cleaning_up")
+        with self.assertRaises(BrokerError) as refused:
+            client.transition(TASK, "removed")
+        self.assertEqual(refused.exception.code, "registry_owner_custody_unverified")
+        self.assertEqual(self.db.execute("SELECT state FROM broker_tasks").fetchone()[0], "cleaning_up")
+
+
 class RegistryOwnerTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -113,7 +348,7 @@ class RegistryOwnerTestCase(unittest.TestCase):
 
 
 class RegistryOwnerProtocolTests(RegistryOwnerTestCase):
-    def test_complete_lifecycle_through_owner_preserves_ledger_semantics_and_restart(self):
+    def test_lifecycle_through_owner_retains_unverified_slot_across_restart(self):
         client = self.harness.client()
         prepare = claim("prepare", {}, task_id=TASK)
         digest = client.authorize(prepare, sign_claim(prepare, CLAIM_PRIVATE))
@@ -122,12 +357,16 @@ class RegistryOwnerProtocolTests(RegistryOwnerTestCase):
             client.authorize(prepare, sign_claim(prepare, CLAIM_PRIVATE))
         self.assertEqual((replay.exception.code, replay.exception.status_code), ("operation_replayed", 409))
         self.assertIsNone(client.latched)
-        client.complete_operation(prepare.operation_id, "completed")
+        with self.assertRaises(BrokerError) as custody:
+            client.complete_operation(prepare.operation_id, "completed")
+        self.assertEqual(custody.exception.code, "registry_owner_custody_unverified")
+        # This synthetic settled state only exercises later owner-protocol calls.
+        self.registry.complete_operation(prepare.operation_id, "completed")
         with self.assertRaises(ValueError):
             client.complete_operation(prepare.operation_id, "not-a-state")
         with self.assertRaises(BrokerError) as invalid:
             client.transition(TASK, "removed")
-        self.assertEqual(invalid.exception.code, "task_transition_invalid")
+        self.assertEqual(invalid.exception.code, "registry_owner_custody_unverified")
         client.transition(TASK, "ready")
         slot = client.task_slot(TASK)
         self.assertEqual((slot["state"], slot["task_id"]), ("allocated", TASK))
@@ -135,8 +374,10 @@ class RegistryOwnerProtocolTests(RegistryOwnerTestCase):
         self.assertFalse(client.slot_inventory_matches(
             replace(self.registry.config.quota_slots[0], project_id=1),
         ))
-        client.reserve_container(TASK, ALLOCATION)
-        client.bind_container(TASK, ALLOCATION, "c" * 64)
+        with self.assertRaises(BrokerError):
+            client.reserve_container(TASK, ALLOCATION)
+        self.registry.reserve_container(TASK, ALLOCATION)
+        self.registry.bind_container(TASK, ALLOCATION, "c" * 64)
         owned = client.owned_container(TASK)
         self.assertIsInstance(owned, OwnerRow)
         self.assertEqual((owned["container_id"], owned["task_state"]), ("c" * 64, "ready"))
@@ -148,16 +389,24 @@ class RegistryOwnerProtocolTests(RegistryOwnerTestCase):
         removal = self.authorized(client, "remove")
         client.begin_operation(removal)
         client.transition(TASK, "cleaning_up")
-        client.mark_container(TASK, "removed", cleanup="owner-ipc-fixture")
-        client.transition(TASK, "removed")
+        with self.assertRaises(BrokerError):
+            client.mark_container(TASK, "removed", cleanup="owner-ipc-fixture")
+        with self.assertRaises(BrokerError):
+            client.transition(TASK, "removed")
+        self.registry.mark_container(TASK, "removed", cleanup="owner-ipc-fixture")
+        self.registry.transition(TASK, "removed")
         client.mark_slot_release_pending(TASK, removal, "owner-ipc-fixture")
         self.assertTrue(client.has_pending_slot_releases())
         self.assertEqual(client.pending_slot_releases()[0]["task_state"], "removed")
-        client.complete_operation(removal, "completed")
-        client.release_slot(TASK, "owner-ipc-fixture")
+        with self.assertRaises(BrokerError):
+            client.complete_operation(removal, "completed")
+        self.registry.complete_operation(removal, "completed")
+        with self.assertRaises(BrokerError) as refused:
+            client.release_slot(TASK, "owner-ipc-fixture")
+        self.assertEqual(refused.exception.code, "registry_owner_custody_unverified")
         client.verify_ownership()
         self.assertFalse(client.task_has_unresolved_operations(TASK))
-        self.assertEqual(client.slot_configurations()[0]["state"], "free")
+        self.assertEqual(client.slot_configurations()[0]["state"], "release_pending")
         self.assertEqual(client.task(TASK)["state"], "removed")
         self.assertEqual(client.status()["state"], RegistryTrust.RECOVERABLE.value)
         self.assertEqual(self.sidecars(), set())
@@ -170,13 +419,13 @@ class RegistryOwnerProtocolTests(RegistryOwnerTestCase):
         self.addCleanup(restarted.close)
         restarted.initialize(storage_verified=True)
         self.assertEqual(restarted.task(TASK)["state"], "removed")
-        self.assertEqual(restarted.slot_configurations()[0]["state"], "free")
+        self.assertEqual(restarted.slot_configurations()[0]["state"], "release_pending")
 
     def test_complete_historical_collection_is_chunked_and_reassembled_intact(self):
         client = self.harness.client()
         prepare = claim("prepare", {}, task_id=TASK)
         client.authorize(prepare, sign_claim(prepare, CLAIM_PRIVATE))
-        client.complete_operation(prepare.operation_id, "completed")
+        self.registry.complete_operation(prepare.operation_id, "completed")
         client.transition(TASK, "ready")
         evidence = "e" * (3 * owner_module.MAX_FRAME_PAYLOAD + 17)
         status = self.authorized(client, "status")

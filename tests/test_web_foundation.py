@@ -305,7 +305,10 @@ class WebFoundationTests(unittest.TestCase):
         self.assertFalse(any("/tools" in path for path in paths))
         self.assertEqual(
             {path for path in paths if "/execute" in path},
-            {"/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute"},
+            {
+                "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute",
+                "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute/reserve",
+            },
         )
         project_methods = {
             method

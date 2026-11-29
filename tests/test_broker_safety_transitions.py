@@ -92,14 +92,14 @@ class SafetyTransitionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((handler.authority.path / "broker.log").read_bytes(), b"")
         self.assertEqual(self.service.registry.container_record(self.record["task_id"])["lifecycle_state"], "terminated")
 
-    async def test_logging_and_quarantine_write_failure_still_attempt_containment(self):
+    async def test_logging_and_quarantine_write_failure_refuses_unfenced_containment(self):
         with self.failing_logging() as handler, patch.object(
             self.service.registry, "quarantine_all_for_storage_loss",
             side_effect=sqlite3.OperationalError("write unavailable"),
         ):
             await self.loss()
             self.assertTrue(handler.failed)
-        self.service.runtime.contain_recorded.assert_awaited_once()
+        self.service.runtime.contain_recorded.assert_not_awaited()
         self.assertEqual(self.service.registry.container_record(self.record["task_id"])["lifecycle_state"], "owned")
         self.assertIn("storage_containment_unconfirmed", self.service.readiness.reasons)
         self.assertIn("operator_intervention_required", self.service.readiness.reasons)

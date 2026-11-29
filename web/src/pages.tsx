@@ -31,7 +31,7 @@ import {
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ApiError, apiRequest, currentSessionGeneration, notifySessionExpired } from "./api/client";
 import { useResource } from "./api/useResource";
-import { clearPendingTask, readPendingTask, savePendingTask, verifyPendingTask, type TaskCreationAttempt } from "./api/taskCreation";
+import { readTaskCreationRecovery, useTaskCreationRecovery, type TaskCreationAttempt } from "./api/taskCreation";
 import type {
   ChatConversationListResponse,
   ChatConversationResponse,
@@ -47,6 +47,7 @@ import type {
   ProductionTaskCommandResponse,
   ProductionTaskDecisionResponse,
   ProductionTaskDetailResponse,
+  ProductionTaskExecutionReservationRequest,
   ProductionTaskEventsResponse,
   ProductionTaskListResponse,
   ProductionTaskSummaryResponse,
@@ -1083,6 +1084,31 @@ function draftKey(conversationId?: string, projectId?: string) {
   return conversationId ?? `new:${projectId ?? "general"}`;
 }
 
+async function withTaskDeadline<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let timer: number | undefined;
+  try {
+    return await Promise.race([
+      request(controller.signal),
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          reject(new Error("Task request timed out."));
+          controller.abort();
+        }, 8000);
+      }),
+    ]);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function taskFailureMessage(cause: unknown, fallback: string): string {
+  if (cause instanceof ApiError && cause.code === "csrf_rejected") {
+    return "Browser verification changed or expired. Reload this tab before deliberately retrying; no action was retried.";
+  }
+  return cause instanceof Error ? cause.message : fallback;
+}
+
 export function AgentTasksPage() {
   const projects = useResource<LogicalProjectListResponse>("/api/v1/logical-projects");
   const capability = useResource<ProductionTaskCapabilityResponse>("/api/v1/production-tasks/capability");
@@ -1096,17 +1122,8 @@ export function AgentTasksPage() {
   const [busy, setBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [createNotice, setCreateNotice] = useState<string | null>(null);
-  const [recovery] = useState(() => {
-    if (!auth.sessionBinding) return { kind: "error" as const, message: "Session binding is unavailable." };
-    try {
-      return readPendingTask(auth.sessionBinding);
-    } catch (cause) {
-      return { kind: "error" as const, message: cause instanceof Error ? cause.message : "Pending task state is unavailable." };
-    }
-  });
-  const [uncertainCreate, setUncertainCreate] = useState<TaskCreationAttempt | null>(
-    () => recovery.kind === "owned" ? recovery.attempt : null,
-  );
+  const recovery = useTaskCreationRecovery(auth.sessionBinding);
+  const [uncertainCreate, setUncertainCreate] = useState<TaskCreationAttempt | null>(null);
   const [listRevision, setListRevision] = useState(0);
   const createKey = useRef<string | null>(null);
   const projectEpoch = useRef(0);
@@ -1124,45 +1141,62 @@ export function AgentTasksPage() {
   const snapshots = useResource<SnapshotListResponse>(selectedProject ? `/api/v1/logical-projects/${selectedProject}/snapshots` : null);
   const enabled = capability.data?.admission_available === true && capability.data.execution_available === true;
   const target = capability.data?.targets?.find((item) => item.target_id === targetId);
+  const pendingCreation = recovery.state?.pending;
+  const creationExhausted = recovery.state?.generation === Number.MAX_SAFE_INTEGER;
+  useEffect(() => {
+    if (recovery.state && uncertainCreate
+      && (recovery.state.pending || recovery.state.generation !== uncertainCreate.generation)) {
+      setUncertainCreate(null);
+      createKey.current = null;
+    }
+  }, [recovery.state, uncertainCreate]);
   const create = async (retry?: TaskCreationAttempt) => {
-    if (!enabled || !auth.csrfToken || !auth.sessionBinding || busy || recovery.kind === "foreign" || recovery.kind === "error") return;
-    if (!retry && (uncertainCreate || !selectedProject || !selectedSnapshot || !target || !goal.trim())) return;
+    if (!enabled || !auth.csrfToken || !auth.sessionBinding || busy || !recovery.state || recovery.error || recovery.state.pending) return;
+    if (!retry && (creationExhausted || uncertainCreate || !selectedProject || !selectedSnapshot || !target || !goal.trim())) return;
+    if (retry && retry.generation !== recovery.state.generation) return;
     const idempotencyKey = retry?.idempotencyKey ?? createKey.current ?? taskRequestKey();
     if (!retry) createKey.current = idempotencyKey;
     const attempt = retry ?? {
       projectId: selectedProject, snapshotId: selectedSnapshot, targetId, goal, idempotencyKey,
+      generation: recovery.state.generation,
     };
     const binding = auth.sessionBinding;
+    const csrfToken = auth.csrfToken;
     const generation = currentSessionGeneration();
     const epoch = projectEpoch.current;
-    try {
-      if (retry) {
-        if (readPendingTask(binding).kind === "empty") savePendingTask(binding, attempt);
-        verifyPendingTask(binding, attempt);
-      }
-      else {
-        savePendingTask(binding, attempt);
-        setUncertainCreate(attempt);
-      }
-    } catch (cause) {
-      setCreateError(`${retry ? "The original task creation outcome remains unknown. This retry" : "Task creation"} was not sent because recovery state could not be saved or verified: ${cause instanceof Error ? cause.message : "Storage unavailable."}${retry ? " Do not reload or close this tab; reconcile the original creation before submitting another task." : ""}`);
-      return;
-    }
+    const superseded = (taskId?: string) => {
+      const current = recovery.current();
+      if (!current) return true;
+      if (current.generation !== attempt.generation) return true;
+      const pending = current.pending;
+      return !!pending && (pending.project_id !== attempt.projectId || pending.snapshot_id !== attempt.snapshotId
+        || pending.target_id !== attempt.targetId || pending.goal !== attempt.goal
+        || pending.idempotency_key !== attempt.idempotencyKey || (!!taskId && pending.task_id !== taskId));
+    };
+    const noteSuperseded = () => {
+      setUncertainCreate(null);
+      setCreateNotice("A newer or different task creation was observed. Review the current server recovery record.");
+    };
+    setUncertainCreate(attempt);
     setBusy(true);
     setCreateError(null);
     setCreateNotice(null);
     try {
-      const task = await apiRequest<unknown>(
+      const task = await withTaskDeadline((signal) => apiRequest<unknown>(
         `/api/v1/logical-projects/${attempt.projectId}/production-tasks`,
-        { method: "POST", headers: { "X-SynAI-Session-Binding": binding }, body: JSON.stringify({ snapshot_id: attempt.snapshotId, target_id: attempt.targetId, goal: attempt.goal, idempotency_key: attempt.idempotencyKey }) },
-        auth.csrfToken,
-      );
+        { method: "POST", signal, headers: { "X-SynAI-Session-Binding": binding }, body: JSON.stringify({ snapshot_id: attempt.snapshotId, target_id: attempt.targetId, goal: attempt.goal, idempotency_key: attempt.idempotencyKey, creation_generation: attempt.generation }) },
+        csrfToken,
+      ));
       if (!taskPageActive.current || generation !== currentSessionGeneration()) return;
       if (!validCreatedTask(task, attempt)) throw new Error("Task response is invalid or has the wrong authority.");
-      try {
-        clearPendingTask(binding, attempt);
-      } catch (cause) {
-        setCreateError(`Task was created, but recovery state could not be cleared: ${cause instanceof Error ? cause.message : "Storage unavailable."}`);
+      const confirmed = await withTaskDeadline((signal) => readTaskCreationRecovery(binding, signal));
+      if (!taskPageActive.current || generation !== currentSessionGeneration()) return;
+      const pending = confirmed.pending;
+      if (confirmed.generation !== attempt.generation || !pending || pending.task_id !== task.task_id
+        || pending.project_id !== attempt.projectId || pending.snapshot_id !== attempt.snapshotId
+        || pending.target_id !== attempt.targetId || pending.goal !== attempt.goal
+        || pending.idempotency_key !== attempt.idempotencyKey || superseded(task.task_id)) {
+        noteSuperseded();
         return;
       }
       setUncertainCreate(null);
@@ -1177,23 +1211,55 @@ export function AgentTasksPage() {
       setListRevision((value) => value + 1);
     } catch (cause) {
       if (!taskPageActive.current || generation !== currentSessionGeneration()) return;
-      const message = cause instanceof Error ? cause.message : "Task could not be created.";
+      if (superseded()) {
+        noteSuperseded();
+        return;
+      }
+      const message = taskFailureMessage(cause, "Task could not be created.");
       const ambiguous = !!retry || !(cause instanceof ApiError) || cause.status >= 500 || cause.status === 408
         || cause.code === "invalid_response" || cause.code === "session_changed";
       if (ambiguous) {
         setUncertainCreate(attempt);
-        setCreateError(`Creation outcome for project ${attempt.projectId} is unknown. Retry the original request rather than creating a duplicate. ${message}`);
+        setCreateError(`Creation outcome for project ${attempt.projectId} is unknown. Check the server recovery record or retry the original request. ${message}`);
       } else {
-        try {
-          clearPendingTask(binding, attempt);
-          setUncertainCreate(null);
-          setCreateError(`Task creation for project ${attempt.projectId} failed: ${message}`);
-        } catch (storageCause) {
-          setCreateError(`Task creation was refused, but recovery state could not be cleared: ${storageCause instanceof Error ? storageCause.message : "Storage unavailable."}`);
-        }
+        setUncertainCreate(null);
+        setCreateError(`Task creation for project ${attempt.projectId} failed: ${message}`);
       }
     } finally {
-      setBusy(false);
+      if (taskPageActive.current && generation === currentSessionGeneration()) {
+        recovery.refresh();
+        setBusy(false);
+      }
+    }
+  };
+  const acknowledgeCreation = async () => {
+    const pending = recovery.state?.pending;
+    if (!pending || !recovery.state || recovery.error || !auth.csrfToken || !auth.sessionBinding || busy) return;
+    const generation = currentSessionGeneration();
+    const recoveryGeneration = recovery.state.generation;
+    const binding = auth.sessionBinding;
+    const csrfToken = auth.csrfToken;
+    setBusy(true);
+    setCreateError(null);
+    try {
+      await withTaskDeadline((signal) => apiRequest("/api/v1/production-task-creation/acknowledge", {
+        method: "POST", signal, headers: { "X-SynAI-Session-Binding": binding },
+        body: JSON.stringify({ task_id: pending.task_id, generation: recoveryGeneration }),
+      }, csrfToken));
+      if (!taskPageActive.current || generation !== currentSessionGeneration()) return;
+      setUncertainCreate(null);
+      createKey.current = null;
+      setCreateNotice(`Task ${pending.task_id.slice(0, 12)} was acknowledged. It remains in its project records.`);
+    } catch (cause) {
+      if (!taskPageActive.current || generation !== currentSessionGeneration()) return;
+      const message = taskFailureMessage(cause, "Task creation acknowledgment could not be confirmed.");
+      const ambiguous = !(cause instanceof ApiError) || cause.status >= 500 || cause.status === 408 || cause.code === "invalid_response";
+      setCreateError(ambiguous ? `Acknowledgment outcome is unknown. Check the server recovery record. ${message}` : message);
+    } finally {
+      if (taskPageActive.current && generation === currentSessionGeneration()) {
+        recovery.refresh({ binding, taskId: pending.task_id, generation: recoveryGeneration });
+        setBusy(false);
+      }
     }
   };
   return <section className="page-stack"><PageHeading eyebrow="Supervised workflow" title="Agent Tasks">Agent Tasks are separate from Chat. This workbench does not modify the original project.</PageHeading>
@@ -1222,17 +1288,32 @@ export function AgentTasksPage() {
           {capability.data?.targets?.map((item) => <option key={item.target_id} value={item.target_id}>{item.target_id.slice(0, 12)} · {item.image_profile_id} · {item.resource_profile}</option>)}
         </select>
         <p className="small-note">{target ? `Image ${target.image_digest} · profile ${target.image_profile_id} · resources ${target.resource_profile}. Model routes are selected during planning.` : "Model route and execution profile are determined by the server. The draft is not submitted until task creation."}</p>
-        <Button type="button" onClick={() => void create()} disabled={!enabled || !auth.csrfToken || !auth.sessionBinding || !selectedProject || !selectedSnapshot || !target || !goal.trim() || busy || !!uncertainCreate || recovery.kind === "foreign" || recovery.kind === "error"}>
+        <Button type="button" onClick={() => void create()} disabled={!enabled || !auth.csrfToken || !auth.sessionBinding || !selectedProject || !selectedSnapshot || !target || !goal.trim() || busy || !!uncertainCreate || !recovery.state || !!recovery.state.pending || !!recovery.error || creationExhausted}>
           {busy ? "Creating…" : enabled ? "Create supervised task" : "Create task — execution unavailable"}
         </Button>
-        {uncertainCreate && <Button type="button" variant="secondary" onClick={() => void create(uncertainCreate)}
-          disabled={!enabled || !auth.csrfToken || !auth.sessionBinding || busy}>
+        {uncertainCreate && !recovery.state?.pending && <Button type="button" variant="secondary" onClick={() => void create(uncertainCreate)}
+          disabled={!enabled || !auth.csrfToken || !auth.sessionBinding || busy || !recovery.state || !!recovery.error || recovery.state.generation !== uncertainCreate.generation}>
           Retry original creation
         </Button>}
-        {uncertainCreate && !createError && <p className="small-note" role="status">A task creation for project {uncertainCreate.projectId} may be unresolved. Retry the original request before creating another task.</p>}
+        {!recovery.state && !recovery.error && <p className="small-note" role="status">Checking server task creation recovery…</p>}
+        {recovery.error && <ErrorNotice message={`Task creation is disabled: ${recovery.error}`} />}
+        {creationExhausted && <p className="small-note" role="status">Task creation capacity is exhausted. Existing recovery records can still be acknowledged, but new tasks cannot be created.</p>}
+        {pendingCreation && <div className="task-recovery">
+          <p role="status">A created or migrated task is awaiting acknowledgment. Review its server record before creating another task.</p>
+          <pre className="task-json">{JSON.stringify({
+            task: pendingCreation.task_id, project: pendingCreation.project_id,
+            snapshot: pendingCreation.snapshot_id, target: pendingCreation.target_id,
+            goal: pendingCreation.goal,
+          }, null, 2)}</pre>
+          <Button type="button" variant="secondary" disabled={busy || !!recovery.error}
+            onClick={() => { projectEpoch.current += 1; setSelectedProject(pendingCreation.project_id); setSelectedSnapshot(""); setSelectedTask(pendingCreation.task_id); }}>
+            Inspect created task
+          </Button>
+          <Button type="button" variant="secondary" disabled={busy || !!recovery.error || !auth.csrfToken}
+            onClick={() => void acknowledgeCreation()}>Acknowledge creation</Button>
+        </div>}
+        {uncertainCreate && !recovery.state?.pending && !createError && <p className="small-note" role="status">A task creation for project {uncertainCreate.projectId} may be unresolved. Check recovery or retry the original request.</p>}
         {createError && <ErrorNotice message={createError} />}
-        {recovery.kind === "foreign" && <ErrorNotice message="A previous browser session has an unresolved task creation. Operator reconciliation is required before creating another task in this tab." />}
-        {recovery.kind === "error" && <ErrorNotice message={`Task creation is disabled: ${recovery.message}`} />}
         {createNotice && <p className="small-note" role="status">{createNotice}</p>}
       </div>
     </Card>
@@ -1379,7 +1460,7 @@ function ProductionTaskProject({ projectId, revision, onSelect, tracker }: {
     {stale && <p className="resource-error" role="status">Task list is older than the latest observed version; refreshing.</p>}
     {tasks?.tasks.length ? <ul className="compact-list">{tasks.tasks.map((task) => <li key={task.task_id}>
       <span className="list-main"><button type="button" onClick={() => onSelect(task.task_id)}>{task.task_id.slice(0, 12)} · Inspect task</button><span>Snapshot {task.snapshot_id.slice(0, 12)} · version {task.state_version}{task.failure_code ? ` · ${task.failure_code}` : ""}</span>
-        {task.state === "uncertain" && task.state_version >= (versions.get(task.task_id) ?? 0) && <a href={`/api/v1/operator/production-tasks/${task.task_id}/reconciliation`}>Inspect operator reconciliation</a>}
+        {task.state === "uncertain" && task.state_version >= (versions.get(task.task_id) ?? 0) && <span>Select this task to inspect operator reconciliation.</span>}
       </span><span className={`status-pill ${statusClass(task.state_version < (versions.get(task.task_id) ?? 0) ? "pending" : task.state)}`}>{task.state_version < (versions.get(task.task_id) ?? 0) ? "Updating — task status is stale" : task.state === "uncertain" ? "Uncertain — operator intervention required" : task.state}</span>
     </li>)}</ul> : tasks && !error ? <p className="small-note">No production task records for this session.</p> : null}
   </section>;
@@ -1395,6 +1476,49 @@ function taskStateLabel(state: string, failure: string | null) {
   return state.replaceAll("_", " ");
 }
 
+function TaskReconciliationInspection({ projectId, taskId }: { projectId: string; taskId: string }) {
+  const { sessionBinding } = useAuth();
+  const [result, setResult] = useState<object | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const active = useRef(true);
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  const inspect = async () => {
+    if (!sessionBinding || loading) return;
+    const generation = currentSessionGeneration();
+    setLoading(true);
+    setError(null);
+    try {
+      const value = await apiRequest<unknown>(
+        `/api/v1/operator/production-tasks/${taskId}/reconciliation?project_id=${projectId}`,
+        { headers: { "X-SynAI-Session-Binding": sessionBinding } },
+      );
+      if (!active.current || generation !== currentSessionGeneration()) return;
+      if (!value || typeof value !== "object" || !("task_id" in value) || value.task_id !== taskId) {
+        throw new Error("Reconciliation response has the wrong task identity.");
+      }
+      setResult(value);
+    } catch (cause) {
+      if (active.current && generation === currentSessionGeneration()) {
+        setError(cause instanceof Error ? cause.message : "Reconciliation inspection is unavailable.");
+      }
+    } finally {
+      if (active.current && generation === currentSessionGeneration()) setLoading(false);
+    }
+  };
+  return <div className="task-reconciliation">
+    <Button type="button" variant="secondary" disabled={!sessionBinding || loading} onClick={() => void inspect()}>
+      Inspect operator reconciliation
+    </Button>
+    {loading && <p role="status">Loading reconciliation evidence…</p>}
+    {error && <ErrorNotice message={error} />}
+    {result && <pre className="task-json">{JSON.stringify(result, null, 2)}</pre>}
+  </div>;
+}
+
 function TaskInspection({ projectId, taskId, enabled, onChange, tracker }: {
   projectId: string; taskId: string; enabled: boolean; onChange: () => void; tracker: TaskVersions;
 }) {
@@ -1405,11 +1529,17 @@ function TaskInspection({ projectId, taskId, enabled, onChange, tracker }: {
   const [eventCursor, setEventCursor] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [uncertainAction, setUncertainAction] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
   const latest = useRef<ProductionTaskDetailResponse | null>(null);
   const keys = useRef<Record<string, string>>({});
+  const mounted = useRef(true);
   const path = `/api/v1/logical-projects/${projectId}/production-tasks/${taskId}`;
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   useEffect(() => {
     let active = true;
     let timer: number | undefined;
@@ -1429,6 +1559,10 @@ function TaskInspection({ projectId, taskId, enabled, onChange, tracker }: {
             }).then((result) => {
               if (!active || current.signal.aborted) return result;
               if (result.task_id !== taskId || result.project_id !== projectId) throw new Error("Task response has the wrong identity.");
+              if (typeof result.preparation_requested !== "boolean" || typeof result.execution_reserved !== "boolean"
+                || typeof result.execution_requested !== "boolean" || typeof result.execution_reservation_invalid !== "boolean") {
+                throw new Error("Task command status is unavailable; actions are disabled.");
+              }
               observe([result]);
               return result;
             }),
@@ -1477,15 +1611,21 @@ function TaskInspection({ projectId, taskId, enabled, onChange, tracker }: {
   }, [path, projectId, taskId, revision, eventCursor, observe, current, invalidate, auth.sessionBinding]);
 
   const action = async (command: "prepare" | "execute" | "cancel" | "approve" | "deny") => {
-    if (!detail || detail.state_version < current(taskId) || eventPage?.cursor !== eventCursor || detail.cancellation_requested || detail.failure_code === "worker_cleanup_unresolved" || error || !enabled || !auth.csrfToken || busy) return;
+    if (!detail || detail.state_version < current(taskId) || eventPage?.cursor !== eventCursor || detail.cancellation_requested || detail.failure_code === "worker_cleanup_unresolved" || error || !enabled || !auth.csrfToken || busy || (uncertainAction && command !== "cancel")) return;
+    if ((command === "prepare" && detail.preparation_requested)
+      || (command === "execute" && (detail.execution_reserved || detail.execution_requested))) return;
     const approval = detail.approval;
     if ((command === "approve" || command === "deny") && (!approval || approval.decision !== "pending" || detail.state !== "awaiting_approval" || !detail.plan || approval.expires_at * 1000 <= Date.now())) return;
     if (command === "approve" && (!detail.image_profile_id || approval?.image_profile_id !== detail.image_profile_id)) return;
+    if (command === "execute" && (!approval || approval.decision !== "approved" || !detail.plan
+      || approval.expires_at * 1000 <= Date.now() || !detail.image_profile_id
+      || approval.image_profile_id !== detail.image_profile_id)) return;
     if (!window.confirm(command === "approve"
       ? `Approve the displayed plan ${approval?.plan_digest} for snapshot ${detail.snapshot_id} and target ${detail.target_id}?`
+      : command === "execute" ? `Execute approved plan ${approval?.plan_digest} for snapshot ${detail.snapshot_id} and target ${detail.target_id}?`
       : `${command === "deny" ? "Deny the displayed plan" : `${command[0].toUpperCase()}${command.slice(1)} this task`}?`)) return;
     if (detail.state_version < current(taskId)
-      || ((command === "approve" || command === "deny") && approval && approval.expires_at * 1000 <= Date.now())) {
+      || ((command === "approve" || command === "deny" || command === "execute") && approval && approval.expires_at * 1000 <= Date.now())) {
       setActionError("Task status or approval changed while confirming. Refresh before trying again.");
       return;
     }
@@ -1496,47 +1636,103 @@ function TaskInspection({ projectId, taskId, enabled, onChange, tracker }: {
       : { idempotency_key: keys.current[keyName] };
     setBusy(true);
     setActionError(null);
+    const generation = currentSessionGeneration();
+    let reserving = command === "execute";
     try {
+      if (command === "execute") {
+        const reservationBody: ProductionTaskExecutionReservationRequest = {
+          idempotency_key: keys.current[keyName], expected_state_version: detail.state_version,
+        };
+        const reservation = await withTaskDeadline((signal) => apiRequest<ProductionTaskCommandResponse>(
+          `${path}/execute/reserve`, {
+            method: "POST", signal, headers: { "X-SynAI-Session-Binding": auth.sessionBinding ?? "" },
+            body: JSON.stringify(reservationBody),
+          }, auth.csrfToken ?? undefined,
+        ));
+        if (!mounted.current || generation !== currentSessionGeneration()) return;
+        if (reservation.task_id !== taskId || !Number.isSafeInteger(reservation.state_version)
+          || reservation.state_version < 1 || typeof reservation.new_request !== "boolean") {
+          throw new Error("Execution reservation response is invalid.");
+        }
+        if (!observe([reservation]) || !reservation.new_request || reservation.state !== "approved") {
+          setUncertainAction(command);
+          setActionError("Execution is already reserved or the task changed. Refresh status; do not retry an uncertain execution.");
+          setRevision((value) => value + 1);
+          return;
+        }
+        reserving = false;
+      }
       const endpoint = command === "approve" || command === "deny" ? "decision" : command;
-      const response = await apiRequest<ProductionTaskCommandResponse | ProductionTaskDecisionResponse>(
-        `${path}/${endpoint}`, { method: "POST", body: JSON.stringify(body) }, auth.csrfToken,
-      );
+      const response = await withTaskDeadline((signal) => apiRequest<ProductionTaskCommandResponse | ProductionTaskDecisionResponse>(
+        `${path}/${endpoint}`, { method: "POST", signal, headers: { "X-SynAI-Session-Binding": auth.sessionBinding ?? "" }, body: JSON.stringify(body) }, auth.csrfToken ?? undefined,
+      ));
+      if (!mounted.current || generation !== currentSessionGeneration()) return;
       if (response.task_id !== taskId) throw new Error("Task response has the wrong identity.");
       if (!Number.isSafeInteger(response.state_version) || response.state_version < 1) throw new Error("Task response has an invalid version.");
       observe([response]);
+      setUncertainAction(null);
       setRevision((value) => value + 1);
       onChange();
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : "Task action could not be completed.");
+      if (!mounted.current || generation !== currentSessionGeneration()) return;
+      const message = taskFailureMessage(cause, "Task action could not be completed.");
+      const ambiguous = !(cause instanceof ApiError) || cause.status >= 500 || cause.status === 408 || cause.code === "invalid_response";
+      if (reserving && !ambiguous) {
+        setUncertainAction(command);
+        setActionError(`Execution could not be safely reserved. Refresh status before cancelling or starting another task. ${message}`);
+        setRevision((value) => value + 1);
+      } else if (ambiguous) {
+        setUncertainAction(command);
+        setActionError(`Task ${command} outcome is unknown. Refresh task status; do not retry an uncertain execution. ${message}`);
+        setRevision((value) => value + 1);
+      } else {
+        setActionError(message);
+      }
     } finally {
-      setBusy(false);
+      if (mounted.current && generation === currentSessionGeneration()) setBusy(false);
     }
   };
   const decisionReady = !!detail?.approval && detail.approval.decision === "pending"
     && detail.approval.expires_at * 1000 > Date.now() && detail.state === "awaiting_approval" && !!detail.plan;
   const approvalReady = decisionReady && !!detail?.image_profile_id && detail.approval?.image_profile_id === detail.image_profile_id;
+  const executionReady = !!detail?.approval && detail.approval.decision === "approved" && !!detail.plan
+    && detail.approval.expires_at * 1000 > Date.now() && !!detail.image_profile_id
+    && detail.approval.image_profile_id === detail.image_profile_id;
   const cancellable = !!detail && ["created", "snapshot_bound", "context_ready", "planned", "awaiting_approval", "approved", "admitted", "executing", "verifying", "repairing", "reviewing", "collecting"].includes(detail.state);
   const events = eventPage?.cursor === eventCursor ? eventPage.history : null;
   const stale = !!detail && detail.state_version < (versions.get(taskId) ?? 0);
   const unavailable = !detail || !events || stale || detail.cancellation_requested || detail.failure_code === "worker_cleanup_unresolved"
     || !!error || !enabled || !auth.csrfToken || busy;
   const pendingCancellation = !!detail?.cancellation_requested && !["cancelled", "failed", "timed_out", "completed"].includes(detail.state);
+  const pendingPreparation = detail?.state === "created" && detail.preparation_requested;
+  const pendingExecution = detail?.state === "approved" && (detail.execution_reserved || detail.execution_requested);
+  const legacyExecution = !!detail && pendingExecution && detail.execution_requested && !detail.execution_reserved;
+  const blockedExecution = !!detail && pendingExecution && detail.execution_reservation_invalid && !legacyExecution;
+  const executionTitle = legacyExecution ? "Legacy execution blocked" : blockedExecution ? "Execution request blocked"
+    : detail?.execution_requested ? "Execution requested" : "Execution reserved — status unknown";
+  const executionMessage = legacyExecution
+    ? "This request predates execution reservations and cannot be safely resumed. Cancel the task; do not retry."
+    : blockedExecution ? "The recorded request no longer matches the current approval, or its history cannot be verified. Cancel this task and create a new one; do not retry."
+    : detail?.execution_requested ? "Execution was already requested. Do not retry; if it does not progress, cancel and create a new task."
+      : "An execution request may still be in flight. Do not retry; cancel if execution should not proceed.";
   const statusTitle = stale ? "Task status updating" : detail?.state === "uncertain" ? taskStateLabel(detail.state, detail.failure_code)
     : detail?.failure_code === "worker_cleanup_unresolved" ? "Snapshot worker cleanup unconfirmed"
       : pendingCancellation ? "Cancellation requested — cleanup unconfirmed"
+        : pendingPreparation ? "Preparation requested"
+          : pendingExecution ? executionTitle
         : detail ? taskStateLabel(detail.state, detail.failure_code) : "";
   return <section className="subsection"><h2>Task supervision</h2>
     <ResourceMessage loading={!detail && !error} error={error} stale={!!detail} />
     {stale && <p className="resource-error" role="status">Task detail is older than the latest observed version; refreshing.</p>}
     {detail && <>
       <StatusMessage tone={!stale && (detail.state === "uncertain" || detail.failure_code === "worker_cleanup_unresolved") ? "error" : "neutral"} title={statusTitle}>
-        {stale ? "Waiting for current task details; actions are disabled." : detail.state === "uncertain" ? "The execution slot remains held. Operator reconciliation and any required worker-custody proof must resolve ownership before release. Do not retry the task." : detail.failure_code === "worker_cleanup_unresolved" ? "Worker ownership is unresolved. Do not retry without independent cleanup proof." : pendingCancellation ? "Cancellation is recorded; worker and execution cleanup have not been confirmed." : detail.failure_code ?? `Task ${detail.task_id} · version ${detail.state_version}`}
+        {stale ? "Waiting for current task details; actions are disabled." : detail.state === "uncertain" ? "The execution slot remains held. Operator reconciliation and any required worker-custody proof must resolve ownership before release. Do not retry the task." : detail.failure_code === "worker_cleanup_unresolved" ? "Worker ownership is unresolved. Do not retry without independent cleanup proof." : pendingCancellation ? "Cancellation is recorded; worker and execution cleanup have not been confirmed." : pendingPreparation ? "Preparation was already requested. Await server progress; do not retry." : pendingExecution ? executionMessage : detail.failure_code ?? `Task ${detail.task_id} · version ${detail.state_version}`}
       </StatusMessage>
       <div className="task-actions">
-        <Button type="button" variant="secondary" disabled={unavailable || detail.state !== "created"} onClick={() => void action("prepare")}>Prepare plan</Button>
-        <Button type="button" disabled={unavailable || !approvalReady} onClick={() => void action("approve")}>Approve plan</Button>
-        <Button type="button" variant="secondary" disabled={unavailable || !decisionReady} onClick={() => void action("deny")}>Deny plan</Button>
-        <Button type="button" variant="secondary" disabled={unavailable || detail.state !== "approved"} onClick={() => void action("execute")}>Execute approved task</Button>
+        <Button type="button" variant="secondary" disabled={unavailable || !!uncertainAction || detail.preparation_requested || detail.state !== "created"} onClick={() => void action("prepare")}>Prepare plan</Button>
+        <Button type="button" disabled={unavailable || !!uncertainAction || !approvalReady} onClick={() => void action("approve")}>Approve plan</Button>
+        <Button type="button" variant="secondary" disabled={unavailable || !!uncertainAction || !decisionReady} onClick={() => void action("deny")}>Deny plan</Button>
+        <Button type="button" variant="secondary" disabled={unavailable || !!uncertainAction || !executionReady || detail.execution_reserved || detail.execution_requested || detail.state !== "approved"} onClick={() => void action("execute")}>Execute approved task</Button>
         <Button type="button" variant="secondary" disabled={unavailable || !cancellable} onClick={() => void action("cancel")}>Cancel task</Button>
       </div>
       <p className="small-note">Actions require a qualified server, an authenticated session and the corresponding task state. Approval expires; any authority change requires a new approval.</p>
@@ -1566,7 +1762,7 @@ function TaskInspection({ projectId, taskId, enabled, onChange, tracker }: {
       {!stale && detail.state === "completed" && detail.result
         ? <>{detail.result.diff_incomplete !== false && <StatusMessage tone="warning" title="Diff completeness unknown">The diff may not show all changes; a postimage preview is not an applicable patch.</StatusMessage>}{detail.result.diff_truncated === true && <StatusMessage tone="warning" title="Diff truncated">Only bounded output is shown.</StatusMessage>}<pre className="task-json">{JSON.stringify({ ...detail.result, diff: undefined }, null, 2)}</pre><pre className="task-json">{typeof detail.result.diff === "string" ? detail.result.diff : "Diff unavailable."}</pre></>
         : <p className="small-note">{stale ? "Result is updating." : "No completed result is available."}</p>}
-      {!stale && detail.state === "uncertain" && <a href={`/api/v1/operator/production-tasks/${taskId}/reconciliation`}>Inspect operator reconciliation</a>}
+      {!stale && detail.state === "uncertain" && <TaskReconciliationInspection projectId={projectId} taskId={taskId} />}
     </>}
   </section>;
 }

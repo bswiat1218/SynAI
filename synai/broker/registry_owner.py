@@ -12,6 +12,8 @@ through this bounded, authenticated, domain-specific protocol:
   chunked so complete historical collections are reassembled, never truncated.
 * Only an allow-list of registry domain operations with typed, bounded
   arguments is dispatched. No SQL, connection, cursor or descriptor is exposed.
+* Slot release is refused until physical cleanup is verified independently of
+  the Broker peer; an authenticated peer's evidence string is not proof.
 * All dispatch is serialized in the owner. A transport failure after a request
   was sent leaves the client latched as ``registry_owner_outcome_uncertain``;
   recovery requires a fresh, operator-accepted bootstrap (a new client).
@@ -30,11 +32,13 @@ import secrets
 import socket
 import struct
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from types import SimpleNamespace
 from typing import Any
 
 from synai.broker.protocol import BrokerError, TaskClaim, canonical_json
+from synai.broker.reconciliation import ReconciliationRequest
 from synai.broker.registry import BrokerRegistry, RegistryTrust
 from synai.broker.registry_vfs import PinnedDirfdVfs
 
@@ -193,9 +197,48 @@ def _claim(value: object) -> TaskClaim:
 
 
 def _reconciliation_request(value: object) -> dict[str, Any]:
-    from synai.broker.reconciliation import ReconciliationRequest
-
     return ReconciliationRequest.from_dict(value).to_dict()
+
+
+def _refuse_unverified_cleanup(_registry: BrokerRegistry, _arguments: dict[str, Any]) -> None:
+    raise BrokerError(
+        "registry_owner_custody_unverified",
+        "Independent cleanup custody is unavailable; the slot remains held.",
+        503,
+    )
+
+
+def _transition_task(registry: BrokerRegistry, args: dict[str, Any]) -> None:
+    if args["state"] in {"removed", "running"} or (
+        args["state"] == "ready" and registry.task_has_unresolved_operations(args["task_id"])
+    ):
+        _refuse_unverified_cleanup(registry, args)
+    registry.transition(args["task_id"], args["state"])
+
+
+def _complete_operation(registry: BrokerRegistry, args: dict[str, Any]) -> None:
+    if args["state"] not in {"completed", "failed_before_effects", "uncertain"}:
+        raise ValueError("Invalid Broker operation terminal state")
+    if args["state"] != "uncertain":
+        _refuse_unverified_cleanup(registry, args)
+    registry.complete_operation(args["operation_id"], args["state"], args["result_json"])
+
+
+def _mark_container(registry: BrokerRegistry, args: dict[str, Any]) -> None:
+    if args["state"] not in {"owned", "quarantined", "terminated", "removed"}:
+        raise ValueError("Invalid container ownership state")
+    if args["state"] != "quarantined":
+        _refuse_unverified_cleanup(registry, args)
+    registry.mark_container(args["task_id"], args["state"],
+                            termination=args["termination"], cleanup=args["cleanup"])
+
+
+def _record_reconciliation(registry: BrokerRegistry, args: dict[str, Any]) -> None:
+    if args["lifecycle_state"] not in {"owned", "terminated", "quarantined", "removed"}:
+        raise ValueError("Invalid reconciled container state")
+    if args["lifecycle_state"] != "quarantined":
+        _refuse_unverified_cleanup(registry, args)
+    registry.record_reconciliation(args["task_id"], args["lifecycle_state"], args["evidence"])
 
 
 def _slot_ids(value: object) -> frozenset[str] | None:
@@ -274,32 +317,37 @@ _OPERATIONS: dict[str, tuple[dict[str, Callable[[object], Any]], str,
              lambda r, a: _first_failure(r, a["state"], a["code"])),
     "verify_ownership": ({}, "none", lambda r, a: r.verify_ownership()),
     "consume_request_nonce": ({"nonce": _ID, "now": _integer}, "none",
-                              lambda r, a: r.consume_request_nonce(a["nonce"], a["now"])),
+                              lambda r, a: r.consume_request_nonce(a["nonce"], int(time.time()))),
     "authorize": (
         {"claim": _claim, "signature": _ID, "now": _OPTIONAL_INT, "eligible_slot_ids": _slot_ids},
         "str",
-        lambda r, a: r.authorize(a["claim"], a["signature"], a["now"],
+        lambda r, a: r.authorize(a["claim"], a["signature"],
                                  eligible_slot_ids=a["eligible_slot_ids"]),
     ),
     "begin_operation": ({"operation_id": _ID}, "none",
                         lambda r, a: r.begin_operation(a["operation_id"])),
-    "transition": ({"task_id": _ID, "state": _ID, "now": _OPTIONAL_INT}, "none",
-                   lambda r, a: r.transition(a["task_id"], a["state"], a["now"])),
+    "require_running_operation_custody": (
+        {"task_id": _ID, "operation_id": _ID}, "none",
+        lambda r, a: r.require_running_operation_custody(a["task_id"], a["operation_id"]),
+    ),
+    "transition": ({"task_id": _ID, "state": _ID, "now": _OPTIONAL_INT}, "none", _transition_task),
     "reserve_container": ({"task_id": _ID, "allocation_id": _ID, "now": _OPTIONAL_INT}, "none",
-                          lambda r, a: r.reserve_container(a["task_id"], a["allocation_id"], a["now"])),
+                          _refuse_unverified_cleanup),
     "bind_container": ({"task_id": _ID, "allocation_id": _ID, "container_id": _ID}, "none",
-                       lambda r, a: r.bind_container(a["task_id"], a["allocation_id"], a["container_id"])),
+                       _refuse_unverified_cleanup),
+    "bind_quarantined_container": ({"task_id": _ID, "allocation_id": _ID, "container_id": _ID}, "none",
+                                   lambda r, a: r.bind_quarantined_container(
+                                       a["task_id"], a["allocation_id"], a["container_id"],
+                                   )),
     "owned_container": ({"task_id": _ID}, "row", lambda r, a: r.owned_container(a["task_id"])),
     "container_record": ({"task_id": _ID}, "optional_row",
                          lambda r, a: r.container_record(a["task_id"])),
     "container_records": ({}, "rows", lambda r, a: r.container_records()),
     "record_reconciliation": (
-        {"task_id": _ID, "lifecycle_state": _ID, "evidence": _text}, "none",
-        lambda r, a: r.record_reconciliation(a["task_id"], a["lifecycle_state"], a["evidence"]),
+        {"task_id": _ID, "lifecycle_state": _ID, "evidence": _text}, "none", _record_reconciliation,
     ),
     "complete_operation": (
-        {"operation_id": _ID, "state": _ID, "result_json": _OPTIONAL_TEXT}, "none",
-        lambda r, a: r.complete_operation(a["operation_id"], a["state"], a["result_json"]),
+        {"operation_id": _ID, "state": _ID, "result_json": _OPTIONAL_TEXT}, "none", _complete_operation,
     ),
     "uncertain_operations": ({}, "rows", lambda r, a: r.uncertain_operations()),
     "task": ({"task_id": _ID}, "row", lambda r, a: r.task(a["task_id"])),
@@ -323,35 +371,38 @@ _OPERATIONS: dict[str, tuple[dict[str, Callable[[object], Any]], str,
         {"task_id": _ID, "operation_id": _ID, "evidence": _text}, "none",
         lambda r, a: r.mark_slot_release_pending(a["task_id"], a["operation_id"], a["evidence"]),
     ),
-    "release_slot": ({"task_id": _ID, "evidence": _text}, "none",
-                     lambda r, a: r.release_slot(a["task_id"], a["evidence"])),
+    "release_slot": ({"task_id": _ID, "evidence": _text}, "none", _refuse_unverified_cleanup),
     "pending_slot_releases": ({}, "rows", lambda r, a: r.pending_slot_releases()),
     "finish_incomplete_preparation": ({"task_id": _ID, "state": _ID}, "none",
                                       lambda r, a: r.finish_incomplete_preparation(a["task_id"], a["state"])),
     "task_has_unresolved_operations": ({"task_id": _ID}, "bool",
                                        lambda r, a: r.task_has_unresolved_operations(a["task_id"])),
+    "task_has_other_unresolved_operations": (
+        {"task_id": _ID, "operation_id": _ID}, "bool",
+        lambda r, a: r.task_has_other_unresolved_operations(a["task_id"], a["operation_id"]),
+    ),
     "mark_container": (
         {"task_id": _ID, "state": _ID, "termination": _OPTIONAL_TEXT, "cleanup": _OPTIONAL_TEXT},
-        "none",
-        lambda r, a: r.mark_container(a["task_id"], a["state"],
-                                      termination=a["termination"], cleanup=a["cleanup"]),
+        "none", _mark_container,
     ),
     "reconciliation_view": ({"task_id": _ID}, "dict", lambda r, a: r.reconciliation_view(a["task_id"])),
     "begin_reconciliation": (
         {"request": _reconciliation_request, "signature": _ID, "now": _integer}, "dict",
-        lambda r, a: r.begin_reconciliation(a["request"], a["signature"], a["now"]),
+        lambda r, a: r.begin_reconciliation(a["request"], a["signature"], int(time.time())),
+    ),
+    "require_reconciliation_custody": (
+        {"request": _reconciliation_request}, "none",
+        lambda r, a: r.require_reconciliation_custody(ReconciliationRequest.from_dict(a["request"])),
     ),
     "finish_reconciliation": (
-        {"task_id": _ID, "allocation_id": _ID, "request_id": _ID, "evidence": _text}, "none",
-        lambda r, a: r.finish_reconciliation(a["task_id"], a["allocation_id"], a["request_id"], a["evidence"]),
+        {"request": _reconciliation_request, "evidence": _text}, "none", _refuse_unverified_cleanup,
     ),
     "abandon_reconciliation": (
         {"task_id": _ID, "allocation_id": _ID}, "none",
         lambda r, a: r.abandon_reconciliation(a["task_id"], a["allocation_id"]),
     ),
     "store_reconciliation_evidence": (
-        {"request_id": _ID, "evidence_json": _text}, "none",
-        lambda r, a: r.store_reconciliation_evidence(a["request_id"], a["evidence_json"]),
+        {"request_id": _ID, "evidence_json": _text}, "none", _refuse_unverified_cleanup,
     ),
 }
 OPERATIONS = frozenset(_OPERATIONS)
@@ -361,7 +412,8 @@ _READ_ONLY = frozenset({
     "container_records", "uncertain_operations", "task", "slot_inventory_matches",
     "storage_role_inventory_matches", "storage_role_configurations", "unassigned_legacy_tasks",
     "task_slot", "has_quarantined_slots", "has_pending_slot_releases", "slot_configurations",
-    "pending_slot_releases", "task_has_unresolved_operations", "reconciliation_view",
+    "pending_slot_releases", "task_has_unresolved_operations", "task_has_other_unresolved_operations",
+    "reconciliation_view", "require_running_operation_custody", "require_reconciliation_custody",
 })
 
 
@@ -819,6 +871,16 @@ class RegistryOwnerClient:
     def begin_operation(self, operation_id: str) -> None:
         self._call("begin_operation", operation_id=operation_id)
 
+    def require_running_operation_custody(self, task_id: str, operation_id: str) -> None:
+        self._call("require_running_operation_custody", task_id=task_id, operation_id=operation_id)
+
+    def begin_containment(self, task_id: str, *, allow_removed: bool = False) -> str:
+        raise BrokerError(
+            "worker_custody_unresolved",
+            "The registry owner cannot independently prove containment worker custody.",
+            409,
+        )
+
     def transition(self, task_id: str, state: str, now: int | None = None) -> None:
         self._call("transition", task_id=task_id, state=state, now=now)
 
@@ -827,6 +889,10 @@ class RegistryOwnerClient:
 
     def bind_container(self, task_id: str, allocation_id: str, container_id: str) -> None:
         self._call("bind_container", task_id=task_id, allocation_id=allocation_id,
+                   container_id=container_id)
+
+    def bind_quarantined_container(self, task_id: str, allocation_id: str, container_id: str) -> None:
+        self._call("bind_quarantined_container", task_id=task_id, allocation_id=allocation_id,
                    container_id=container_id)
 
     def owned_container(self, task_id: str) -> OwnerRow:
@@ -896,7 +962,10 @@ class RegistryOwnerClient:
         self._call("mark_slot_release_pending", task_id=task_id, operation_id=operation_id,
                    evidence=evidence)
 
-    def release_slot(self, task_id: str, evidence: str) -> None:
+    def release_slot(
+        self, task_id: str, evidence: str, *,
+        operation_id: str | None = None, result_json: str | None = None, deadline: int | None = None,
+    ) -> None:
         self._call("release_slot", task_id=task_id, evidence=evidence)
 
     def pending_slot_releases(self) -> tuple[OwnerRow, ...]:
@@ -907,6 +976,9 @@ class RegistryOwnerClient:
 
     def task_has_unresolved_operations(self, task_id: str) -> bool:
         return self._call("task_has_unresolved_operations", task_id=task_id)
+
+    def task_has_other_unresolved_operations(self, task_id: str, operation_id: str) -> bool:
+        return self._call("task_has_other_unresolved_operations", task_id=task_id, operation_id=operation_id)
 
     def mark_container(self, task_id: str, state: str, *, termination: str | None = None,
                        cleanup: str | None = None) -> None:
@@ -919,9 +991,11 @@ class RegistryOwnerClient:
     def begin_reconciliation(self, request: dict[str, object], signature: str, now: int) -> dict[str, object]:
         return self._call("begin_reconciliation", request=request, signature=signature, now=now)
 
-    def finish_reconciliation(self, task_id: str, allocation_id: str, request_id: str, evidence: str) -> None:
-        self._call("finish_reconciliation", task_id=task_id, allocation_id=allocation_id,
-                   request_id=request_id, evidence=evidence)
+    def require_reconciliation_custody(self, request: ReconciliationRequest) -> None:
+        self._call("require_reconciliation_custody", request=request.to_dict())
+
+    def finish_reconciliation(self, request: ReconciliationRequest, evidence: str) -> None:
+        self._call("finish_reconciliation", request=request.to_dict(), evidence=evidence)
 
     def abandon_reconciliation(self, task_id: str, allocation_id: str) -> None:
         self._call("abandon_reconciliation", task_id=task_id, allocation_id=allocation_id)

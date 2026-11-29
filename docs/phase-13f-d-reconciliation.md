@@ -4,6 +4,63 @@ Status: **offline repository implementation with deterministic tests.**
 Production Broker and Agent Tasks remain **NO-GO**. No host, Podman or real
 container evidence exists for this phase.
 
+The non-activated protected-owner IPC refuses both normal slot release and
+reconciliation finish: an authenticated Broker peer can fabricate a cleanup
+string, and no independently protected physical-custody proof is connected.
+It also refuses peer assertions of completed workers, terminal container/task
+states, readiness or container reservation while worker custody is unresolved;
+authority deadlines use the owner's clock rather than the peer's. The exact
+signed-request interface and quarantined-container binding are available, but
+the slot stays held until that missing proof is designed and independently
+accepted. Direct-registry test results do not prove this boundary.
+
+When a Broker operation is `uncertain`, inspection is inconclusive and
+removal is refused without touching the runtime or workspace. The registry
+also refuses slot release for such an operation. This protects against a
+second Broker instance treating another instance's possibly live worker as
+terminated; it does not establish exclusive, crash-safe instance ownership.
+The shared registry refuses another ordinary operation while a claimed,
+running or uncertain operation is outstanding. Cancellation and termination
+refuse containment and workspace cleanup until other worker custody is resolved:
+an independently running start could otherwise undo a stop. A separately
+supervised emergency-containment mechanism remains necessary.
+
+An inspection or removal request holds durable custody until its evidence is
+stored. Concurrent or later inspection/removal requests cannot supersede it.
+An inconclusive removal can be returned to Core, but its Broker request stays
+pending across restart; no new cleanup is permitted without independent custody
+resolution. Requests refused before an effect still consume their identities,
+so they cannot be replayed after the outstanding request settles.
+
+Normal root release retains its running operation until the physical removal
+finishes; the operation completion and slot release are atomic. Pending
+reconciliation prevents that release, and Core receives the cleanup result only
+after release. Restart quarantines pending releases
+without repeating cleanup, and records an uncertain operation before
+quarantining even a legacy pending release with no worker record. Quarantine
+and that custody record commit together. Watchdog and recovery containment reserve an
+operation in the existing registry before touching the runtime. Inconclusive
+or cancelled containment remains uncertain, and unavailable quarantine or
+custody authority refuses containment rather than guessing that no other worker
+is active. Verified completed containment rows remain in the Broker ledger but
+are omitted from the Core claim-bound operations list because they are not
+Core-issued claims; unresolved containment remains visible and blocks release.
+An independently supervised emergency stop is still required.
+
+Slot reuse also considers the custody of historical tasks assigned to that
+slot: a free slot cannot be allocated while their inspection or containment
+is pending. Reconciliation refuses an old task if its slot now belongs to
+another task. Recovery that discovers reassignment before old-container
+verification quarantines the current allocation and records uncertainty for
+both tasks before refusing runtime work. These conservative fences do not prove
+the old worker has stopped and can require independent operator recovery.
+
+**Transport regression:** a loopback test demonstrated that the old mTLS
+exchange checked the Broker leaf after a signed removal had already reached
+the peer. Real mTLS reconciliation is now disabled before dispatch until
+stream-bound pre-dispatch leaf pinning is implemented and independently
+reviewed. This supersedes earlier claims that the real exchange is ready.
+
 ## Purpose
 
 A production task becomes `uncertain` when Core cannot prove what the Broker
@@ -26,7 +83,7 @@ task `uncertain` and the slot held. An uncertain task is never replayed.
 | Storage release of quarantined roots (only after proof) | `synai/broker/quota_slots.py` (`clean_task_root(allow_quarantined=)`) |
 | Broker service and route `POST /v1/tasks/{task_id}/reconciliation` | `synai/broker/app.py` |
 | Core signing of requests (own issuer only) | `synai/web/broker_authority.py` |
-| mTLS exchange and peer-leaf capture | `synai/web/broker_transport.py` (`reconcile`) |
+| mTLS reconciliation refusal pending stream-bound leaf pinning | `synai/web/broker_transport.py` (`reconcile`) |
 | Core verification, write-ahead, decisions, audit (DB schema v13) | `synai/web/task_reconciliation.py`, `synai/web/database.py` |
 | Slot release after verified removal | `synai/web/task_authority.py` (`release_after_verified_removal`) |
 | Operator routes | `synai/web/app.py` |
@@ -51,8 +108,19 @@ and expiry (at most 120 s). The audience is bound to the allocation.
   refuses expired, future-dated or replayed requests and non-monotonic
   generations, and records the request durably before any side effect.
 - The Broker re-reads its own clock after acquiring the task lock, and the
-  registry uses `max(caller time, owner time)`. Removal never begins after the
-  request deadline (`reconciliation_request_expired`).
+  registry rechecks expiry after acquiring its write lock. Removal never
+  begins after the request deadline (`reconciliation_request_expired`), and
+  slot release rechecks the exact recorded request and its deadline under
+  the write lock even if cleanup started earlier. Core rejects evidence
+  observed or received after that deadline.
+- The Broker rechecks deadlines before individual runtime and workspace
+  cleanup mutations and before committing admission or release. These checks
+  cannot cancel an already-running syscall or prove when a blocked commit
+  completes; uncertain custody and storage remain quarantined.
+- Normal cancellation and removal revalidate live Core lease authority and
+  deadlines after blocking registry/runtime reads and before kill, removal or
+  individual workspace deletions. Monitor-initiated containment is an effect,
+  even when termination cannot be confirmed.
 - Accepting a request installs a new fence,
   `reconciliation_fence(request_id)`. Any older claim or operation is refused
   with `stale_fence` afterwards. This also applies to inspect mode. The fence's
@@ -63,10 +131,11 @@ and expiry (at most 120 s). The audience is bound to the allocation.
 
 The Broker answers with sealed evidence (SHA-256 `evidence_digest` over the
 canonical body, domain-separated). The digest gives integrity only;
-authenticity comes from the mTLS connection. Core records the SHA-256 of the
-peer's DER leaf certificate and requires it to equal both the configured
-Broker identity and the evidence's `broker_identity`. The Broker derives
-`broker_identity` from the leaf of the certificate it serves.
+authenticity requires an independently pinned mTLS connection. The Core
+evidence verifier requires the peer identity to equal both the configured
+Broker identity and the evidence's `broker_identity`; the Broker derives
+that identity from its served certificate. This verification is exercised
+with controlled test doubles, not an enabled real reconciliation transport.
 
 Evidence fields: `schema_version`, `evidence_id`, `request_id`, `mode`,
 `task_id`, `allocation_id`, `container_id`, `ownership_verified`,
@@ -121,7 +190,7 @@ In `remove` mode the Broker:
    labels, and re-observes it as absent;
 4. cleans the task storage, including a quarantined root only after proven
    removal;
-5. persists the outcome and marks unresolved operations `reconciled`.
+5. persists the outcome only when no operation has uncertain worker custody.
 
 Any failure produces non-releasable evidence and keeps the allocation,
 quarantine and request state durable across restarts. A restart never turns
@@ -160,9 +229,10 @@ A replayed `evidence_id` is refused.
 
 ## Operator workflow
 
-All routes require the existing session authentication. The POST routes also
-require CSRF and same-origin checks. Every body requires `confirm_task_id`
-equal to the path task.
+All routes require the creating session, its `X-SynAI-Session-Binding` and
+the exact `project_id` query parameter. Other sessions and projects receive
+`404` for a known task ID. The POST routes also require CSRF and same-origin
+checks. Every body requires `confirm_task_id` equal to the path task.
 
 - `GET /api/v1/operator/production-tasks/{task_id}/reconciliation`. Read-only
   inspection of state, slot holding, authorization, unresolved operations,
@@ -174,7 +244,14 @@ equal to the path task.
   `{confirm_task_id, evidence_id, decision: release|retain, idempotency_key}`.
   - `release` re-validates the stored evidence: it must be the latest request,
     unexpired (15 minutes), valid, bound to the authorization and
-    conflict-free. Only then does it atomically fail the task, close
+    conflict-free. Complete history is validated in bounded resumable passes;
+    the release-validation connection caps SQLite strings and rows at 16 MiB,
+    and oversized state retains the slot. The bound accommodates earlier
+    character-counted task rows; individual history records remain limited
+    to 128 KiB. Pending requests are canonically validated through an indexed
+    lookup before another request can be sent.
+    `409 reconciliation_history_validation_pending` means repeat the same
+    decision and idempotency key, not another Broker cleanup. Only then does it atomically fail the task, close
     unresolved operations and the Broker authorization, and release the
     contract and slot.
   - `retain` records only an audit entry.
@@ -182,8 +259,9 @@ equal to the path task.
     is refused.
 
 No route accepts a container name, shell command or force flag, so release
-without acceptable evidence is impossible (`409`). Every request, outcome,
-refusal and decision is audited durably.
+without acceptable evidence is impossible (`409`). Broker requests, outcomes,
+final refusals and decisions are audited durably; intermediate history-scan
+passes are not decisions.
 
 **Reachability.** `create_broker_control_app` (used by `synai.web.cli` when
 `SYNAI_CORE_BROKER_CONTROL=1`) installs `WebServices.task_reconciliation_builder`.
@@ -194,7 +272,8 @@ and `ProductionTaskAuthority` as the control listener. Behaviour by deployment:
 | --- | --- | --- | --- |
 | No Broker control, test mode, or no execution targets | `503 production_reconciliation_unavailable` | — | — |
 | Launcher default (NO-GO) | Live, authenticated | `503 production_broker_not_qualified`, refused before the write-ahead | Refused |
-| Injected qualified transport + pinned Broker identity | Live | Live (`inspect`) | `403 reconciliation_removal_not_authorized` unless `allow_reconciliation_removal=True` |
+| Injected mTLS transport | Live, capabilities disabled | `503 broker_peer_pinning_unavailable`, before the write-ahead | Refused |
+| Explicit controlled test double + test identity | Live | Deterministic test only | Test only with explicit removal authorization |
 
 While Broker readiness is NO-GO the launcher injects no transport:
 `DisabledBrokerTransport` is used and `broker_identity` is `None`, so no
@@ -203,10 +282,12 @@ transport stays unreachable from routes, the CLI and `broker_control.py`
 (guarded by `test_transport_is_not_reachable_from_routes_chat_or_entrypoints`).
 
 A transport can be injected only in code, and only together with a pinned
-SHA-256 Broker leaf identity. Removal, the separately authorized Broker
-operation with host side effects, needs a further explicit authorization that
-defaults to off. Removal refusals happen before the write-ahead, so they
-consume no generation and nothing reaches a Broker.
+SHA-256 Broker leaf identity. The real mTLS implementation refuses both
+inspection and removal until it can enforce that pin before dispatch.
+Removal, the separately authorized Broker operation with host side effects,
+also needs explicit authorization that defaults to off. These refusals happen
+before the write-ahead, so they consume no generation and nothing reaches a
+Broker.
 
 The inspection view reports `capabilities` (`broker_evidence`,
 `allocation_removal`) alongside `remaining_uncertainty`. The transport is
@@ -231,8 +312,9 @@ execution capability.
     the transport;
   - no production authority, which returns 503;
   - fail-closed wiring validation.
-- `tests/test_broker_transport.py`: a reconciliation over real loopback mTLS
-  with peer-leaf identity pinning.
+- `tests/test_broker_transport.py`: loopback mTLS demonstrates and now refuses
+  the pre-dispatch pinning gap, including an independently checked no-POST
+  assertion and slot retention.
 
 This is fake-runtime and protocol-integration evidence only.
 

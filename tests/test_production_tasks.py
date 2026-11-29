@@ -8,23 +8,26 @@ integration evidence only; it is not production sandbox or host evidence.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import secrets
 import threading
 import time
 import unittest
-from dataclasses import asdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
 from pathlib import Path
 from unittest import mock
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from synai.broker.protocol import TaskClaim
 from synai.coding_agent.policies import AutonomyPolicy, AutonomyPolicyConfig
 from synai.coding_agent.reviewer import ReviewEngine
 from synai.intelligence import worker_entry
-from synai.intelligence.worker_protocol import VERSION, WorkerError, authority as worker_authority
+from synai.intelligence.worker_protocol import VERSION, WorkerError, WorkerProfile, authority as worker_authority
 from synai.models import ChatEvent, ModelInfo
 from synai.web.broker_adapter import (
     BrokerExecutionAdapter,
@@ -39,11 +42,14 @@ from synai.web.distributed import DistributedError
 from synai.web.task_authority import (
     CLEANUP_GRACE_SECONDS,
     ExecutionTarget,
+    MAX_CHECKPOINT_BYTES,
+    MAX_PLAN_BYTES,
     ProductionTaskAuthority,
     TaskOwner,
     build_scope,
 )
 from synai.web.task_lifecycle import ProductionTaskRunner, RunnerLimits, WorkerRepository, discover_checks
+from synai.web.task_views import acknowledge_task_creation
 from tests import test_web_distributed
 from tests.broker_double import FakeBroker
 
@@ -130,7 +136,10 @@ class InProcessWorker:
         self.calls: list[str] = []
         self.fail: tuple[str, str] | None = None
 
-    def run(self, project_id, snapshot_id, manifest_digest, kind, payload, *, cancellation=None):
+    def run(self, project_id, snapshot_id, manifest_digest, kind, payload, *,
+            cancellation=None, custody=None, custody_guard=None):
+        if custody_guard is not None:
+            custody_guard()
         self.calls.append(kind)
         if cancellation is not None and cancellation.is_set():
             raise WorkerError("cancelled")
@@ -206,7 +215,28 @@ class ProductionTaskHarness(unittest.TestCase):
             "autonomy_mode": "supervised", "target_id": TARGET_ID, "idempotency_key": key,
         }
         arguments.update(overrides)
-        return self.tasks.create_task(**arguments)
+        principal = arguments["principal_token_hash"]
+        with self.database.connect() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO sessions(token_hash, csrf_hash, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                (principal, "a" * 64, int(time.time()), int(time.time()) + 86400),
+            )
+            session = connection.execute(
+                "SELECT task_creation_generation FROM sessions WHERE token_hash = ?", (principal,),
+            ).fetchone()
+            previous = connection.execute(
+                "SELECT creation_generation FROM production_tasks WHERE creation_key = ?", (key,),
+            ).fetchone()
+        generation = session["task_creation_generation"] if previous is None else previous["creation_generation"]
+        arguments.setdefault("creation_generation", generation)
+        task_id = self.tasks.create_task(**arguments)
+        with self.database.connect() as connection:
+            pending = connection.execute(
+                "SELECT task_creation_pending FROM sessions WHERE token_hash = ?", (principal,),
+            ).fetchone()["task_creation_pending"]
+        if pending == task_id:
+            acknowledge_task_creation(self.database, principal, task_id, arguments["creation_generation"])
+        return task_id
 
     def run_async(self, coroutine):
         return asyncio.run(coroutine)
@@ -244,6 +274,18 @@ class ProductionTaskHarness(unittest.TestCase):
 
 
 class AuthorizationTests(ProductionTaskHarness):
+    def test_creation_requires_an_authenticated_session_generation(self):
+        arguments = {
+            "principal_token_hash": self.web_principal, "project_id": self.project_id,
+            "snapshot_id": self.status["snapshot_id"], "goal": "Inspect the project",
+            "autonomy_mode": "supervised", "target_id": TARGET_ID, "idempotency_key": "missing-generation",
+        }
+        with self.assertRaises((TypeError, DistributedError)):
+            self.tasks.create_task(**arguments)
+        with self.assertRaises(DistributedError) as refused:
+            self.tasks.create_task(**arguments, creation_generation=None)
+        self.assertEqual(refused.exception.code, "task_request_invalid")
+
     def test_unresolved_worker_blocks_cancellation_and_approval_terminal_states(self):
         task_id, approval = self.prepared()
         owner = self.tasks.acquire_owner(task_id, "0a" * 16)
@@ -827,11 +869,16 @@ class AuthorizationTests(ProductionTaskHarness):
             self.run_async(self.runner.execute(task_id))
         self.assertEqual(busy.exception.code, "task_owner_conflict")
         later = int(time.time()) + self.tasks.owner_ttl_seconds + 1
-        successor = self.tasks.acquire_owner(task_id, "08" * 16, now=later)
-        self.assertGreater(successor.generation, owner.generation)
+        with self.assertRaises(DistributedError) as expired:
+            self.tasks.acquire_owner(task_id, "08" * 16, now=later)
+        self.assertEqual(expired.exception.code, "task_owner_conflict")
         with self.assertRaises(DistributedError) as stale:
             self.tasks.admit(owner, now=later)
         self.assertEqual(stale.exception.code, "task_owner_stale")
+        self.assertIn(task_id, self.tasks.recover_after_restart(now=later)["interrupted"])
+        with self.assertRaises(DistributedError) as custody:
+            self.tasks.acquire_owner(task_id, "08" * 16, now=later)
+        self.assertEqual(custody.exception.code, "worker_cleanup_unresolved")
 
     def test_same_owner_identity_cannot_silently_take_over_a_live_lease(self):
         task_id, _ = self.approved()
@@ -841,6 +888,217 @@ class AuthorizationTests(ProductionTaskHarness):
         self.assertEqual(conflict.exception.code, "task_owner_conflict")
         self.tasks.renew_owner(owner)
         self.assertEqual(self.tasks.task(task_id)["owner_generation"], owner.generation)
+
+    def test_owner_and_approval_expiry_are_checked_after_sqlite_write_lock(self):
+        for action in ("admit", "guard", "renew", "release"):
+            with self.subTest(action=action):
+                task_id = (self.approved(f"locked-approval-{action}")[0] if action == "admit"
+                           else self.create(f"locked-owner-{action}"))
+                owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+                now = int(time.time())
+                with self.database.connect() as connection:
+                    if action == "admit":
+                        connection.execute("UPDATE production_task_approvals SET expires_at = ? WHERE task_id = ?",
+                                           (now + 1, task_id))
+                    else:
+                        connection.execute("UPDATE production_tasks SET owner_expires_at = ? WHERE task_id = ?",
+                                           (now + 1, task_id))
+                waiting = threading.Event()
+                clock = [now]
+                connect = self.database.connect
+
+                def clock_now(value=None):
+                    return clock[0] if value is None else value
+
+                @contextlib.contextmanager
+                def traced_connect():
+                    with connect() as connection:
+                        connection.set_trace_callback(
+                            lambda statement: waiting.set() if statement == "BEGIN IMMEDIATE" else None,
+                        )
+                        yield connection
+
+                operation = {
+                    "admit": self.tasks.admit, "guard": self.tasks.check_preparation,
+                    "renew": self.tasks.renew_owner, "release": self.tasks.release_owner,
+                }[action]
+                with self.database.connect() as blocker, ThreadPoolExecutor(max_workers=1) as pool:
+                    blocker.execute("BEGIN IMMEDIATE")
+                    with mock.patch("synai.web.task_authority._now", side_effect=clock_now), \
+                            mock.patch.object(self.database, "connect", side_effect=traced_connect):
+                        future = pool.submit(operation, owner)
+                        self.assertTrue(waiting.wait(2))
+                        clock[0] = now + 2
+                        blocker.commit()
+                        if action == "release":
+                            future.result(timeout=3)
+                            self.assertEqual(self.tasks.task(task_id)["owner_id"], owner.owner_id)
+                        else:
+                            with self.assertRaises(DistributedError) as refused:
+                                future.result(timeout=3)
+                            self.assertEqual(refused.exception.code,
+                                             "approval_expired" if action == "admit" else "task_owner_stale")
+                self.assertIsNone(self.slot_holder())
+                self.assertEqual(self.broker.requests, [])
+
+    def test_admission_rechecks_expiring_authority_at_grant(self):
+        for resource in ("approval", "owner", "snapshot"):
+            with self.subTest(resource=resource):
+                task_id, _ = self.approved(f"expiring-grant-{resource}")
+                owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+                now = int(time.time())
+                if resource == "approval":
+                    self.sql("UPDATE production_task_approvals SET expires_at = ? WHERE task_id = ?",
+                             (now + 1, task_id))
+                elif resource == "snapshot":
+                    self.sql("UPDATE immutable_snapshots SET expires_at = ? WHERE snapshot_id = ?",
+                             (now + 1, self.tasks.task(task_id)["snapshot_id"]))
+                clock = [now]
+                check = self.tasks._live_authority
+
+                def checked_then_expire(*args, **kwargs):
+                    approval = check(*args, **kwargs)
+                    clock[0] = now + (121 if resource == "owner" else 2)
+                    return approval
+
+                with mock.patch("synai.web.task_authority._now",
+                                side_effect=lambda value=None: clock[0] if value is None else value), \
+                        mock.patch.object(self.tasks, "_live_authority", side_effect=checked_then_expire):
+                    with self.assertRaises(DistributedError) as refused:
+                        self.tasks.admit(owner)
+                self.assertEqual(refused.exception.code, {
+                    "approval": "approval_expired", "owner": "task_owner_stale",
+                    "snapshot": "task_snapshot_unavailable",
+                }[resource])
+                self.assertIsNone(self.slot_holder())
+                with self.database.connect() as connection:
+                    self.assertIsNone(connection.execute(
+                        "SELECT task_id FROM broker_task_authorizations WHERE task_id = ?", (task_id,),
+                    ).fetchone())
+                self.assertEqual(self.broker.requests, [])
+
+    def test_full_checkpoint_does_not_prevent_verified_cleanup(self):
+        task_id, _ = self.approved("full-checkpoint-cleanup")
+        owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+        self.tasks.admit(owner)
+        count = (MAX_CHECKPOINT_BYTES - 8) // 4
+        checkpoint = {"x": "\U0001f600" * count}
+        self.tasks.save_checkpoint(owner, checkpoint)
+        before = self.tasks.task(task_id)["checkpoint_json"]
+        self.assertEqual(len(before.encode("utf-8")), MAX_CHECKPOINT_BYTES)
+        self.tasks.begin_cleanup(owner, "failed")
+        self.assertEqual(self.tasks.task(task_id)["checkpoint_json"], before)
+        self.sql(
+            "UPDATE production_task_events SET detail_json = ? WHERE task_id = ? AND to_state = 'cleanup'",
+            ('{"outcome":"completed","outcome":"failed"}', task_id),
+        )
+        with self.assertRaises(DistributedError) as invalid:
+            self.tasks.finish(owner)
+        self.assertEqual(invalid.exception.code, "task_cleanup_unresolved")
+        self.assertEqual(self.slot_holder(), task_id)
+        self.sql(
+            "UPDATE production_task_events SET detail_json = ? WHERE task_id = ? AND to_state = 'cleanup'",
+            ('{"outcome":"failed"}', task_id),
+        )
+        self.assertEqual(self.tasks.finish(owner), "failed")
+        self.assertIsNone(self.slot_holder())
+
+    def test_broker_claim_rechecks_owner_after_sqlite_write_lock(self):
+        task_id, _ = self.approved("locked-broker-claim")
+        owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+        self.tasks.admit(owner)
+        operation_id = "0c" * 16
+        self.tasks.begin_operation(owner, operation_id, "prepare", {})
+        now = int(time.time())
+        self.sql("UPDATE production_tasks SET owner_expires_at = ? WHERE task_id = ?", (now + 1, task_id))
+        waiting = threading.Event()
+        clock = [now]
+        connect = self.database.connect
+
+        @contextlib.contextmanager
+        def traced_connect():
+            with connect() as connection:
+                connection.set_trace_callback(
+                    lambda statement: waiting.set() if statement == "BEGIN IMMEDIATE" else None,
+                )
+                yield connection
+
+        with self.database.connect() as blocker, ThreadPoolExecutor(max_workers=1) as pool:
+            blocker.execute("BEGIN IMMEDIATE")
+            with mock.patch("synai.web.broker_authority.time.time", side_effect=lambda: clock[0]), \
+                    mock.patch.object(self.database, "connect", side_effect=traced_connect):
+                future = pool.submit(self.authority.issue_claim, task_id, operation_id, "prepare", {})
+                self.assertTrue(waiting.wait(2))
+                clock[0] = now + 2
+                blocker.commit()
+                with self.assertRaises(DistributedError) as refused:
+                    future.result(timeout=3)
+                self.assertEqual(refused.exception.code, "broker_operation_unjournaled")
+        with self.database.connect() as connection:
+            self.assertIsNone(connection.execute(
+                "SELECT 1 FROM broker_claims WHERE operation_id = ?", (operation_id,),
+            ).fetchone())
+        self.assertEqual(self.broker.requests, [])
+
+    def test_snapshot_grant_rechecks_owner_after_waiting_for_write_lock(self):
+        task_id, _ = self.approved("locked-snapshot-grant")
+        owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+        self.tasks.admit(owner)
+        operation_id = "0c" * 16
+        self.tasks.begin_operation(owner, operation_id, "prepare", {})
+        issued = self.authority.issue_claim(task_id, operation_id, "prepare", {})
+        self.tasks.mark_operation(owner, operation_id, "dispatched")
+        self.authority.mark_operation_running(issued.claim, issued.signature)
+        self.assertIsNotNone(issued.snapshot_grant)
+        waiting = threading.Event()
+        connect = self.database.connect
+
+        @contextlib.contextmanager
+        def traced_connect():
+            with connect() as connection:
+                connection.set_trace_callback(
+                    lambda statement: waiting.set() if statement == "BEGIN IMMEDIATE" else None,
+                )
+                yield connection
+
+        with self.database.connect() as blocker, ThreadPoolExecutor(max_workers=1) as pool:
+            blocker.execute("BEGIN IMMEDIATE")
+            with mock.patch.object(self.database, "connect", side_effect=traced_connect):
+                future = pool.submit(
+                    self.authority.fetch_exact_snapshot, issued.claim, issued.signature, issued.snapshot_grant,
+                )
+                self.assertTrue(waiting.wait(2))
+                blocker.execute("UPDATE production_tasks SET owner_expires_at = ? WHERE task_id = ?",
+                                (int(time.time()) - 1, task_id))
+                blocker.commit()
+                with self.assertRaises(DistributedError) as refused:
+                    future.result(timeout=3)
+                self.assertEqual(refused.exception.code, "broker_operation_unjournaled")
+        with self.database.connect() as connection:
+            self.assertIsNone(connection.execute(
+                "SELECT consumed_at FROM broker_snapshot_grants WHERE claim_id = ?", (issued.claim.claim_id,),
+            ).fetchone()["consumed_at"])
+        self.assertEqual(self.broker.requests, [])
+
+    def test_new_task_records_are_bounded_by_utf8_bytes(self):
+        task_id = self.create("multibyte-record-bound")
+        owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+        with self.assertRaises(DistributedError) as checkpoint:
+            self.tasks.save_checkpoint(owner, {"summary": "\U0001f600" * (MAX_CHECKPOINT_BYTES // 2)})
+        self.assertEqual(checkpoint.exception.code, "task_record_too_large")
+        self.assertIsNone(self.tasks.task(task_id)["checkpoint_json"])
+        plan = {"plan_id": "0c" * 16, "steps": [{"description": "\U0001f600" * (MAX_PLAN_BYTES // 2)}]}
+        with self.assertRaises(DistributedError) as too_large:
+            self.tasks.record_plan(owner, plan, {"implementation": {"selected_model": "local"}})
+        self.assertEqual(too_large.exception.code, "task_plan_invalid")
+        count = (MAX_CHECKPOINT_BYTES - 8) // 4
+        self.tasks.save_checkpoint(owner, {"x": "\U0001f600" * count})
+        persisted = self.tasks.task(task_id)["checkpoint_json"]
+        self.assertEqual(len(persisted.encode("utf-8")), MAX_CHECKPOINT_BYTES)
+        with self.assertRaises(DistributedError) as over_limit:
+            self.tasks.save_checkpoint(owner, {"x": "\U0001f600" * (count + 1)})
+        self.assertEqual(over_limit.exception.code, "task_record_too_large")
+        self.assertEqual(self.tasks.task(task_id)["checkpoint_json"], persisted)
 
     def test_execution_authority_is_fixed_at_admission_not_by_approval_expiry(self):
         task_id, approval = self.approved()
@@ -1140,19 +1398,54 @@ class ExecutionTests(ProductionTaskHarness):
         with self.assertRaises(BrokerTransportRejected):
             self.run_async(self.broker.submit(prepare))
 
-    def test_broker_unavailable_and_admission_refusal_release_the_slot(self):
+    def test_broker_unavailable_releases_but_prepare_rejection_retains_the_slot(self):
         for index, fault in enumerate(("unavailable", "refuse_admission")):
             self.broker.faults = {"prepare": fault}
             task_id, _ = self.approved(f"fault-key-{index:04d}")
             report = self.run_async(self.runner.execute(task_id))
-            self.assertEqual(report["state"], "failed", report)
-            self.assertIsNone(self.slot_holder())
-            self.assertEqual(self.claim_states(task_id), ["failed"])
+            if fault == "unavailable":
+                self.assertEqual(report["state"], "failed", report)
+                self.assertIsNone(self.slot_holder())
+                self.assertEqual(self.claim_states(task_id), ["failed"])
+            else:
+                self.assertEqual(report["state"], "uncertain", report)
+                self.assertEqual(self.slot_holder(), task_id)
+                self.assertEqual(self.claim_states(task_id), ["uncertain"])
+
+    def _assert_rejected_prepare_retains_possible_broker_allocation(self, record_failure):
+        allocated = []
+
+        async def reject_after_allocation(request):
+            allocated.append(request["claim"]["allocation_id"])
+            if record_failure:
+                self.authority.record_operation_state(
+                    TaskClaim.from_dict(request["claim"]), request["claim_signature"], "failed",
+                    outcome={"code": "snapshot_source_unavailable"},
+                )
+            raise BrokerTransportRejected("snapshot_source_unavailable", 503)
+
+        self.broker.submit = reject_after_allocation
+        task_id, _ = self.approved()
+        report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual(report["state"], "uncertain", report)
+        self.assertEqual(self.slot_holder(), task_id)
+        self.assertEqual(len(allocated), 1)
+        with self.database.connect() as connection:
+            operation = connection.execute(
+                "SELECT state FROM production_task_operations WHERE task_id = ? AND kind = 'prepare'", (task_id,),
+            ).fetchone()
+        self.assertEqual(operation["state"], "uncertain")
+
+    def test_prepare_rejection_after_possible_allocation_keeps_core_slot(self):
+        self._assert_rejected_prepare_retains_possible_broker_allocation(False)
+
+    def test_recorded_prepare_failure_does_not_prove_allocation_absence(self):
+        self._assert_rejected_prepare_retains_possible_broker_allocation(True)
 
     def test_rejection_racing_a_running_mark_is_uncertain_not_refused(self):
         # The Broker replies with an error while Core still shows ``issued``; its delayed
         # running mark commits between the adapter's state read and its fail transition.
-        self.broker.faults = {"prepare": "refuse_admission"}
+        self.broker.faults = {"start": "refuse_admission"}
         task_id, _ = self.approved()
         original = self.adapter._claim_state
         raced = []
@@ -1294,7 +1587,8 @@ class RecoveryTests(ProductionTaskHarness):
             with self.assertRaises(KeyboardInterrupt):
                 self.run_async(self.runner.execute(task_id))
         self.assertEqual(self.claim_states(task_id), ["issued"])
-        report = self.tasks.recover_after_restart()
+        self.assertIn(task_id, self.tasks.recover_after_restart()["owned"])
+        report = self.tasks.recover_after_restart(now=self.tasks.task(task_id)["owner_expires_at"] + 1)
         self.assertEqual(report["interrupted"], [task_id])
         self.assertEqual(self.claim_states(task_id), ["failed"])
         self.assertEqual(self.broker.requests, [])
@@ -1310,7 +1604,8 @@ class RecoveryTests(ProductionTaskHarness):
         self.broker.hook = crash
         with self.assertRaises(KeyboardInterrupt):
             self.run_async(self.runner.execute(task_id))
-        report = self.tasks.recover_after_restart()
+        self.assertIn(task_id, self.tasks.recover_after_restart()["owned"])
+        report = self.tasks.recover_after_restart(now=self.tasks.task(task_id)["owner_expires_at"] + 1)
         self.assertEqual(report["uncertain"], [task_id])
         task = self.tasks.task(task_id)
         self.assertEqual((task["state"], task["failure_code"]), ("uncertain", "restart_execution_unresolved"))
@@ -1330,7 +1625,57 @@ class RecoveryTests(ProductionTaskHarness):
         self.assertEqual((report["owned"], report["resumable"]), ([task_id], []))
         self.assertEqual(self.tasks.task(task_id)["owner_generation"], owner.generation)
         later = int(time.time()) + self.tasks.owner_ttl_seconds + 1
-        self.assertEqual(self.tasks.recover_after_restart(now=later)["resumable"], [task_id])
+        self.assertEqual(self.tasks.recover_after_restart(now=later)["interrupted"], [task_id])
+        self.assertEqual(self.tasks.task(task_id)["failure_code"], "worker_cleanup_unresolved")
+
+    def test_failed_worker_custody_marker_keeps_expired_owner_fenced(self):
+        task_id = self.create()
+        self.worker.fail = ("verify", "worker_cleanup_unresolved")
+        with mock.patch.object(self.tasks, "mark_pre_admission_worker_unresolved",
+                               side_effect=RuntimeError("injected marker failure")):
+            with self.assertRaisesRegex(RuntimeError, "injected marker failure"):
+                self.run_async(self.runner.prepare(task_id))
+        row = self.tasks.task(task_id)
+        self.assertEqual(row["owner_id"], self.runner.owner_id)
+        owner = TaskOwner(task_id, row["owner_id"], row["owner_generation"])
+        later = row["owner_expires_at"] + 1
+        self.tasks.release_owner(owner, now=later)
+        self.assertEqual(self.tasks.task(task_id)["owner_id"], owner.owner_id)
+        with self.assertRaises(DistributedError) as refused:
+            self.tasks.acquire_owner(task_id, "0b" * 16, now=later)
+        self.assertEqual(refused.exception.code, "task_owner_conflict")
+        self.assertIn(task_id, self.tasks.recover_after_restart(now=later)["interrupted"])
+        row = self.tasks.task(task_id)
+        self.assertEqual((row["state"], row["failure_code"]), ("created", "worker_cleanup_unresolved"))
+
+    def test_worker_recovery_refuses_evidence_from_an_older_owner_generation(self):
+        evidence = {
+            "identity": {"pid": 42, "start_ticks": 1, "boot_id": "boot", "pid_namespace": 1},
+            "returncode": -9, "pidfd_exit_observed": True, "reaped": True,
+        }
+        for advance, owner_id in ((1, "0e" * 16), (2, None)):
+            with self.subTest(advance=advance, owner_id=owner_id):
+                task_id = self.create(f"stale-custody-{advance}")
+                owner = self.tasks.acquire_owner(task_id, "0d" * 16)
+                self.tasks.mark_pre_admission_worker_unresolved(owner)
+                with self.database.connect() as connection:
+                    connection.execute(
+                        "UPDATE production_tasks SET owner_generation = ?, owner_id = ?, owner_expires_at = ? "
+                        "WHERE task_id = ?", (owner.generation + advance, owner_id, 1 if owner_id else None, task_id),
+                    )
+                with self.assertRaises(DistributedError) as refused:
+                    self.tasks._settle_pre_admission_worker(owner, evidence)
+                self.assertEqual(refused.exception.code, "worker_custody_unavailable")
+                self.assertEqual((self.tasks.task(task_id)["state"], self.tasks.task(task_id)["failure_code"]),
+                                 ("created", "worker_cleanup_unresolved"))
+
+    def test_revocation_does_not_finish_a_task_with_an_owned_worker(self):
+        task_id = self.create()
+        owner = self.tasks.acquire_owner(task_id, "0d" * 16)
+        self.tasks.revoke_task(task_id)
+        self.assertEqual(self.tasks.task(task_id)["state"], "created")
+        self.assertIsNotNone(self.tasks.task(task_id)["revoked_at"])
+        self.tasks.release_owner(owner)
 
     def test_heartbeat_keeps_the_lease_live_across_long_model_calls(self):
         self.tasks.owner_ttl_seconds = 3
@@ -1441,6 +1786,99 @@ class RealWorkerTests(ProductionTaskHarness):
         if report["state"] == "failed" and report["failure_code"] == "context_worker_failed":
             self.skipTest("Supervised snapshot worker cannot start in this environment")
         self.assertEqual(report["state"], "awaiting_approval", report)
+
+    def test_fenced_owner_cannot_launch_after_acquiring_the_worker_lease(self):
+        from synai.intelligence.worker import SnapshotWorker
+
+        worker = SnapshotWorker(self.store)
+        task_id = self.create()
+        owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+        runner = ProductionTaskRunner(
+            self.tasks, self.adapter, worker, self.store, self.provider, requested_model="coder",
+        )
+        check = self.tasks.check_preparation
+
+        def expire_during_guard(current):
+            with SnapshotWorker(self.store) as other, self.assertRaises(WorkerError) as busy:
+                other._lease()
+            self.assertEqual(busy.exception.code, "worker_busy")
+            later = int(time.time()) + self.tasks.owner_ttl_seconds + 1
+            self.assertEqual(self.tasks.recover_after_restart(now=later)["interrupted"], [task_id])
+            return check(current)
+
+        with worker, mock.patch.object(worker, "_launch") as launch, \
+                mock.patch.object(self.tasks, "check_preparation", side_effect=expire_during_guard):
+            with self.assertRaises(DistributedError) as refused:
+                runner._worker(owner, self.tasks.task(task_id), "verify", {}, None)
+            self.assertEqual(refused.exception.code, "task_owner_stale")
+            launch.assert_not_called()
+        self.assertEqual(self.tasks.task(task_id)["failure_code"], "worker_cleanup_unresolved")
+        with self.assertRaises(WorkerError) as unavailable:
+            runner.recover_worker_custody(task_id)
+        self.assertEqual(unavailable.exception.code, "worker_custody_unavailable")
+        self.assertEqual(self.tasks.task(task_id)["state"], "created")
+
+    def test_retained_pidfd_and_reaping_settle_only_the_bound_pre_admission_task(self):
+        from tests.test_index_worker import FaultWorker
+
+        worker = FaultWorker(self.store, "capture", replace(WorkerProfile(), wall_seconds=1))
+        runner = ProductionTaskRunner(
+            self.tasks, self.adapter, worker, self.store, self.provider,
+            requested_model="coder", owner_id="0b" * 16,
+        )
+        task_id = self.create()
+        try:
+            with mock.patch("synai.intelligence.worker.signal.pidfd_send_signal", side_effect=OSError("test failure")):
+                report = self.run_async(runner.prepare(task_id))
+            self.assertEqual((report["state"], report["failure_code"]), ("created", "worker_cleanup_unresolved"))
+            self.assertIsNotNone(worker._unresolved)
+            with self.assertRaises(WorkerError) as wrong:
+                runner.recover_worker_custody("f" * 32)
+            self.assertEqual(wrong.exception.code, "worker_custody_unavailable")
+            self.assertEqual(self.tasks.task(task_id)["state"], "created")
+            poller = mock.Mock()
+            poller.poll.return_value = []
+            with mock.patch("synai.intelligence.worker.select.poll", return_value=poller):
+                with self.assertRaises(WorkerError) as unproven:
+                    runner.recover_worker_custody(task_id)
+            self.assertEqual(unproven.exception.code, "worker_cleanup_unresolved")
+            self.assertEqual(self.tasks.task(task_id)["state"], "created")
+            runner.recover_worker_custody(task_id)
+            self.assertEqual((self.tasks.task(task_id)["state"], self.tasks.task(task_id)["failure_code"]),
+                             ("failed", "worker_custody_reaped"))
+            self.assertIsNone(worker._unresolved)
+            event = json.loads(self.tasks.events(task_id)[-1]["detail_json"])
+            self.assertTrue(event["worker"]["pidfd_exit_observed"])
+            self.assertTrue(event["worker"]["reaped"])
+            self.assertEqual(self.broker.requests, [])
+        finally:
+            worker.close()
+
+    def test_retained_worker_settles_after_exact_owner_is_fenced_on_restart(self):
+        from tests.test_index_worker import FaultWorker
+
+        worker = FaultWorker(self.store, "capture", replace(WorkerProfile(), wall_seconds=1))
+        runner = ProductionTaskRunner(
+            self.tasks, self.adapter, worker, self.store, self.provider,
+            requested_model="coder", owner_id="0b" * 16,
+        )
+        task_id = self.create()
+        try:
+            with mock.patch("synai.intelligence.worker.signal.pidfd_send_signal", side_effect=OSError("test failure")), \
+                    mock.patch.object(self.tasks, "mark_pre_admission_worker_unresolved",
+                                      side_effect=RuntimeError("injected marker failure")):
+                with self.assertRaisesRegex(RuntimeError, "injected marker failure"):
+                    self.run_async(runner.prepare(task_id))
+            owner = self.tasks.task(task_id)
+            self.assertIn(task_id, self.tasks.recover_after_restart(now=owner["owner_expires_at"] + 1)["interrupted"])
+            fenced = self.tasks.task(task_id)
+            self.assertEqual((fenced["owner_id"], fenced["owner_generation"]), (None, owner["owner_generation"] + 1))
+            runner.recover_worker_custody(task_id)
+            self.assertEqual((self.tasks.task(task_id)["state"], self.tasks.task(task_id)["failure_code"]),
+                             ("failed", "worker_custody_reaped"))
+            self.assertEqual(self.broker.requests, [])
+        finally:
+            worker.close()
 
 
 if __name__ == "__main__":

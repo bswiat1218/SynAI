@@ -94,6 +94,10 @@ class _Stop(Exception):
         self.message = message
 
 
+class QueuedExecutionBlocked(DistributedError):
+    """A committed execution request no longer has matching pre-admission authority."""
+
+
 @dataclass(frozen=True)
 class RunnerLimits:
     max_tool_rounds: int = 8
@@ -115,7 +119,9 @@ class WorkerRepository:
 
     def query(self, operation: str, arguments: dict[str, Any]) -> dict[str, Any]:
         self.runner.tasks.check_preparation(self.owner)
-        return self.runner._worker(self.task, "query", {"operation": operation, "arguments": arguments}, self.cancellation)
+        return self.runner._worker(
+            self.owner, self.task, "query", {"operation": operation, "arguments": arguments}, self.cancellation,
+        )
 
 
 def discover_checks(manifest_paths: frozenset[str]) -> list[dict[str, Any]]:
@@ -198,11 +204,15 @@ class ProductionTaskRunner:
     async def prepare(self, task_id: str, *, cancellation: threading.Event | None = None) -> dict[str, Any]:
         """Bind snapshot, build context, route, plan and persist an approval request."""
         owner = self.tasks.acquire_owner(task_id, self.owner_id)
+        settled = False
         try:
             async with self._heartbeat(owner, self.limits.prepare_seconds):
-                return await self._prepare_owned(owner, task_id, cancellation)
+                result = await self._prepare_owned(owner, task_id, cancellation)
+            settled = True
+            return result
         finally:
-            self._release(owner)
+            if settled:
+                self._release(owner)
 
     async def _prepare_owned(
         self, owner: TaskOwner, task_id: str, cancellation: threading.Event | None,
@@ -214,7 +224,9 @@ class ProductionTaskRunner:
             if task["state"] == "awaiting_approval":
                 return self._pending(task_id)
             if task["state"] == "created":
-                verified = await run_worker_call(lambda: self._worker(task, "verify", {}, cancellation), cancellation)
+                verified = await run_worker_call(
+                    lambda: self._worker(owner, task, "verify", {}, cancellation), cancellation,
+                )
                 if verified.get("verified_files") != len(manifest):
                     raise _Stop("failed", "snapshot_verification_failed", "Snapshot verification was incomplete.")
                 self.tasks.check_preparation(owner)
@@ -260,11 +272,20 @@ class ProductionTaskRunner:
     async def execute(self, task_id: str, *, cancellation: threading.Event | None = None) -> dict[str, Any]:
         """Admit an approved task and run plan steps, verification, repair, review and collection."""
         owner = self.tasks.acquire_owner(task_id, self.owner_id)
+        settled = False
         try:
+            try:
+                self.tasks.validate_queued_execution(task_id, owner=owner, required=False)
+            except DistributedError as exc:
+                settled = True
+                raise QueuedExecutionBlocked(exc.code, exc.public_message, exc.status_code) from exc
             async with self._heartbeat(owner, self.limits.execution_seconds + CLEANUP_GRACE_SECONDS):
-                return await self._execute_owned(owner, task_id, cancellation)
+                result = await self._execute_owned(owner, task_id, cancellation)
+            settled = True
+            return result
         finally:
-            self._release(owner)
+            if settled:
+                self._release(owner)
 
     async def _execute_owned(
         self, owner: TaskOwner, task_id: str, cancellation: threading.Event | None,
@@ -687,7 +708,8 @@ class ProductionTaskRunner:
     ) -> dict[str, Any]:
         self.tasks.check_execution(owner)
         return self._worker(
-            self.tasks.task(owner.task_id), "query", {"operation": name, "arguments": payload}, cancellation,
+            owner, self.tasks.task(owner.task_id), "query", {"operation": name, "arguments": payload}, cancellation,
+            admitted=True,
         )
 
     def _authorized_context(
@@ -697,7 +719,17 @@ class ProductionTaskRunner:
             self.tasks.check_execution(owner)
         else:
             self.tasks.check_preparation(owner)
-        return self._context(task, cancellation)
+        return self._context(owner, task, cancellation, admitted)
+
+    def recover_worker_custody(self, task_id: str) -> None:
+        recover = getattr(self.worker, "recover_task_custody", None)
+        if not callable(recover):
+            raise WorkerError("worker_custody_unavailable")
+
+        def settle(custody: tuple[str, str, int], evidence: dict[str, Any]) -> None:
+            self.tasks._settle_pre_admission_worker(TaskOwner(*custody), evidence)
+
+        recover(task_id, settle)
 
     async def _chat(self, model: str, messages: list[Message]) -> tuple[str, list[dict[str, Any]]]:
         chunks: list[str] = []
@@ -829,10 +861,13 @@ class ProductionTaskRunner:
         return {entry["path"]: entry for entry in status["manifest"]["files"]}
 
     def _worker(
-        self, task: dict[str, Any], kind: str, payload: dict[str, Any], cancellation: threading.Event | None,
+        self, owner: TaskOwner, task: dict[str, Any], kind: str, payload: dict[str, Any],
+        cancellation: threading.Event | None, *, admitted: bool = False,
     ) -> dict[str, Any]:
+        guard = self.tasks.check_execution if admitted else self.tasks.check_preparation
         output = self.worker.run(
             task["project_id"], task["snapshot_id"], task["manifest_digest"], kind, payload, cancellation=cancellation,
+            custody=(owner.task_id, owner.owner_id, owner.generation), custody_guard=lambda: guard(owner),
         )
         expected = worker_authority(task["project_id"], task["snapshot_id"], task["manifest_digest"])
         if not isinstance(output, dict) or output.get("authority") != expected or output.get("kind") != kind:
@@ -842,8 +877,13 @@ class ProductionTaskRunner:
             raise WorkerError("invalid_response")
         return result
 
-    def _context(self, task: dict[str, Any], cancellation: threading.Event | None) -> ContextPackage:
-        result = self._worker(task, "context", {"task": task["goal"], "budget": self.limits.context_budget}, cancellation)
+    def _context(
+        self, owner: TaskOwner, task: dict[str, Any], cancellation: threading.Event | None, admitted: bool,
+    ) -> ContextPackage:
+        result = self._worker(
+            owner, task, "context", {"task": task["goal"], "budget": self.limits.context_budget},
+            cancellation, admitted=admitted,
+        )
         try:
             return ContextPackage.from_dict(result)
         except (TypeError, ValueError) as exc:

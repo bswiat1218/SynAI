@@ -3073,7 +3073,10 @@ class DistributedApiTests(unittest.TestCase):
         )
         paths = set(self.app.openapi()["paths"])
         execution = {path for path in paths if "execute" in path}
-        self.assertEqual(execution, {"/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute"})
+        self.assertEqual(execution, {
+            "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute",
+            "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute/reserve",
+        })
         self.assertFalse(any("terminal" in path or "runtime" in path for path in paths))
         self.assertNotIn("/api/v1/projects/{project_id}/files", paths)
 

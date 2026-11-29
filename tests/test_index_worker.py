@@ -337,6 +337,35 @@ class IndexWorkerTests(unittest.TestCase):
                 worker.run(*self.ids, "verify", {}, cancellation=cancellation)
             launch.assert_not_called()
 
+    def test_cancellation_and_owner_revocation_during_intent_prevent_launch(self):
+        for reason in ("cancelled", "owner_stale"):
+            with self.subTest(reason=reason), SnapshotWorker(self.store) as worker:
+                cancellation = threading.Event()
+                revoked = [False]
+                record = worker._record
+
+                def persist_intent(fd, state, identity):
+                    record(fd, state, identity)
+                    if state == "intent":
+                        if reason == "cancelled":
+                            cancellation.set()
+                        else:
+                            revoked[0] = True
+
+                def guard():
+                    if revoked[0]:
+                        raise DistributedError("task_owner_stale", "Task ownership expired.", 409)
+
+                with mock.patch.object(worker, "_record", side_effect=persist_intent), \
+                        mock.patch.object(worker, "_launch", side_effect=AssertionError("unexpected launch")) as launch:
+                    with self.assertRaises((WorkerError, DistributedError)) as refused:
+                        worker.run(
+                            *self.ids, "verify", {}, cancellation=cancellation,
+                            custody=("a" * 32, "b" * 32, 1), custody_guard=guard,
+                        )
+                self.assertEqual(refused.exception.code, "worker_cancelled" if reason == "cancelled" else "task_owner_stale")
+                launch.assert_not_called()
+
     def test_revocation_during_worker_access(self):
         with FaultWorker(self.store, "revoke") as worker:
             with self.assertRaises(WorkerError) as error:
@@ -509,6 +538,38 @@ class IndexWorkerTests(unittest.TestCase):
         finally:
             worker.close()
         self.assert_reaped(worker)
+
+    def test_shutdown_never_reuses_a_descriptor_consumed_before_close_error(self):
+        worker = SnapshotWorker(self.store)
+        directory = self.store.database.directory
+        lease = os.open(directory / "test-worker-lease", os.O_RDWR | os.O_CREAT, 0o600)
+        victim_path = directory / "test-fd-reuse-victim"
+        victim_path.write_text("unchanged", encoding="utf-8")
+        victim = os.open(victim_path, os.O_RDWR)
+        process = mock.Mock(returncode=0)
+        process.poll.return_value = 0
+        worker._unresolved = (process, None, lease, None, None)
+        close = os.close
+
+        def consume_then_fail(fd):
+            close(fd)
+            if fd == lease:
+                os.dup2(victim, lease)
+                raise OSError("close consumed descriptor")
+
+        try:
+            with mock.patch("synai.intelligence.worker.os.close", side_effect=consume_then_fail):
+                with self.assertRaisesRegex(OSError, "close consumed"):
+                    worker.close()
+            worker.close()
+            self.assertEqual(victim_path.read_text(encoding="utf-8"), "unchanged")
+        finally:
+            worker._unresolved = None
+            try:
+                close(lease)
+            except OSError:
+                pass
+            close(victim)
 
     def test_native_creation_and_alternate_abi_denial(self):
         with FaultWorker(self.store, "native_creation") as worker:

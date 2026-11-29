@@ -103,8 +103,11 @@ class PinnedVfsChildTests(unittest.TestCase):
             prepare = claim("prepare", {}, task_id=TASK)
             digest = client.authorize(prepare, sign_claim(prepare, CLAIM_PRIVATE))
             self.assertRegex(digest, r"\A[a-f0-9]{64}\Z")
-            client.complete_operation(prepare.operation_id, "completed")
-            client.transition(TASK, "ready")
+            with self.assertRaises(BrokerError) as custody:
+                client.complete_operation(prepare.operation_id, "completed")
+            self.assertEqual(custody.exception.code, "registry_owner_custody_unverified")
+            client.complete_operation(prepare.operation_id, "uncertain")
+            self.assertEqual(client.task(TASK)["state"], "preparing")
             self.assertEqual(client.task_slot(TASK)["task_id"], TASK)
             self.assertIsNone(client.latched)
         finally:
@@ -140,7 +143,7 @@ class PinnedVfsChildTests(unittest.TestCase):
         self.assertIs(restarted.trust, RegistryTrust.RECOVERABLE)
         with restarted.connect() as connection:
             row = connection.execute("SELECT state FROM broker_tasks WHERE task_id = ?", (TASK,)).fetchone()
-        self.assertEqual(row["state"], "ready")
+        self.assertEqual(row["state"], "uncertain")
 
     def test_default_vfs_control_differs_on_the_discriminators(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:

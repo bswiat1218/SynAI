@@ -204,7 +204,11 @@ class FakeBroker:
             fence = reconciliation_fence(parsed.request_id)
             container_id = task.get("container_id")
             error = None
-            if parsed.mode == "inspect":
+            if any(item["state"] == "uncertain" for item in operations.values()):
+                outcome = "not_requested" if parsed.mode == "inspect" else "refused"
+                observed = "inspection_inconclusive" if parsed.mode == "inspect" else "cleanup_uncertain"
+                ownership, error, slot_state = False, "worker_custody_unresolved", "quarantined"
+            elif parsed.mode == "inspect":
                 outcome = "not_requested"
                 observed = "verified_running" if task["container"] else "verified_absent"
                 if fault in {"inconclusive", "runtime_unavailable"}:
@@ -229,9 +233,6 @@ class FakeBroker:
                 observed, ownership = "verified_absent", True
                 task["container"] = False
                 task["state"] = "removed"
-                for item in operations.values():
-                    if item["state"] == "uncertain":
-                        item["state"] = "reconciled"
                 slot_state = "released"
             task_state = task["state"]
         evidence = {

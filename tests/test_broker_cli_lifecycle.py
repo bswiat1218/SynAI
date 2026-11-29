@@ -179,7 +179,10 @@ class BrokerCliLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return ContainmentResult("runtime_unavailable", error_code="runtime_unavailable")
 
-        self.service.runtime.contain_recorded = AsyncMock(side_effect=contain)
+        async def supervised_containment(task_id, *, durable_quarantine):
+            return await contain(task_id)
+
+        self.service._contain_and_persist = AsyncMock(side_effect=supervised_containment)
         lifespan = app.router.lifespan_context(app)
         await lifespan.__aenter__()
         task = self.service._containment_task("a" * 32, durable_quarantine=False)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
 from synai.broker.protocol import BrokerError
@@ -21,10 +21,16 @@ class AuthorityWorkers:
         self.closing = False
         self.unresolved = False
 
-    async def run(self, check: Callable[[], T]) -> T:
+    async def run(
+        self, check: Callable[[], T], *, authorize: Callable[[], Awaitable[None]] | None = None,
+    ) -> T:
         async with self._lock:
             if self.closing or self.unresolved:
                 raise BrokerError("authority_workers_closed", "Authority workers are shutting down.", 503)
+            if authorize is not None:
+                await authorize()
+                if self.closing or self.unresolved:
+                    raise BrokerError("authority_workers_closed", "Authority workers are shutting down.", 503)
             worker = asyncio.create_task(self._execute(check))
             self._tasks.add(worker)
             try:

@@ -282,18 +282,31 @@ class RootlessPodmanRuntime:
             "sleep", "infinity",
         )
 
-    async def start_owned(self, task_id: str) -> None:
+    async def start_owned(self, task_id: str, *, authorize: Callable[[], Awaitable[None]]) -> None:
         lock = self._containment_locks.setdefault(task_id, asyncio.Lock())
         async with lock:
             self.registry.require_execution_authority()
             self._require_accepted_execution_source(task_id)
             owned = self.registry.owned_container(task_id)
             await self.inspect_owned(task_id)
-            await self._run("start", owned["container_id"], timeout=15, maximum=4096)
-            info = await self.inspect_owned(task_id)
-            if info["State"]["Running"] is not True:
-                self.registry.mark_container(task_id, "quarantined")
-                raise BrokerError("container_start_unconfirmed", "Task container did not enter the running state.", 502)
+            await authorize()
+            try:
+                await self._run("start", owned["container_id"], timeout=15, maximum=4096)
+                await authorize()
+                info = await self.inspect_owned(task_id)
+                await authorize()
+                if info["State"]["Running"] is not True:
+                    self.registry.mark_container(task_id, "quarantined")
+                    raise BrokerError("container_start_unconfirmed", "Task container did not enter the running state.", 502)
+            except BaseException as error:
+                try:
+                    await self._terminate_container(task_id, recovery=False)
+                except (BrokerError, OSError, TimeoutError, sqlite3.Error) as containment_error:
+                    code = containment_error.code if isinstance(containment_error, BrokerError) else "unavailable"
+                    error.add_note(
+                        f"start_containment: type={type(containment_error).__name__}; code={code}",
+                    )
+                raise
 
     async def inspect_owned(self, task_id: str) -> dict[str, Any]:
         owned = self.registry.owned_container(task_id)
@@ -394,9 +407,13 @@ class RootlessPodmanRuntime:
             self.registry.mark_container(task_id, "quarantined")
             raise BrokerError("container_inspection_invalid", "Runtime returned invalid task container evidence.", 502) from exc
 
-    async def terminate_owned(self, task_id: str) -> str:
+    async def terminate_owned(
+        self, task_id: str, *, authorize: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
         lock = self._containment_locks.setdefault(task_id, asyncio.Lock())
         async with lock:
+            if authorize is not None:
+                return await self._terminate_container(task_id, recovery=False, authorize=authorize)
             return await self._terminate_container(task_id, recovery=False)
 
     async def terminate_recorded(self, task_id: str) -> str:
@@ -427,7 +444,10 @@ class RootlessPodmanRuntime:
         finally:
             lock.release()
 
-    async def _contain_recorded_locked(self, task_id: str) -> ContainmentResult:
+    async def _contain_recorded_locked(
+        self, task_id: str, *, deadline: int | None = None,
+        authorize: Callable[[], Awaitable[None]] | None = None,
+    ) -> ContainmentResult:
         if not self.emergency_containment_available():
             return ContainmentResult(
                 "runtime_unavailable", error_code="containment_authority_unavailable",
@@ -447,6 +467,10 @@ class RootlessPodmanRuntime:
         if first["State"]["Running"] is not True:
             return self._verified_stopped(first)
 
+        if deadline is not None and time.time() >= deadline:
+            return ContainmentResult("inspection_inconclusive", error_code="reconciliation_request_expired")
+        if authorize is not None:
+            await authorize()
         try:
             await self._run(
                 "stop", "--time", "3", owned["container_id"],
@@ -460,6 +484,10 @@ class RootlessPodmanRuntime:
         if stopped["State"]["Running"] is not True:
             return self._verified_stopped(stopped)
 
+        if deadline is not None and time.time() >= deadline:
+            return ContainmentResult("inspection_inconclusive", error_code="reconciliation_request_expired")
+        if authorize is not None:
+            await authorize()
         try:
             await self._run(
                 "kill", owned["container_id"], timeout=5, maximum=4096,
@@ -473,7 +501,7 @@ class RootlessPodmanRuntime:
             return ContainmentResult("still_running", error_code="forced_stop_unconfirmed")
         return self._verified_stopped(final)
 
-    def _validate_containment_record(self, task_id: str, owned: Any) -> None:
+    def _validate_containment_record(self, task_id: str, owned: Any, *, allow_removed: bool = False) -> None:
         container_id = None if owned is None else owned["container_id"]
         if (
             owned is None
@@ -490,7 +518,10 @@ class RootlessPodmanRuntime:
             or not re.fullmatch(r"[a-f0-9]{64}", str(owned["snapshot_digest"]))
             or owned["resource_profile"] != self.config.profile.name
             or owned["task_profile"] != self.config.profile.name
-            or owned["lifecycle_state"] not in {"owned", "terminated", "quarantined"}
+            or owned["lifecycle_state"] not in (
+                {"owned", "terminated", "quarantined", "removed"} if allow_removed
+                else {"owned", "terminated", "quarantined"}
+            )
         ):
             raise BrokerError(
                 "container_ownership_invalid",
@@ -569,7 +600,10 @@ class RootlessPodmanRuntime:
             evidence=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
         )
 
-    async def _terminate_container(self, task_id: str, *, recovery: bool) -> str:
+    async def _terminate_container(
+        self, task_id: str, *, recovery: bool,
+        authorize: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
         if (
             self.storage_containment_check is not None
             and self.storage_containment_check() is not True
@@ -591,6 +625,8 @@ class RootlessPodmanRuntime:
         )
         raw = json.dumps([info], sort_keys=True, separators=(",", ":"))
         if info["State"]["Running"] is True:
+            if authorize is not None:
+                await authorize()
             await self._run("kill", owned["container_id"], timeout=10, maximum=4096)
             info = (
                 await self.inspect_recorded(task_id)
@@ -605,23 +641,34 @@ class RootlessPodmanRuntime:
             self.registry.mark_container(task_id, "quarantined")
             raise BrokerError("termination_unconfirmed", "Task container termination could not be verified.", 409) from exc
         evidence = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        if authorize is not None:
+            await authorize()
         if recovery:
             self.registry.record_reconciliation(task_id, "terminated", evidence)
         else:
             self.registry.mark_container(task_id, "terminated", termination=evidence)
         return evidence
 
-    async def remove_owned(self, task_id: str) -> str:
+    async def remove_owned(
+        self, task_id: str, *, authorize: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
         lock = self._containment_locks.setdefault(task_id, asyncio.Lock())
         async with lock:
-            return await self._remove_owned_locked(task_id)
+            return await self._remove_owned_locked(task_id, authorize=authorize)
 
-    async def _remove_owned_locked(self, task_id: str) -> str:
+    async def _remove_owned_locked(
+        self, task_id: str, *, authorize: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
         owned = self.registry.owned_container(task_id)
         if owned["lifecycle_state"] != "terminated":
-            await self._terminate_container(task_id, recovery=False)
+            if authorize is None:
+                await self._terminate_container(task_id, recovery=False)
+            else:
+                await self._terminate_container(task_id, recovery=False, authorize=authorize)
             owned = self.registry.owned_container(task_id)
         await self.inspect_owned(task_id)
+        if authorize is not None:
+            await authorize()
         await self._run("rm", owned["container_id"], timeout=10, maximum=4096)
         if await self._container_exists(owned["container_id"]):
             self.registry.mark_container(task_id, "quarantined")
@@ -633,6 +680,8 @@ class RootlessPodmanRuntime:
         evidence = hashlib.sha256(
             f"{owned['container_id']}\n{owned['allocation_id']}\nremoved".encode(),
         ).hexdigest()
+        if authorize is not None:
+            await authorize()
         self.registry.mark_container(task_id, "removed", cleanup=evidence)
         self.registry.record_reconciliation(
             task_id, "removed", f"verified_absent:{evidence}",
@@ -640,16 +689,23 @@ class RootlessPodmanRuntime:
         return evidence
 
     async def verify_removed(self, task_id: str) -> None:
-        owned = self.registry.container_record(task_id)
-        if owned is None:
-            return
-        if not owned["container_id"]:
+        if not self.reconciliation_runtime_trusted():
             raise BrokerError(
-                "container_removal_unconfirmed",
-                "Task container identity is incomplete and cannot be reconciled.",
+                "containment_authority_unavailable", "Runtime absence evidence is unavailable.", 503,
+            )
+        owned = self.registry.container_record(task_id)
+        self._validate_containment_record(task_id, owned, allow_removed=True)
+        if owned["lifecycle_state"] != "removed":
+            raise BrokerError(
+                "container_ownership_invalid", "Task container removal is not durably recorded.",
                 409,
             )
-        if await self._container_exists(owned["container_id"]):
+        exists = await self._container_exists(owned["container_id"])
+        if not self.reconciliation_runtime_trusted():
+            raise BrokerError(
+                "containment_authority_unavailable", "Runtime absence evidence became unavailable.", 503,
+            )
+        if exists:
             self.registry.mark_container(task_id, "quarantined")
             raise BrokerError(
                 "container_removal_unconfirmed",
@@ -712,7 +768,10 @@ class RootlessPodmanRuntime:
             return ContainmentResult("runtime_unavailable", error_code="containment_authority_unavailable")
         return result
 
-    async def remove_recorded(self, task_id: str) -> ContainmentResult:
+    async def remove_recorded(
+        self, task_id: str, *, deadline: int | None = None,
+        authorize: Callable[[], Awaitable[None]] | None = None,
+    ) -> ContainmentResult:
         """Contain and remove exactly the recorded owned container, confirming absence afterwards.
 
         Only the 64-hex container ID from the durable owner record is passed to the runtime, and
@@ -729,7 +788,7 @@ class RootlessPodmanRuntime:
                 return ContainmentResult(
                     "runtime_unavailable", error_code="containment_authority_unavailable",
                 )
-            contained = await self._contain_recorded_locked(task_id)
+            contained = await self._contain_recorded_locked(task_id, deadline=deadline, authorize=authorize)
             if contained.state != "verified_stopped":
                 return self._trusted_absence(contained)
             owned = self.registry.container_record(task_id)
@@ -739,6 +798,10 @@ class RootlessPodmanRuntime:
                 return ContainmentResult(
                     "inspection_inconclusive", error_code="containment_authority_unavailable",
                 )
+            if deadline is not None and time.time() >= deadline:
+                return ContainmentResult("inspection_inconclusive", error_code="reconciliation_request_expired")
+            if authorize is not None:
+                await authorize()
             try:
                 await self._run("rm", container_id, timeout=10, maximum=4096)
             except (BrokerError, OSError, TimeoutError):

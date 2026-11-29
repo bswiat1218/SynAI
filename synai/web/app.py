@@ -94,8 +94,12 @@ from synai.web.schemas import (
     ProductionTaskDetailResponse,
     ProductionTaskEventsResponse,
     ProductionTaskCreateRequest,
+    ProductionTaskCreationResponse,
+    ProductionTaskCreationAcknowledgeRequest,
+    ProductionTaskCreationAcknowledgeResponse,
     ProductionTaskCommandRequest,
     ProductionTaskCommandResponse,
+    ProductionTaskExecutionReservationRequest,
     ProductionTaskDecisionRequest,
     ProductionTaskDecisionResponse,
     ReconciliationDecisionRequest,
@@ -108,7 +112,7 @@ from synai.web.schemas import (
 from synai.web.snapshots import SnapshotStore
 from synai.web.task_authority import principal_digest
 from synai.web.task_controller import ProductionTaskController, production_task_controller
-from synai.web.task_views import task_detail, task_events
+from synai.web.task_views import acknowledge_task_creation, task_creation_state, task_detail, task_events
 
 if TYPE_CHECKING:
     from synai.web.task_reconciliation import TaskReconciliationService
@@ -194,7 +198,9 @@ class WebServices:
         if self.task_controller is not None:
             await self.task_controller.close()
             self.task_controller = None
-        self.task_reconciliation = None
+        if self.task_reconciliation is not None:
+            self.task_reconciliation.close()
+            self.task_reconciliation = None
         close_transport = getattr(self.reconciliation_transport, "aclose", None)
         if callable(close_transport):
             try:
@@ -1504,6 +1510,38 @@ def create_app(
             raise AuthenticationError("session_changed", 409, "Browser session changed; task request was refused.")
 
     @router.get(
+        "/api/v1/production-task-creation",
+        response_model=ProductionTaskCreationResponse,
+        responses={409: {"model": ErrorResponse}},
+    )
+    async def get_task_creation(
+        response: Response,
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
+    ) -> ProductionTaskCreationResponse:
+        require_task_session_binding(session, expected_session_binding)
+        result = task_creation_state(current.database, session.token_hash)
+        response.headers["Cache-Control"] = "no-store"
+        return ProductionTaskCreationResponse(**result)
+
+    @router.post(
+        "/api/v1/production-task-creation/acknowledge",
+        response_model=ProductionTaskCreationAcknowledgeResponse,
+    )
+    async def acknowledge_creation(
+        body: ProductionTaskCreationAcknowledgeRequest, request: Request,
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+        csrf_token: str | None = Depends(_csrf_header),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
+    ) -> ProductionTaskCreationAcknowledgeResponse:
+        require_csrf(request, session, current, csrf_token)
+        require_task_session_binding(session, expected_session_binding)
+        result = acknowledge_task_creation(current.database, session.token_hash, body.task_id, body.generation)
+        return ProductionTaskCreationAcknowledgeResponse(**result)
+
+    @router.get(
         "/api/v1/logical-projects/{project_id}/production-tasks",
         response_model=ProductionTaskListResponse,
         responses={404: {"model": ErrorResponse}},
@@ -1602,7 +1640,7 @@ def create_app(
         task_id = runner.tasks.create_task(
             principal_token_hash=session.token_hash, project_id=project_id, snapshot_id=body.snapshot_id,
             goal=body.goal, autonomy_mode="supervised", target_id=body.target_id,
-            idempotency_key=body.idempotency_key,
+            idempotency_key=body.idempotency_key, creation_generation=body.creation_generation,
         )
         task = runner.tasks.task(task_id)
         return ProductionTaskSummaryResponse(**{key: task[key] for key in ProductionTaskSummaryResponse.model_fields})
@@ -1616,9 +1654,11 @@ def create_app(
         session: AuthenticatedSession = Depends(current_session),
         current: WebServices = Depends(services_from),
         csrf_token: str | None = Depends(_csrf_header),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
         controller: ProductionTaskController | None = Depends(production_task_controller),
     ) -> ProductionTaskCommandResponse:
         require_csrf(request, session, current, csrf_token)
+        require_task_session_binding(session, expected_session_binding)
         runner = qualified_controller(controller, current)
         return command_response(
             runner, task_id, runner.start(project_id, task_id, session.token_hash, "prepare", body.idempotency_key),
@@ -1633,9 +1673,11 @@ def create_app(
         session: AuthenticatedSession = Depends(current_session),
         current: WebServices = Depends(services_from),
         csrf_token: str | None = Depends(_csrf_header),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
         controller: ProductionTaskController | None = Depends(production_task_controller),
     ) -> ProductionTaskDecisionResponse:
         require_csrf(request, session, current, csrf_token)
+        require_task_session_binding(session, expected_session_binding)
         runner = qualified_controller(controller, current)
         runner.authorize(project_id, task_id, session.token_hash)
         decision = runner.tasks.decide_approval(
@@ -1648,6 +1690,28 @@ def create_app(
         )
 
     @router.post(
+        "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute/reserve",
+        response_model=ProductionTaskCommandResponse,
+    )
+    async def reserve_production_execution(
+        project_id: str, task_id: str, body: ProductionTaskExecutionReservationRequest, request: Request,
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+        csrf_token: str | None = Depends(_csrf_header),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
+        controller: ProductionTaskController | None = Depends(production_task_controller),
+    ) -> ProductionTaskCommandResponse:
+        require_csrf(request, session, current, csrf_token)
+        require_task_session_binding(session, expected_session_binding)
+        runner = qualified_controller(controller, current)
+        return command_response(
+            runner, task_id,
+            runner.reserve_execution(
+                project_id, task_id, session.token_hash, body.idempotency_key, body.expected_state_version,
+            ),
+        )
+
+    @router.post(
         "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute",
         response_model=ProductionTaskCommandResponse, status_code=202,
     )
@@ -1656,9 +1720,11 @@ def create_app(
         session: AuthenticatedSession = Depends(current_session),
         current: WebServices = Depends(services_from),
         csrf_token: str | None = Depends(_csrf_header),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
         controller: ProductionTaskController | None = Depends(production_task_controller),
     ) -> ProductionTaskCommandResponse:
         require_csrf(request, session, current, csrf_token)
+        require_task_session_binding(session, expected_session_binding)
         runner = qualified_controller(controller, current)
         return command_response(
             runner, task_id, runner.start(project_id, task_id, session.token_hash, "execute", body.idempotency_key),
@@ -1673,9 +1739,11 @@ def create_app(
         session: AuthenticatedSession = Depends(current_session),
         current: WebServices = Depends(services_from),
         csrf_token: str | None = Depends(_csrf_header),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
         controller: ProductionTaskController | None = Depends(production_task_controller),
     ) -> ProductionTaskCommandResponse:
         require_csrf(request, session, current, csrf_token)
+        require_task_session_binding(session, expected_session_binding)
         runner = qualified_controller(controller, current)
         return command_response(
             runner, task_id, runner.cancel(project_id, task_id, session.token_hash, body.idempotency_key),
@@ -1730,11 +1798,16 @@ def create_app(
     )
     async def inspect_task_reconciliation(
         task_id: str,
+        project_id: str,
         response: Response,
-        _: AuthenticatedSession = Depends(current_session),
+        session: AuthenticatedSession = Depends(current_session),
         current: WebServices = Depends(services_from),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
     ) -> dict[str, Any]:
-        result = reconciliation_service(current).inspect(task_id)
+        require_task_session_binding(session, expected_session_binding)
+        result = reconciliation_service(current).inspect(
+            task_id, project_id=project_id, principal_token_hash=session.token_hash,
+        )
         response.headers["Cache-Control"] = "no-store"
         return result
 
@@ -1744,15 +1817,18 @@ def create_app(
     )
     async def request_task_reconciliation_evidence(
         task_id: str,
+        project_id: str,
         body: ReconciliationEvidenceRequest,
         request: Request,
         session: AuthenticatedSession = Depends(current_session),
         current: WebServices = Depends(services_from),
         csrf_token: str | None = Depends(_csrf_header),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
     ) -> dict[str, Any]:
         require_csrf(request, session, current, csrf_token)
+        require_task_session_binding(session, expected_session_binding)
         return await reconciliation_service(current).request_evidence(
-            task_id, mode=body.mode, principal_token_hash=session.token_hash,
+            task_id, project_id=project_id, mode=body.mode, principal_token_hash=session.token_hash,
             confirm_task_id=body.confirm_task_id,
         )
 
@@ -1762,15 +1838,18 @@ def create_app(
     )
     async def decide_task_reconciliation(
         task_id: str,
+        project_id: str,
         body: ReconciliationDecisionRequest,
         request: Request,
         session: AuthenticatedSession = Depends(current_session),
         current: WebServices = Depends(services_from),
         csrf_token: str | None = Depends(_csrf_header),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
     ) -> dict[str, Any]:
         require_csrf(request, session, current, csrf_token)
+        require_task_session_binding(session, expected_session_binding)
         return reconciliation_service(current).decide(
-            task_id, evidence_id=body.evidence_id, decision=body.decision,
+            task_id, project_id=project_id, evidence_id=body.evidence_id, decision=body.decision,
             idempotency_key=body.idempotency_key, principal_token_hash=session.token_hash,
             confirm_task_id=body.confirm_task_id,
         )

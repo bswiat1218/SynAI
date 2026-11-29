@@ -405,6 +405,7 @@ class RuntimeStorageLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_runtime_drift_watchdog_quarantines_active_task_and_preserves_unresolved_containment(self):
         request = claim("prepare", {})
         self.service.registry.authorize(request, sign_claim(request, CLAIM_PRIVATE))
+        self.service.registry.complete_operation(request.operation_id, "completed")
         self.service.registry.transition(request.task_id, "ready")
         self.service.registry.reserve_container(request.task_id, request.allocation_id)
         self.service.registry.bind_container(request.task_id, request.allocation_id, "b" * 64)

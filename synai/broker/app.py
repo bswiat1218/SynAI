@@ -10,6 +10,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import threading
 import time
 from contextlib import asynccontextmanager
 from collections.abc import Awaitable, Callable
@@ -33,6 +34,7 @@ from synai.broker.protocol import (
 )
 from synai.broker.reconciliation import (
     ReconciliationRequest,
+    proves_release,
     seal_evidence,
     verify_reconciliation_request,
 )
@@ -274,18 +276,36 @@ class BrokerService:
             workspace=root / "workspace",
         )
 
-    def release_task_slot(self, task_id: str) -> None:
-        self.quota_manager.remove_empty_task_root(task_id)
-        assignment = self.registry.task_slot(task_id)
+    async def release_task_slot(
+        self, claim: TaskClaim, claim_signature: str, audit_json: str,
+    ) -> None:
+        def require_deadline() -> None:
+            if claim.deadline <= int(time.time()):
+                raise BrokerError("claim_invalid", "Claim expired before slot release.", 409)
+            self.registry.require_running_operation_custody(claim.task_id, claim.operation_id)
+
+        async def require_authority() -> None:
+            require_deadline()
+            deadline = time.monotonic() + max(0.0, claim.deadline - time.time())
+            await self._require_operation_lease(claim, claim_signature, deadline)
+            require_deadline()
+
+        await require_authority()
+        self.quota_manager.remove_empty_task_root(claim.task_id, before_remove=require_deadline)
+        assignment = self.registry.task_slot(claim.task_id)
         evidence = hashlib.sha256(
-            f"{task_id}\n{assignment['release_evidence']}\nverified_empty".encode(),
+            f"{claim.task_id}\n{assignment['release_evidence']}\nverified_empty".encode(),
         ).hexdigest()
         selected = next(
             slot for slot in self.config.quota_slots
             if slot.slot_id == assignment["slot_id"]
         )
         self.quota_manager.inspector.inspect(f"task-{selected.slot_id}")
-        self.registry.release_slot(task_id, evidence)
+        await require_authority()
+        self.registry.release_slot(
+            claim.task_id, evidence, operation_id=claim.operation_id, result_json=audit_json,
+            deadline=claim.deadline,
+        )
 
     async def close(self) -> None:
         if self._close_task is None:
@@ -440,7 +460,7 @@ class BrokerService:
                 if (
                     self.registry.has_quarantined_slots()
                     or self.registry.unassigned_legacy_tasks()
-                    or any(row["lifecycle_state"] not in {"terminated", "removed"}
+                    or any(not row["container_id"] or row["lifecycle_state"] not in {"terminated", "removed"}
                            for row in self.registry.container_records())
                 ):
                     self.registry.fail(RegistryTrust.RECOVERY_INCOMPLETE, "recovery_incomplete")
@@ -469,6 +489,22 @@ class BrokerService:
                     continue
         for record in self.registry.container_records():
             task_id = record["task_id"]
+            if not record["container_id"]:
+                self.registry.quarantine_slot(task_id)
+                self.registry.fail(RegistryTrust.RECOVERY_INCOMPLETE, "recovery_incomplete")
+                self._diagnostic_error("Broker recovery found an allocation without a container identity.")
+                continue
+            try:
+                custody = self.registry.begin_containment(
+                    task_id, allow_removed=record["lifecycle_state"] == "removed",
+                )
+            except (BrokerError, OSError, sqlite3.Error) as exc:
+                self.registry.quarantine_slot(task_id)
+                self.registry.fail(RegistryTrust.RECOVERY_INCOMPLETE, "recovery_incomplete")
+                self._diagnostic_error(
+                    "Broker recovery could not establish containment custody: %s", type(exc).__name__,
+                )
+                continue
             if record["lifecycle_state"] == "removed":
                 try:
                     await self.runtime.verify_removed(task_id)
@@ -482,15 +518,11 @@ class BrokerService:
                         }).decode(),
                     )
                     self.registry.quarantine_slot(task_id)
-                continue
-            if not record["container_id"]:
-                self.registry.record_reconciliation(
-                    task_id, "quarantined",
-                    canonical_json({
-                        "state": "ambiguous_allocation", "observed_at": int(time.time()),
-                        "reason": "No runtime container ID was durably recorded.",
-                    }).decode(),
-                )
+                    self._finish_containment_custody(custody, "uncertain")
+                else:
+                    if not self._finish_containment_custody(custody, "completed"):
+                        self.registry.quarantine_slot(task_id)
+                        self.registry.fail(RegistryTrust.RECOVERY_INCOMPLETE, "recovery_incomplete")
                 continue
             try:
                 info = await self.runtime.inspect_recorded(task_id)
@@ -506,6 +538,11 @@ class BrokerService:
                     "observed_at": int(time.time()),
                 }).decode()
                 self.registry.record_reconciliation(task_id, state, evidence)
+                if not self._finish_containment_custody(
+                    custody, "completed" if state == "terminated" else "uncertain",
+                ):
+                    self.registry.quarantine_slot(task_id)
+                    self.registry.fail(RegistryTrust.RECOVERY_INCOMPLETE, "recovery_incomplete")
             except (BrokerError, OSError, TimeoutError) as exc:
                 self.registry.record_reconciliation(
                     task_id, "quarantined",
@@ -515,6 +552,7 @@ class BrokerService:
                         "observed_at": int(time.time()),
                     }).decode(),
                 )
+                self._finish_containment_custody(custody, "uncertain")
 
     async def reconcile(self, payload: ReconciliationPayload) -> dict[str, Any]:
         """Produce exact-allocation evidence for one Core-signed reconciliation request.
@@ -542,6 +580,12 @@ class BrokerService:
             binding = view["binding"]
             if binding == "operation_active":
                 raise BrokerError("operation_active", "A Broker operation for this task is still active.", 409)
+            if binding == "custody_unresolved":
+                raise BrokerError(
+                    "reconciliation_custody_unresolved",
+                    "Task or slot custody is unresolved; independent verification is required.",
+                    409,
+                )
             if binding == "stale_generation":
                 raise BrokerError("stale_fence", "Reconciliation generation is not newer than the task lease.", 409)
             if binding != "ok":
@@ -555,9 +599,19 @@ class BrokerService:
             else:
                 evidence = await self._remove_allocation(request, view)
             sealed = seal_evidence(evidence)
-            self.registry.store_reconciliation_evidence(
-                request.request_id, canonical_json(sealed).decode("utf-8"),
-            )
+            settle = False
+            if request.mode == "inspect":
+                settle = binding != "ok" or (
+                    sealed["ownership_verified"]
+                    and sealed["observed_state"] in {"verified_running", "verified_stopped_allocated", "verified_absent"}
+                    and (view["container"] is None or self.runtime.reconciliation_runtime_trusted())
+                )
+            elif binding == "ok":
+                settle = proves_release(sealed)
+            if settle:
+                self.registry.store_reconciliation_evidence(
+                    request.request_id, canonical_json(sealed).decode("utf-8"),
+                )
             return {"schema_version": 1, "evidence": sealed}
 
     def _reconciliation_evidence(
@@ -583,6 +637,7 @@ class BrokerService:
             "operations": [
                 {key: item[key] for key in ("operation_id", "claim_id", "kind", "state")}
                 for item in view["operations"]
+                if not (item["kind"] == "containment" and item["state"] == "completed")
             ] if task is not None else [],
             "task_state": None if task is None else task["state"],
             "slot_state": view["slot_state"],
@@ -601,6 +656,10 @@ class BrokerService:
     def _start_recorded(view: dict[str, Any]) -> bool:
         return any(item["kind"] == "start" for item in view["operations"])
 
+    @staticmethod
+    def _operation_custody_uncertain(view: dict[str, Any]) -> bool:
+        return any(item["state"] == "uncertain" for item in view["operations"])
+
     async def _verify_recorded_absence(self, container_id: str) -> tuple[str, str | None]:
         if not self.runtime.reconciliation_runtime_trusted():
             return "runtime_unavailable", "containment_authority_unavailable"
@@ -615,6 +674,11 @@ class BrokerService:
     async def _inspect_allocation(self, request: ReconciliationRequest, view: dict[str, Any]) -> dict[str, Any]:
         container = view["container"]
         container_id = self._recorded_container_id(view)
+        if self._operation_custody_uncertain(view):
+            return self._reconciliation_evidence(
+                request, view, observed="inspection_inconclusive", outcome="not_requested",
+                ownership=False, container_id=container_id, error="worker_custody_unresolved",
+            )
         if container is None:
             if self._start_recorded(view):
                 return self._reconciliation_evidence(
@@ -642,12 +706,22 @@ class BrokerService:
             container_id=container_id, error=error,
         )
 
-    def _clean_reconciled_root(self, view: dict[str, Any]) -> None:
+    def _clean_reconciled_root(self, request: ReconciliationRequest, view: dict[str, Any]) -> None:
         task = view["task"]
         if task["slot_id"] is None or view["slot_state"] == "released":
             return
-        self.quota_manager.clean_task_root(task["task_id"], allow_quarantined=True)
-        self.quota_manager.remove_empty_task_root(task["task_id"])
+
+        def require_current() -> None:
+            request.validate(int(time.time()))
+            self.registry.require_reconciliation_custody(request)
+
+        require_current()
+        self.quota_manager.clean_task_root(
+            task["task_id"], allow_quarantined=True, before_remove=require_current,
+        )
+        require_current()
+        self.quota_manager.remove_empty_task_root(task["task_id"], before_remove=require_current)
+        require_current()
         self.quota_manager.inspector.inspect(f"task-{task['slot_id']}")
 
     async def _remove_allocation(self, request: ReconciliationRequest, view: dict[str, Any]) -> dict[str, Any]:
@@ -655,7 +729,11 @@ class BrokerService:
         container_id = self._recorded_container_id(view)
         outcome = "failed"
         try:
-            if container is None:
+            if self._operation_custody_uncertain(view):
+                observed, outcome, error, ownership = (
+                    "cleanup_uncertain", "refused", "worker_custody_unresolved", False,
+                )
+            elif container is None:
                 if self._start_recorded(view):
                     observed, outcome, error, ownership = (
                         "ownership_mismatch", "refused", "container_reservation_missing", False,
@@ -676,7 +754,12 @@ class BrokerService:
                     "inspection_inconclusive", "refused", "reconciliation_request_expired", False,
                 )
             else:
-                result = await self.runtime.remove_recorded(request.task_id)
+                async def authorize_removal() -> None:
+                    self.registry.require_reconciliation_custody(request)
+
+                result = await self.runtime.remove_recorded(
+                    request.task_id, deadline=request.deadline, authorize=authorize_removal,
+                )
                 observed = _OBSERVED_FROM_CONTAINMENT.get(result.state, "inspection_inconclusive")
                 if observed == "ownership_mismatch":
                     outcome = "refused"
@@ -690,13 +773,11 @@ class BrokerService:
                     "inspection_inconclusive", "refused", "reconciliation_request_expired", False,
                 )
             if observed == "verified_absent":
-                self._clean_reconciled_root(view)
+                self._clean_reconciled_root(request, view)
                 proof = hashlib.sha256(
                     f"{request.allocation_id}\n{container_id or '-'}\n{outcome}\n{request.request_id}".encode(),
                 ).hexdigest()
-                self.registry.finish_reconciliation(
-                    request.task_id, request.allocation_id, request.request_id, proof,
-                )
+                self.registry.finish_reconciliation(request, proof)
             else:
                 self.registry.abandon_reconciliation(request.task_id, request.allocation_id)
         except asyncio.CancelledError:
@@ -802,6 +883,7 @@ class BrokerService:
             )
         side_effects_started = False
         operation_completed = False
+        task_lock: asyncio.Lock | None = None
         try:
             remaining = min(
                 self.config.profile.operation_seconds,
@@ -811,10 +893,15 @@ class BrokerService:
                 raise BrokerError("claim_invalid", "Task claim expired before operation dispatch.", 403)
 
             async def run_operation() -> dict[str, Any]:
-                nonlocal side_effects_started
+                nonlocal side_effects_started, task_lock
                 def mark_side_effect() -> None:
                     nonlocal side_effects_started
                     side_effects_started = True
+
+                def begin_current_operation() -> None:
+                    self.registry.begin_operation(claim.operation_id)
+                    if time.time() >= claim.deadline:
+                        raise BrokerError("claim_invalid", "Task claim expired before operation dispatch.", 403)
 
                 if claim.tool_kind in {"cancel", "terminate", "remove"}:
                     if self.operation_starter is not None:
@@ -823,29 +910,30 @@ class BrokerService:
                         claim, payload.claim_signature,
                     ):
                         raise BrokerError("stale_fence", "Task authority was revoked before lifecycle dispatch.", 409)
-                    self.registry.begin_operation(claim.operation_id)
+                    begin_current_operation()
                     result = await self._execute(
                         claim, arguments, payload.claim_signature, payload.snapshot_grant,
                         mark_side_effect,
                     )
                 else:
                     lock = self._task_locks.setdefault(claim.task_id, asyncio.Lock())
-                    async with lock:
-                        if self.lease_validator is None or not await self.lease_validator(
-                            claim, payload.claim_signature,
-                        ):
-                            raise BrokerError("stale_fence", "Task authority was revoked before operation dispatch.", 409)
-                        if self.operation_starter is not None:
-                            await self.operation_starter(claim, payload.claim_signature)
-                        if self.lease_validator is None or not await self.lease_validator(
-                            claim, payload.claim_signature,
-                        ):
-                            raise BrokerError("stale_fence", "Task authority was revoked before operation dispatch.", 409)
-                        self.registry.begin_operation(claim.operation_id)
-                        result = await self._execute_with_lease_monitor(
-                            claim, payload.claim_signature, arguments, payload.snapshot_grant,
-                            mark_side_effect,
-                        )
+                    await lock.acquire()
+                    task_lock = lock
+                    if self.lease_validator is None or not await self.lease_validator(
+                        claim, payload.claim_signature,
+                    ):
+                        raise BrokerError("stale_fence", "Task authority was revoked before operation dispatch.", 409)
+                    if self.operation_starter is not None:
+                        await self.operation_starter(claim, payload.claim_signature)
+                    if self.lease_validator is None or not await self.lease_validator(
+                        claim, payload.claim_signature,
+                    ):
+                        raise BrokerError("stale_fence", "Task authority was revoked before operation dispatch.", 409)
+                    begin_current_operation()
+                    result = await self._execute_with_lease_monitor(
+                        claim, payload.claim_signature, arguments, payload.snapshot_grant,
+                        mark_side_effect,
+                    )
                 return result
 
             result = await asyncio.wait_for(run_operation(), timeout=remaining)
@@ -861,8 +949,6 @@ class BrokerService:
             encoded = canonical_json(result_envelope)
             if len(encoded) > self.config.profile.output_bytes:
                 raise BrokerError("operation_output_limit", "Task operation result exceeds its configured limit.", 413)
-            if self.result_recorder is not None:
-                await self.result_recorder(claim, payload.claim_signature, result_envelope)
             audit_record: dict[str, Any] = {
                 "schema_version": 1,
                 "operation_id": claim.operation_id,
@@ -875,13 +961,17 @@ class BrokerService:
                 audit_record["artifact_manifest_path"] = (
                     f"artifacts/{claim.operation_id}.json"
                 )
-            self.registry.complete_operation(
-                claim.operation_id, "completed",
-                canonical_json(audit_record).decode("utf-8"),
-            )
-            operation_completed = True
+            audit_json = canonical_json(audit_record).decode("utf-8")
             if self.registry.task(claim.task_id)["state"] == "removed":
-                self.release_task_slot(claim.task_id)
+                await self.release_task_slot(claim, payload.claim_signature, audit_json)
+                operation_completed = True
+                if self.result_recorder is not None:
+                    await self.result_recorder(claim, payload.claim_signature, result_envelope)
+            else:
+                if self.result_recorder is not None:
+                    await self.result_recorder(claim, payload.claim_signature, result_envelope)
+                self.registry.complete_operation(claim.operation_id, "completed", audit_json)
+                operation_completed = True
             return {
                 "schema_version": 1, "operation_id": claim.operation_id,
                 "task_id": claim.task_id, "status": "completed", "result": result,
@@ -934,6 +1024,9 @@ class BrokerService:
                     "uncertain" if side_effects_started else "failed",
                 )
             raise
+        finally:
+            if task_lock is not None:
+                task_lock.release()
 
     async def _handle_storage_assurance_loss(self, reasons: tuple[str, ...]) -> None:
         reason = ",".join(reasons)[:128] or "inspection_unavailable"
@@ -1066,6 +1159,23 @@ class BrokerService:
     async def _contain_and_persist(
         self, task_id: str, *, durable_quarantine: bool,
     ) -> ContainmentResult:
+        if not durable_quarantine:
+            return ContainmentResult(
+                "inspection_inconclusive", error_code="containment_custody_unavailable",
+            )
+        try:
+            custody = self.registry.begin_containment(task_id)
+        except (BrokerError, OSError, sqlite3.Error) as exc:
+            self._diagnostic_error(
+                "Broker could not establish containment custody: %s", type(exc).__name__,
+            )
+            self._persist_containment_unresolved(
+                task_id, "inspection_inconclusive", "containment_custody_unavailable",
+                durable_quarantine=durable_quarantine,
+            )
+            return ContainmentResult(
+                "inspection_inconclusive", error_code="containment_custody_unavailable",
+            )
         try:
             outcome = await self.runtime.contain_recorded(task_id)
         except asyncio.CancelledError:
@@ -1073,22 +1183,41 @@ class BrokerService:
                 task_id, "inspection_inconclusive", "containment_cancelled",
                 durable_quarantine=durable_quarantine,
             )
+            self._finish_containment_custody(custody, "uncertain")
             raise
         except Exception as exc:
             self._persist_containment_unresolved(
                 task_id, "inspection_inconclusive", type(exc).__name__,
                 durable_quarantine=durable_quarantine,
             )
+            self._finish_containment_custody(custody, "uncertain")
             return ContainmentResult(
                 "inspection_inconclusive", error_code="containment_operation_failed",
             )
         if not self._persist_containment_result(
             task_id, outcome, durable_quarantine=durable_quarantine,
         ):
+            self._finish_containment_custody(custody, "uncertain")
             return ContainmentResult(
                 "inspection_inconclusive", error_code="containment_state_not_durable",
             )
+        if not self._finish_containment_custody(
+            custody, "completed" if outcome.verified else "uncertain",
+        ):
+            return ContainmentResult(
+                "inspection_inconclusive", error_code="containment_custody_unresolved",
+            )
         return outcome
+
+    def _finish_containment_custody(self, operation_id: str, state: str) -> bool:
+        try:
+            self.registry.complete_operation(operation_id, state)
+        except (BrokerError, OSError, sqlite3.Error, ValueError) as exc:
+            self._diagnostic_error(
+                "Broker could not settle containment custody: %s", type(exc).__name__,
+            )
+            return False
+        return True
 
     def _persist_containment_result(
         self,
@@ -1157,8 +1286,9 @@ class BrokerService:
         mark_side_effect: SideEffectMarker,
     ) -> dict[str, Any]:
         assert self.lease_validator is not None
+        cancelled = threading.Event()
         operation = asyncio.create_task(
-            self._execute(claim, arguments, signature, snapshot_grant, mark_side_effect),
+            self._execute(claim, arguments, signature, snapshot_grant, mark_side_effect, cancelled),
         )
         try:
             while True:
@@ -1201,6 +1331,8 @@ class BrokerService:
                         raise BrokerError("lease_authority_unavailable", "Core lease authority was lost during task execution.", 503) from reason
                     raise BrokerError("stale_fence", "Task authorization was revoked during execution.", 409)
         except BaseException as error:
+            cancelled.set()
+
             def bounded_identifier(value: str) -> str:
                 return "".join(
                     character if character.isascii() and (character.isalnum() or character == "_")
@@ -1222,6 +1354,7 @@ class BrokerService:
                 try:
                     if pending and claim.tool_kind != "prepare":
                         try:
+                            mark_side_effect()
                             await self.runtime.terminate_owned(claim.task_id)
                         except BrokerError as containment_error:
                             note_failure("operation_containment", containment_error)
@@ -1275,6 +1408,21 @@ class BrokerService:
         # cannot leave ready+allocated authority.
         self.registry.finish_incomplete_preparation(task_id, state)
 
+    async def _require_operation_lease(self, claim: TaskClaim, signature: str, deadline: float) -> None:
+        if self.lease_validator is None:
+            raise BrokerError("lease_authority_unavailable", "Current task lease authority is unavailable.", 503)
+        try:
+            current = await asyncio.wait_for(
+                self.lease_validator(claim, signature),
+                timeout=min(3, max(0.001, deadline - time.monotonic())),
+            )
+        except (OSError, TimeoutError) as exc:
+            raise BrokerError(
+                "lease_authority_unavailable", "Core lease authority was lost during the operation.", 503,
+            ) from exc
+        if current is not True:
+            raise BrokerError("stale_fence", "Task authority was revoked during the operation.", 409)
+
     async def _execute(
         self,
         claim: TaskClaim,
@@ -1282,9 +1430,10 @@ class BrokerService:
         signature: str,
         snapshot_grant: str | None,
         mark_side_effect: SideEffectMarker,
+        cancelled: threading.Event | None = None,
     ) -> dict[str, Any]:
         try:
-            return await self._execute_scoped(claim, arguments, signature, snapshot_grant, mark_side_effect)
+            return await self._execute_scoped(claim, arguments, signature, snapshot_grant, mark_side_effect, cancelled)
         except BrokerError as exc:
             if exc.code.startswith(("filesystem_", "openat2_", "workspace_path_", "bind_source_")):
                 self._invalidate_storage_readiness("filesystem_authority_lost")
@@ -1305,39 +1454,76 @@ class BrokerService:
         signature: str,
         snapshot_grant: str | None,
         mark_side_effect: SideEffectMarker,
+        cancelled: threading.Event | None,
     ) -> dict[str, Any]:
         kind = claim.tool_kind
+
+        def require_deadline() -> None:
+            if time.time() >= claim.deadline:
+                raise BrokerError("claim_invalid", "Task claim expired before cleanup.", 403)
+            self.registry.require_running_operation_custody(claim.task_id, claim.operation_id)
+
+        async def require_cleanup_authority() -> None:
+            require_deadline()
+            await self._require_operation_lease(
+                claim, signature, time.monotonic() + (claim.deadline - time.time()),
+            )
+            require_deadline()
+
         if kind == "prepare":
             if self.snapshot_retriever is None:
                 raise BrokerError("snapshot_source_unavailable", "Exact Core snapshot retrieval is not configured.", 503)
             if self.core_client is not None and snapshot_grant is None:
                 raise BrokerError("snapshot_grant_missing", "Exact Core snapshot retrieval grant is required.", 403)
             import_deadline = time.monotonic() + min(
-                60, max(0, claim.deadline - int(time.time())),
+                60, max(0, claim.deadline - time.time()),
             )
             manifest, files = await self.snapshot_retriever.fetch_exact(
                 claim=claim, signature=signature,
                 grant_token=snapshot_grant or "",
             )
+            if cancelled is not None and cancelled.is_set():
+                raise asyncio.CancelledError
             if time.monotonic() >= import_deadline:
                 raise BrokerError("snapshot_deadline", "Snapshot retrieval left no time for bounded staging.", 503)
             validate_snapshot(
                 manifest, claim.snapshot_id, claim.snapshot_digest, files,
                 expected_project=claim.project_id, deadline=import_deadline,
             )
+            await self._require_operation_lease(claim, signature, import_deadline)
+            if cancelled is not None and cancelled.is_set():
+                raise asyncio.CancelledError
+            if time.monotonic() >= import_deadline:
+                raise BrokerError("snapshot_deadline", "Snapshot retrieval left no time for bounded staging.", 503)
             provenance = SnapshotProvenance.from_claim(claim)
             mark_side_effect()
+
+            async def authorize_stage() -> None:
+                if cancelled is not None and cancelled.is_set():
+                    raise asyncio.CancelledError
+                if time.monotonic() >= import_deadline:
+                    raise BrokerError("snapshot_deadline", "Snapshot preparation exceeded its deadline.", 503)
+                await self._require_operation_lease(claim, signature, import_deadline)
+                if cancelled is not None and cancelled.is_set():
+                    raise asyncio.CancelledError
+                if time.monotonic() >= import_deadline:
+                    raise BrokerError("snapshot_deadline", "Snapshot preparation exceeded its deadline.", 503)
+
             def stage() -> None:
+                if cancelled is not None and cancelled.is_set():
+                    raise asyncio.CancelledError
+                if time.monotonic() >= import_deadline:
+                    raise BrokerError("snapshot_deadline", "Snapshot preparation exceeded its deadline.", 503)
                 # The worker owns the directory for its entire physical lifetime;
                 # cancellation must join it before closing staging descriptors.
                 with self.quota_manager.create_task_root(claim.task_id) as task_root:
                     stage_snapshot(
                         task_root, manifest, files, provenance,
-                        deadline=import_deadline,
+                        deadline=import_deadline, cancelled=None if cancelled is None else cancelled.is_set,
                     )
 
             try:
-                await self.authority_workers.run(stage)
+                await self.authority_workers.run(stage, authorize=authorize_stage)
             except OSError as exc:
                 raise BrokerError(
                     "snapshot_import_failed",
@@ -1346,19 +1532,9 @@ class BrokerService:
                 ) from exc
             if time.monotonic() >= import_deadline:
                 raise BrokerError("snapshot_deadline", "Snapshot staging exceeded its deadline.", 503)
-            if self.lease_validator is None:
-                raise BrokerError("lease_authority_unavailable", "Current task lease authority is unavailable.", 503)
-            try:
-                current_lease = await asyncio.wait_for(
-                    self.lease_validator(claim, signature),
-                    timeout=min(3, max(0.001, import_deadline - time.monotonic())),
-                )
-            except (OSError, TimeoutError) as exc:
-                raise BrokerError(
-                    "lease_authority_unavailable", "Core lease authority was lost during preparation.", 503,
-                ) from exc
-            if current_lease is not True:
-                raise BrokerError("stale_fence", "Task authority was revoked during preparation.", 409)
+            await self._require_operation_lease(claim, signature, import_deadline)
+            if cancelled is not None and cancelled.is_set():
+                raise asyncio.CancelledError
             if time.monotonic() >= import_deadline:
                 raise BrokerError("snapshot_deadline", "Snapshot preparation exceeded its deadline.", 503)
             self.registry.transition(claim.task_id, "ready")
@@ -1375,8 +1551,32 @@ class BrokerService:
             workspace = self.task_paths(claim.task_id).workspace
             try:
                 container_id = await self.runtime.create_task(claim.task_id, allocation_id, workspace)
+                if cancelled is not None and cancelled.is_set():
+                    self.registry.bind_quarantined_container(claim.task_id, allocation_id, container_id)
+                    raise asyncio.CancelledError
                 self.registry.bind_container(claim.task_id, allocation_id, container_id)
-                await self.runtime.start_owned(claim.task_id)
+                if cancelled is not None and cancelled.is_set():
+                    raise asyncio.CancelledError
+                remaining = claim.deadline - time.time()
+                if remaining <= 0:
+                    raise BrokerError("claim_invalid", "Task claim expired before container start.", 403)
+                start_deadline = time.monotonic() + remaining
+
+                async def authorize_start() -> None:
+                    if cancelled is not None and cancelled.is_set():
+                        raise asyncio.CancelledError
+                    if time.monotonic() >= start_deadline or time.time() >= claim.deadline:
+                        raise BrokerError("claim_invalid", "Task claim expired before container start.", 403)
+                    await self._require_operation_lease(claim, signature, start_deadline)
+                    if cancelled is not None and cancelled.is_set():
+                        raise asyncio.CancelledError
+                    if time.monotonic() >= start_deadline or time.time() >= claim.deadline:
+                        raise BrokerError("claim_invalid", "Task claim expired before container start.", 403)
+
+                await authorize_start()
+                await self.runtime.start_owned(claim.task_id, authorize=authorize_start)
+                if cancelled is not None and cancelled.is_set():
+                    raise asyncio.CancelledError
                 self.registry.transition(claim.task_id, "running")
             except BaseException:
                 self.registry.mark_container(claim.task_id, "quarantined")
@@ -1493,12 +1693,27 @@ class BrokerService:
             task = self.registry.task(claim.task_id)
             if task["state"] != "running":
                 raise BrokerError("task_state_invalid", "Only a running task can be completed.", 409)
+            await require_cleanup_authority()
             mark_side_effect()
-            evidence = await self.runtime.terminate_owned(claim.task_id)
+            evidence = await self.runtime.terminate_owned(claim.task_id, authorize=require_cleanup_authority)
+            await require_cleanup_authority()
             self.registry.transition(claim.task_id, "completed")
             return {"state": "completed", "termination_evidence": evidence}
         if kind in {"cancel", "terminate", "remove"}:
             task = self.registry.task(claim.task_id)
+            if kind in {"cancel", "terminate"} and self.registry.task_has_other_unresolved_operations(
+                claim.task_id, claim.operation_id,
+            ):
+                raise BrokerError(
+                    "worker_custody_unresolved",
+                    "Containment and cleanup are deferred until other worker custody is proven.",
+                    409,
+                )
+            container = self.registry.container_record(claim.task_id)
+            if kind == "terminate" and container is None:
+                raise BrokerError("container_not_owned", "No task container is available to terminate.", 409)
+
+            await require_cleanup_authority()
             if task["state"] == "removed" and kind == "remove":
                 return {"state": "removed", "idempotent": True}
             if task["state"] == "running":
@@ -1507,13 +1722,15 @@ class BrokerService:
             elif task["state"] not in {"ready", "cancelling", "cleaning_up", "completed", "failed"}:
                 raise BrokerError("task_state_invalid", "Task cannot be terminated in its current state.", 409)
             if task["state"] != "cleaning_up":
+                await require_cleanup_authority()
                 mark_side_effect()
                 self.registry.transition(claim.task_id, "cleaning_up")
             try:
-                container = self.registry.container_record(claim.task_id)
                 if container is None:
+                    await require_cleanup_authority()
                     mark_side_effect()
-                    self.quota_manager.clean_task_root(claim.task_id)
+                    self.quota_manager.clean_task_root(claim.task_id, before_remove=require_deadline)
+                    await require_cleanup_authority()
                     self.registry.transition(claim.task_id, "removed")
                     release_evidence = hashlib.sha256(
                         f"{claim.allocation_id}\ncancelled_before_start".encode(),
@@ -1524,13 +1741,19 @@ class BrokerService:
                     return {"state": "removed", "cancelled_before_start": True}
                 if container["lifecycle_state"] not in {"owned", "terminated"}:
                     raise BrokerError("container_quarantined", "Task container allocation is uncertain and cannot be cleaned automatically.", 409)
+                await require_cleanup_authority()
                 mark_side_effect()
-                evidence = await self.runtime.terminate_owned(claim.task_id)
+                evidence = await self.runtime.terminate_owned(
+                    claim.task_id, authorize=require_cleanup_authority,
+                )
                 await self.runtime.wait_cancelled_operation(claim.task_id)
                 if kind == "remove":
-                    cleanup = await self.runtime.remove_owned(claim.task_id)
+                    await require_cleanup_authority()
+                    cleanup = await self.runtime.remove_owned(claim.task_id, authorize=require_cleanup_authority)
+                    await require_cleanup_authority()
                     self.registry.transition(claim.task_id, "removed")
-                    self.quota_manager.clean_task_root(claim.task_id)
+                    self.quota_manager.clean_task_root(claim.task_id, before_remove=require_deadline)
+                    await require_cleanup_authority()
                     self.registry.mark_slot_release_pending(
                         claim.task_id, claim.operation_id, cleanup,
                     )

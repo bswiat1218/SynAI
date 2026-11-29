@@ -20,6 +20,7 @@ import sys
 import sysconfig
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from .worker_protocol import VERSION, WorkerError, WorkerProfile, authority, dec
 
 
 _logger = logging.getLogger(__name__)
+WorkerCustody = tuple[str, str, int]
 
 
 def _identity(pid: int) -> dict[str, Any]:
@@ -83,7 +85,7 @@ class SnapshotWorker:
         self._entry_identity = self._file_identity(self._entry)
         self._flight = threading.Lock()
         self._closed = threading.Event()
-        self._unresolved: tuple[subprocess.Popen, int | None, int, dict[str, Any] | None] | None = None
+        self._unresolved: tuple[subprocess.Popen, int | None, int, dict[str, Any] | None, WorkerCustody | None] | None = None
         self._context_digest: str | None = None
         self.last_observation: dict[str, Any] = {}
 
@@ -254,7 +256,10 @@ class SnapshotWorker:
     def run(
         self, project_id: str, snapshot_id: str, manifest_digest: str,
         kind: str, payload: dict[str, Any], *, cancellation: threading.Event | None = None,
+        custody: WorkerCustody | None = None, custody_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        if (custody is None) != (custody_guard is None):
+            raise WorkerError("worker_custody_invalid")
         binding = authority(project_id, snapshot_id, manifest_digest)
         validate_payload(kind, payload)
         frame = encode({
@@ -271,6 +276,7 @@ class SnapshotWorker:
         parent = child = None
         identity = None
         complete = False
+        intent_recorded = False
         succeeded = False
         validated_output = None
         self.last_observation = {}
@@ -285,9 +291,15 @@ class SnapshotWorker:
                 raise WorkerError("context_provenance_mismatch")
             self._check_authority(binding)
             lease = self._lease()
+            if custody_guard is not None:
+                custody_guard()
             self._record(lease, "intent", None)
+            intent_recorded = True
             parent, child = socket.socketpair()
             parent.setblocking(False)
+            if custody_guard is not None:
+                custody_guard()
+            self._tick(deadline, cancellation)
             process = self._launch(child, lease)
             child.close()
             child = None
@@ -353,7 +365,7 @@ class SnapshotWorker:
                             process.wait(timeout=self.profile.shutdown_seconds)
                         except subprocess.TimeoutExpired as exc:
                             if lease is not None:
-                                self._unresolved = (process, pidfd, lease, identity)
+                                self._unresolved = (process, pidfd, lease, identity, custody)
                                 pidfd = lease = None
                             raise WorkerError("worker_cleanup_unresolved") from exc
                     self.last_observation.update(
@@ -361,7 +373,7 @@ class SnapshotWorker:
                         reaped=True, descendants_prevented="seccomp" if "seccomp" in self.last_observation else "trusted_bootstrap",
                     )
                 complete = True
-                if lease is not None:
+                if lease is not None and intent_recorded:
                     self._record(lease, "complete", identity)
                 if succeeded:
                     tentative_digest = None
@@ -374,7 +386,7 @@ class SnapshotWorker:
                         self._context_digest = tentative_digest
             except BaseException as exc:
                 if process is not None and process.returncode is None and lease is not None:
-                    self._unresolved = (process, pidfd, lease, identity)
+                    self._unresolved = (process, pidfd, lease, identity, custody)
                     pidfd = lease = None
                     raise WorkerError("worker_cleanup_unresolved") from exc
                 raise
@@ -401,6 +413,47 @@ class SnapshotWorker:
         if validated_output is None:
             raise WorkerError("invalid_ipc")
         return validated_output
+
+    def recover_task_custody(
+        self, task_id: str, settle: Callable[[WorkerCustody, dict[str, Any]], None],
+    ) -> None:
+        """Settle only a retained exact child after pidfd exit and direct-child reaping."""
+        if not self._flight.acquire(blocking=False):
+            raise WorkerError("worker_busy")
+        try:
+            if self._closed.is_set() or self._unresolved is None:
+                raise WorkerError("worker_custody_unavailable")
+            process, pidfd, lease, identity, custody = self._unresolved
+            if pidfd is None or identity is None or custody is None or custody[0] != task_id:
+                raise WorkerError("worker_custody_unavailable")
+            if process.poll() is None:
+                try:
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                process.wait(timeout=self.profile.shutdown_seconds)
+            except subprocess.TimeoutExpired as exc:
+                raise WorkerError("worker_cleanup_unresolved") from exc
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            if not any(events & select.POLLIN for _, events in poller.poll(0)):
+                raise WorkerError("worker_cleanup_unresolved")
+            self._record(lease, "complete", identity)
+            settle(custody, {
+                "identity": dict(identity), "returncode": process.returncode,
+                "pidfd_exit_observed": True, "reaped": True,
+            })
+            self._unresolved = None
+            try:
+                os.close(pidfd)
+            finally:
+                os.close(lease)
+            self.last_observation.update(returncode=process.returncode, reaped=True, cleanup_complete=True)
+        except OSError as exc:
+            raise WorkerError("worker_cleanup_unresolved") from exc
+        finally:
+            self._flight.release()
 
     @staticmethod
     def _validate_output(
@@ -463,7 +516,7 @@ class SnapshotWorker:
             raise WorkerError("worker_shutdown_unresolved")
         try:
             if self._unresolved is not None:
-                process, pidfd, lease, identity = self._unresolved
+                process, pidfd, lease, identity, _ = self._unresolved
                 if process.poll() is None:
                     if pidfd is not None:
                         try:
@@ -479,10 +532,12 @@ class SnapshotWorker:
                 try:
                     self._record(lease, "complete", identity)
                 finally:
-                    if pidfd is not None:
-                        os.close(pidfd)
-                    os.close(lease)
                     self._unresolved = None
+                    try:
+                        if pidfd is not None:
+                            os.close(pidfd)
+                    finally:
+                        os.close(lease)
                 self.last_observation.update(
                     returncode=process.returncode, reaped=True, cleanup_complete=True,
                 )

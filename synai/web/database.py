@@ -201,7 +201,7 @@ _RECONCILIATION_SCHEMA = (
 class MetadataDatabase:
     """Private, versioned browser-service metadata, separate from conversation history."""
 
-    SCHEMA_VERSION = 15
+    SCHEMA_VERSION = 18
 
     def __init__(self, data_root: Path) -> None:
         self.storage = ConversationStorage(data_root)
@@ -218,7 +218,7 @@ class MetadataDatabase:
                 raise ValueError("Web metadata must be a private regular file owned by this user")
         with self.connect() as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, self.SCHEMA_VERSION}:
+            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, self.SCHEMA_VERSION}:
                 raise ValueError("Unsupported web metadata schema version")
             if version == 0:
                 connection.executescript(
@@ -331,6 +331,15 @@ class MetadataDatabase:
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version == 14:
                 self._migrate_to_reconciliation_indexes_v15(connection)
+                current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if current_version == 15:
+                self._migrate_to_creation_recovery_v16(connection)
+                current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if current_version == 16:
+                self._migrate_to_creation_recovery_v17(connection)
+                current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if current_version == 17:
+                self._migrate_to_reconciliation_pending_index_v18(connection)
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version != self.SCHEMA_VERSION:
                 raise ValueError("Web metadata migration did not reach the current schema version")
@@ -871,11 +880,104 @@ class MetadataDatabase:
             connection.rollback()
             raise
 
+    @staticmethod
+    def _migrate_to_creation_recovery_v16(connection: sqlite3.Connection) -> None:
+        connection.execute("BEGIN EXCLUSIVE")
+        try:
+            if connection.execute("PRAGMA user_version").fetchone()[0] != 15:
+                connection.commit()
+                return
+            session_columns = {row["name"] for row in connection.execute("PRAGMA table_info(sessions)")}
+            if "task_creation_generation" not in session_columns:
+                connection.execute(
+                    "ALTER TABLE sessions ADD COLUMN task_creation_generation INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK(task_creation_generation >= 0)"
+                )
+            if "task_creation_pending" not in session_columns:
+                connection.execute(
+                    "ALTER TABLE sessions ADD COLUMN task_creation_pending TEXT REFERENCES production_tasks(task_id)"
+                )
+            task_columns = {row["name"] for row in connection.execute("PRAGMA table_info(production_tasks)")}
+            if "creation_generation" not in task_columns:
+                connection.execute(
+                    "ALTER TABLE production_tasks ADD COLUMN creation_generation INTEGER "
+                    "CHECK(creation_generation IS NULL OR creation_generation >= 0)"
+                )
+            if "creation_acknowledged_at" not in task_columns:
+                connection.execute("ALTER TABLE production_tasks ADD COLUMN creation_acknowledged_at INTEGER")
+            if "creation_legacy" not in task_columns:
+                connection.execute(
+                    "ALTER TABLE production_tasks ADD COLUMN creation_legacy INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK(creation_legacy IN (0, 1))"
+                )
+                connection.execute("UPDATE production_tasks SET creation_legacy = 1")
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS production_tasks_creation_generation "
+                "ON production_tasks(principal_digest, creation_generation) WHERE creation_generation IS NOT NULL"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS production_tasks_legacy_creation_pending "
+                "ON production_tasks(principal_digest, created_at, task_id) "
+                "WHERE creation_legacy = 1 AND creation_acknowledged_at IS NULL"
+            )
+            connection.execute("PRAGMA user_version = 16")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
+    @staticmethod
+    def _migrate_to_creation_recovery_v17(connection: sqlite3.Connection) -> None:
+        connection.execute("BEGIN EXCLUSIVE")
+        try:
+            if connection.execute("PRAGMA user_version").fetchone()[0] != 16:
+                connection.commit()
+                return
+            task_columns = {row["name"] for row in connection.execute("PRAGMA table_info(production_tasks)")}
+            if "creation_legacy" not in task_columns:
+                connection.execute(
+                    "ALTER TABLE production_tasks ADD COLUMN creation_legacy INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK(creation_legacy IN (0, 1))"
+                )
+            connection.execute(
+                "UPDATE production_tasks SET creation_legacy = 1 "
+                "WHERE creation_generation IS NULL AND creation_acknowledged_at IS NULL"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS production_tasks_legacy_creation_pending "
+                "ON production_tasks(principal_digest, created_at, task_id) "
+                "WHERE creation_legacy = 1 AND creation_acknowledged_at IS NULL"
+            )
+            connection.execute("PRAGMA user_version = 17")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
+    @staticmethod
+    def _migrate_to_reconciliation_pending_index_v18(connection: sqlite3.Connection) -> None:
+        connection.execute("BEGIN EXCLUSIVE")
+        try:
+            if connection.execute("PRAGMA user_version").fetchone()[0] != 17:
+                connection.commit()
+                return
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS production_reconciliation_pending "
+                "ON production_reconciliation_requests(task_id, state, lease_generation)"
+            )
+            connection.execute("PRAGMA user_version = 18")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
     @contextlib.contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
+    def connect(self, *, check_same_thread: bool = True) -> Iterator[sqlite3.Connection]:
         checked_path(self.directory)
         checked_path(self.path)
-        connection = sqlite3.connect(self.path, timeout=2.0, isolation_level=None)
+        connection = sqlite3.connect(
+            self.path, timeout=2.0, isolation_level=None, check_same_thread=check_same_thread,
+        )
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 2000")

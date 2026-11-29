@@ -299,6 +299,7 @@ class RegistryServiceRecoveryTests(unittest.IsolatedAsyncioTestCase):
         request = claim("prepare", {})
         registry = self.service.registry
         registry.authorize(request, sign_claim(request, CLAIM_PRIVATE))
+        registry.complete_operation(request.operation_id, "completed")
         registry.transition(request.task_id, "ready")
         registry.reserve_container(request.task_id, request.allocation_id)
         registry.bind_container(request.task_id, request.allocation_id, "c" * 64)
@@ -306,7 +307,13 @@ class RegistryServiceRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.service.runtime.contain_recorded = AsyncMock(return_value=ContainmentResult(
             "verified_stopped", evidence="e" * 64,
         ))
-        with patch.object(registry, "_seal", side_effect=OSError("injected seal failure")):
+        original_record = registry.record_reconciliation
+
+        def fail_evidence(*args):
+            with patch.object(registry, "_seal", side_effect=OSError("injected seal failure")):
+                return original_record(*args)
+
+        with patch.object(registry, "record_reconciliation", side_effect=fail_evidence):
             outcome = await self.service._contain_and_persist(request.task_id, durable_quarantine=True)
         self.assertFalse(outcome.verified)
         self.assertFalse(self.service.readiness.execution_available)

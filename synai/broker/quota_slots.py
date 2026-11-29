@@ -698,7 +698,10 @@ class QuotaSlotManager:
     def create_task_root(self, task_id: str) -> Directory:
         return self.open_task_root(task_id, create=True)
 
-    def clean_task_root(self, task_id: str, *, allow_quarantined: bool = False) -> None:
+    def clean_task_root(
+        self, task_id: str, *, allow_quarantined: bool = False,
+        before_remove: Callable[[], None] | None = None,
+    ) -> None:
         self._require_file_authority()
         assignment = self.registry.task_slot(task_id, allow_quarantined=allow_quarantined)
         try:
@@ -720,12 +723,12 @@ class QuotaSlotManager:
                         identity = mount_identity(root.fd)
                         if self._task_identities.setdefault(key, identity) != identity:
                             raise BrokerError("filesystem_identity_changed", "Cleanup task root was substituted.", 409)
-                    remove_tree(root)
+                    remove_tree(root, before_remove=before_remove)
         except (BrokerError, OSError, ValueError):
             self.registry.quarantine_slot(task_id)
             raise
 
-    def remove_empty_task_root(self, task_id: str) -> None:
+    def remove_empty_task_root(self, task_id: str, *, before_remove: Callable[[], None] | None = None) -> None:
         self._require_file_authority()
         assignment = self.registry.task_slot(task_id, allow_quarantined=True)
         with self.open_storage_role(f"task-{assignment['slot_id']}") as slot:
@@ -750,35 +753,15 @@ class QuotaSlotManager:
                 task.revalidate()
                 if self.registry.task_slot(task_id, allow_quarantined=True)["allocation_id"] != assignment["allocation_id"]:
                     raise BrokerError("workspace_slot_mismatch", "Task assignment changed during cleanup.", 409)
+                if before_remove is not None:
+                    before_remove()
                 os.rmdir(task_id, dir_fd=slot.fd)
                 os.fsync(slot.fd)
 
     def recover_pending_releases(self) -> None:
         self._require_file_authority()
         for slot_record in self.registry.pending_slot_releases():
-            task_id = slot_record["task_id"]
-            try:
-                if slot_record["task_state"] != "removed" or not slot_record["release_evidence"]:
-                    raise BrokerError("slot_release_refused", "Pending slot release has incomplete durable evidence.", 409)
-                container = self.registry.container_record(task_id)
-                if container is not None and (
-                    container["lifecycle_state"] != "removed"
-                    or not str(container["reconciliation_evidence"] or "").startswith("verified_absent:")
-                ):
-                    raise BrokerError(
-                        "slot_release_refused",
-                        "Container removal has not been independently reconciled.",
-                        409,
-                    )
-                if self.registry.task_has_unresolved_operations(task_id):
-                    raise BrokerError("slot_release_refused", "Task has uncertain operation provenance.", 409)
-                self.remove_empty_task_root(task_id)
-                self.registry.release_slot(
-                    task_id,
-                    str(slot_record["release_evidence"]),
-                )
-            except (BrokerError, OSError):
-                self.registry.quarantine_slot(task_id)
+            self.registry.quarantine_slot(slot_record["task_id"])
         self.verify_startup()
 
     def _require_file_authority(self) -> None:

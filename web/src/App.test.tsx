@@ -8,6 +8,14 @@ import { Button } from "./components/ui/button";
 import { MessageContent } from "./components/MessageContent";
 
 const sessionBinding = "1".repeat(64);
+const approvedTaskAuthority = {
+  image_profile_id: "python-dev",
+  plan: { goal: "Fix calculation" },
+  approval: {
+    approval_id: "e".repeat(32), decision: "approved", plan_digest: "d".repeat(64),
+    authority_digest: "f".repeat(64), image_profile_id: "python-dev", expires_at: 4_000_000_000, scope: {},
+  },
+};
 
 function jsonResponse(body: unknown, status = 200) {
   if (body && typeof body === "object" && !("session_binding" in body)
@@ -20,7 +28,14 @@ function jsonResponse(body: unknown, status = 200) {
   });
 }
 
-function renderRoute(path: string) {
+function renderRoute(path: string, defaultRecovery = true) {
+  if (defaultRecovery) {
+    const fetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith("/api/v1/production-task-creation")
+        ? Promise.resolve(jsonResponse({ generation: 0, pending: null }))
+        : fetch(input, init));
+  }
   return render(
     <AuthProvider>
       <MemoryRouter initialEntries={[path]}>
@@ -88,9 +103,7 @@ describe("SynAI web foundation", () => {
     renderRoute(`/projects/${project}/agent-tasks`);
     expect(await screen.findByText(/Production Broker qualification/)).toBeInTheDocument();
     expect(await screen.findByText("Uncertain — operator intervention required")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Inspect operator reconciliation" })).toHaveAttribute(
-      "href", `/api/v1/operator/production-tasks/${task}/reconciliation`,
-    );
+    expect(screen.getByText("Select this task to inspect operator reconciliation.")).toBeInTheDocument();
     await userEvent.selectOptions(await screen.findByLabelText("Immutable snapshot"), snapshot);
     await userEvent.type(screen.getByLabelText("Goal"), "Fix the calculation");
     expect(screen.getByRole("button", { name: /Create task/ })).toBeDisabled();
@@ -105,6 +118,7 @@ describe("SynAI web foundation", () => {
     const digest = "d".repeat(64);
     let state = "awaiting_approval";
     let version = 1;
+    let executionReserved = false;
     vi.spyOn(window, "confirm").mockReturnValue(true);
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -127,10 +141,19 @@ describe("SynAI web foundation", () => {
         version += 1;
         return jsonResponse({ task_id: task, state, state_version: version, decision: "approved" });
       }
+      if (url.endsWith("/execute/reserve") && init?.method === "POST") {
+        executionReserved = true;
+        version += 1;
+        return jsonResponse({ task_id: task, state, state_version: version, new_request: true });
+      }
       if (url.endsWith("/execute") && init?.method === "POST") {
         state = "uncertain";
         version += 1;
         return jsonResponse({ task_id: task, state, state_version: version, new_request: true });
+      }
+      if (url.endsWith(`/api/v1/operator/production-tasks/${task}/reconciliation?project_id=${project}`)) {
+        expect(new Headers(init?.headers).get("X-SynAI-Session-Binding")).toBe(sessionBinding);
+        return jsonResponse({ task_id: task, remaining_uncertainty: ["worker_cleanup_unresolved"] });
       }
       if (url.includes("/events?")) return jsonResponse({
         task_id: task, project_id: project, state_version: version, has_more: false,
@@ -139,6 +162,8 @@ describe("SynAI web foundation", () => {
       if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
         task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: version,
         target_id: "target", image_digest: "image", image_profile_id: "python-dev", resource_profile: "small", failure_code: null,
+        preparation_requested: true, execution_reserved: executionReserved, execution_requested: state === "uncertain",
+        execution_reservation_invalid: false,
         plan: { goal: "Fix calculation", steps: [{ paths: ["app/calc.py"] }] },
         approval: { approval_id: "approval", decision: state === "awaiting_approval" ? "pending" : "approved",
           plan_digest: digest, authority_digest: "authority", image_profile_id: "python-dev",
@@ -160,7 +185,350 @@ describe("SynAI web foundation", () => {
     expect(screen.getByText(/worker-custody proof must resolve ownership/)).toBeInTheDocument();
     expect(screen.getByText("No completed result is available.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Execute approved task" })).toBeDisabled();
-    expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes("production-tasks") && options?.method === "POST")).toHaveLength(2);
+    await userEvent.click(screen.getByRole("button", { name: "Inspect operator reconciliation" }));
+    expect(await screen.findByText(/worker_cleanup_unresolved/, { selector: "pre" })).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes("production-tasks") && options?.method === "POST")).toHaveLength(3);
+  });
+
+  it("does not retry an ambiguous execution during polling or reload", async () => {
+    const project = "a".repeat(32), task = "b".repeat(32), snapshot = "c".repeat(32);
+    let state = "approved", version = 1, executions = 0, executionReserved = false, executionRequested = false;
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 10_000 ? 50 : timeout, ...args));
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+        admission_available: true, execution_available: true, targets: [],
+      });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [{
+        task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: version, failure_code: null,
+      }] });
+      if (url.endsWith("/execute/reserve") && init?.method === "POST") {
+        executionReserved = true; version += 1;
+        return jsonResponse({ task_id: task, state, state_version: version, new_request: true });
+      }
+      if (url.endsWith("/execute") && init?.method === "POST") {
+        executions += 1;
+        executionRequested = true; version += 1;
+        throw new Error("Execution response lost");
+      }
+      if (url.includes("/events?")) return jsonResponse({
+        task_id: task, project_id: project, state_version: version, has_more: false,
+        events: Array.from({ length: version }, (_, i) => ({ state_version: i + 1, to_state: state })),
+      });
+      if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
+        task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: version,
+        target_id: "target", failure_code: null, preparation_requested: false,
+        execution_reserved: executionReserved, execution_requested: executionRequested, execution_reservation_invalid: false,
+        ...approvedTaskAuthority, route_models: {}, progress: {}, result: null,
+      });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    const first = renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    const execute = await screen.findByRole("button", { name: "Execute approved task" });
+    await waitFor(() => expect(execute).toBeEnabled());
+    await userEvent.click(execute);
+    expect(await screen.findByText(/Execution response lost/)).toBeInTheDocument();
+    await waitFor(() => expect(execute).toBeDisabled());
+    first.unmount();
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    expect(await screen.findByRole("button", { name: "Execute approved task" })).toBeDisabled();
+    expect(await screen.findByText(/Execution was already requested/)).toBeInTheDocument();
+    expect(executions).toBe(1);
+  });
+
+  it.each(["reservation", "dispatch"])("keeps execution fenced after reload with a delayed %s response", async (delay) => {
+    const project = "a".repeat(32), task = "b".repeat(32), snapshot = "c".repeat(32);
+    let version = 1, reserved = false, requested = false, executions = 0, reservationKey = "";
+    const pending: { release?: () => void } = {};
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 10_000 ? 50 : timeout, ...args));
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [{
+        task_id: task, project_id: project, snapshot_id: snapshot, state: "approved", state_version: version, failure_code: null,
+      }] });
+      if (url.endsWith("/execute/reserve") && init?.method === "POST") {
+        reserved = true; version += 1;
+        const body = JSON.parse(String(init.body));
+        expect(body.expected_state_version).toBe(1);
+        reservationKey = body.idempotency_key;
+        const response = { task_id: task, state: "approved", state_version: version, new_request: true };
+        if (delay === "reservation") return new Promise<Response>((resolve) => {
+          pending.release = () => resolve(jsonResponse(response));
+        });
+        return jsonResponse(response);
+      }
+      if (url.endsWith("/execute") && init?.method === "POST") {
+        executions += 1;
+        expect(JSON.parse(String(init.body)).idempotency_key).toBe(reservationKey);
+        return new Promise<Response>((resolve) => {
+          pending.release = () => {
+            requested = true; version += 1;
+            resolve(jsonResponse({ task_id: task, state: "approved", state_version: version, new_request: true }));
+          };
+        });
+      }
+      if (url.includes("/events?")) return jsonResponse({
+        task_id: task, project_id: project, state_version: version, has_more: false,
+        events: Array.from({ length: version }, (_, i) => ({ state_version: i + 1, to_state: "approved" })),
+      });
+      if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
+        task_id: task, project_id: project, snapshot_id: snapshot, state: "approved", state_version: version,
+        target_id: "target", failure_code: null, preparation_requested: false,
+        execution_reserved: reserved, execution_requested: requested, execution_reservation_invalid: false,
+        ...approvedTaskAuthority, route_models: {}, progress: {}, result: null,
+      });
+      throw new Error(`Unexpected request: ${url} ${init?.method ?? "GET"}`);
+    }));
+    const first = renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Execute approved task" }));
+    await waitFor(() => expect(pending.release).toBeDefined());
+    first.unmount();
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    expect(await screen.findByText(/execution request may still be in flight/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Execute approved task" })).toBeDisabled();
+    pending.release?.();
+    if (delay === "dispatch") expect(await screen.findByText(/Execution was already requested/)).toBeInTheDocument();
+    else await act(async () => { await Promise.resolve(); });
+    expect(executions).toBe(delay === "dispatch" ? 1 : 0);
+  });
+
+  it.each(["old", "new"])("arbitrates a delayed reservation across reload when the %s request wins", async (winner) => {
+    const project = "a".repeat(32), task = "b".repeat(32), snapshot = "c".repeat(32);
+    let version = 1, reservedKey = "", requested = false, executions = 0, reservations = 0;
+    const pending: { commit?: () => void } = {};
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 10_000 ? 50 : timeout, ...args));
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [{
+        task_id: task, project_id: project, snapshot_id: snapshot, state: "approved", state_version: version, failure_code: null,
+      }] });
+      if (url.endsWith("/execute/reserve") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        expect(body.expected_state_version).toBe(1);
+        const key: string = body.idempotency_key;
+        const commit = () => {
+          if (reservedKey) return jsonResponse({ error: { code: "idempotency_conflict", message: "Already reserved" } }, 409);
+          reservedKey = key; version += 1;
+          return jsonResponse({ task_id: task, state: "approved", state_version: version, new_request: true });
+        };
+        reservations += 1;
+        if (reservations === 1) return new Promise<Response>((resolve) => {
+          pending.commit = () => resolve(commit());
+        });
+        return commit();
+      }
+      if (url.endsWith("/execute") && init?.method === "POST") {
+        expect(JSON.parse(String(init.body)).idempotency_key).toBe(reservedKey);
+        executions += 1; requested = true; version += 1;
+        return jsonResponse({ task_id: task, state: "approved", state_version: version, new_request: true });
+      }
+      if (url.includes("/events?")) return jsonResponse({
+        task_id: task, project_id: project, state_version: version, has_more: false,
+        events: Array.from({ length: version }, (_, i) => ({ state_version: i + 1, to_state: "approved" })),
+      });
+      if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
+        task_id: task, project_id: project, snapshot_id: snapshot, state: "approved", state_version: version,
+        target_id: "target", failure_code: null, preparation_requested: false,
+        execution_reserved: !!reservedKey, execution_requested: requested, execution_reservation_invalid: false,
+        ...approvedTaskAuthority, route_models: {}, progress: {}, result: null,
+      });
+      throw new Error(`Unexpected request: ${url} ${init?.method ?? "GET"}`);
+    }));
+    const first = renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Execute approved task" }));
+    await waitFor(() => expect(pending.commit).toBeDefined());
+    first.unmount();
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    const execute = await screen.findByRole("button", { name: "Execute approved task" });
+    await waitFor(() => expect(execute).toBeEnabled());
+    if (winner === "old") {
+      pending.commit?.();
+      expect(await screen.findByText(/execution request may still be in flight/i)).toBeInTheDocument();
+      expect(execute).toBeDisabled();
+    } else {
+      await userEvent.click(execute);
+      await waitFor(() => expect(executions).toBe(1));
+      pending.commit?.();
+      expect(await screen.findByText(/Execution was already requested/)).toBeInTheDocument();
+    }
+    await act(async () => { await Promise.resolve(); });
+    expect(executions).toBe(winner === "new" ? 1 : 0);
+  });
+
+  it.each(["legacy", "stale", "conflict"])("disables execution for a %s request without retrying", async (scenario) => {
+    const project = "a".repeat(32), task = "b".repeat(32), snapshot = "c".repeat(32);
+    let version = 1, reserved = false, attempts = 0;
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [{
+        task_id: task, project_id: project, snapshot_id: snapshot, state: "approved", state_version: version, failure_code: null,
+      }] });
+      if (url.endsWith("/execute/reserve") && init?.method === "POST") {
+        attempts += 1; reserved = true; version += 1;
+        return jsonResponse({ error: { code: "idempotency_conflict", message: "Already reserved" } }, 409);
+      }
+      if (url.includes("/events?")) return jsonResponse({
+        task_id: task, project_id: project, state_version: version, has_more: false,
+        events: Array.from({ length: version }, (_, i) => ({ state_version: i + 1, to_state: "approved" })),
+      });
+      if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
+        task_id: task, project_id: project, snapshot_id: snapshot, state: "approved", state_version: version,
+        target_id: "target", failure_code: null, preparation_requested: false,
+        execution_reserved: reserved || scenario === "stale", execution_requested: scenario !== "conflict",
+        execution_reservation_invalid: scenario !== "conflict",
+        ...approvedTaskAuthority, route_models: {}, progress: {}, result: null,
+      });
+      throw new Error(`Unexpected request: ${url} ${init?.method ?? "GET"}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    const execute = await screen.findByRole("button", { name: "Execute approved task" });
+    if (scenario === "legacy") {
+      expect(await screen.findByText(/predates execution reservations/)).toBeInTheDocument();
+      expect(attempts).toBe(0);
+    } else if (scenario === "stale") {
+      expect(await screen.findByText(/recorded request no longer matches the current approval/)).toBeInTheDocument();
+      expect(attempts).toBe(0);
+    } else {
+      await waitFor(() => expect(execute).toBeEnabled());
+      await userEvent.click(execute);
+      expect(await screen.findByText(/could not be safely reserved/)).toBeInTheDocument();
+      expect(attempts).toBe(1);
+    }
+    expect(execute).toBeDisabled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Cancel task" })).toBeEnabled());
+  });
+
+  it("keeps queued preparation disabled and rejects malformed durable command flags", async () => {
+    const project = "a".repeat(32), task = "b".repeat(32), snapshot = "c".repeat(32);
+    let malformed = false;
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 10_000 ? 50 : timeout, ...args));
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [{
+        task_id: task, project_id: project, snapshot_id: snapshot, state: "created", state_version: 1, failure_code: null,
+      }] });
+      if (url.includes("/events?")) return jsonResponse({
+        task_id: task, project_id: project, state_version: 1, has_more: false,
+        events: [{ state_version: 1, to_state: "created" }],
+      });
+      if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
+        task_id: task, project_id: project, snapshot_id: snapshot, state: "created", state_version: 1,
+        target_id: "target", failure_code: null, preparation_requested: malformed ? null : true,
+        execution_reserved: false, execution_requested: false, execution_reservation_invalid: false,
+        plan: null, approval: null, route_models: {}, progress: {}, result: null,
+      });
+      throw new Error(`Unexpected request: ${url} ${init?.method ?? "GET"}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    expect(await screen.findByText(/Preparation was already requested/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Prepare plan" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Cancel task" })).toBeEnabled();
+    malformed = true;
+    expect(await screen.findByText(/Task command status is unavailable/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Prepare plan" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Cancel task" })).toBeDisabled();
+    expect(fetchMock.mock.calls.filter(([url, options]) =>
+      String(url).includes(`/production-tasks/${task}/`) && options?.method === "POST")).toHaveLength(0);
+  });
+
+  it("times out an ambiguous execution without replay and still permits cancellation", async () => {
+    const project = "a".repeat(32), task = "b".repeat(32), snapshot = "c".repeat(32);
+    let state = "approved", version = 1, executions = 0, executionReserved = false;
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 8000 ? 50 : timeout, ...args));
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [{
+        task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: version, failure_code: null,
+      }] });
+      if (url.endsWith("/execute/reserve") && init?.method === "POST") {
+        executionReserved = true; version += 1;
+        return jsonResponse({ task_id: task, state, state_version: version, new_request: true });
+      }
+      if (url.endsWith("/execute") && init?.method === "POST") {
+        executions += 1;
+        return new Promise<Response>(() => {});
+      }
+      if (url.endsWith("/cancel") && init?.method === "POST") {
+        state = "cancelled"; version += 1;
+        return jsonResponse({ task_id: task, state, state_version: version, new_request: true });
+      }
+      if (url.includes("/events?")) return jsonResponse({
+        task_id: task, project_id: project, state_version: version, has_more: false,
+        events: Array.from({ length: version }, (_, i) => ({ state_version: i + 1, to_state: state })),
+      });
+      if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
+        task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: version,
+        target_id: "target", failure_code: null, preparation_requested: false,
+        execution_reserved: executionReserved, execution_requested: false, execution_reservation_invalid: false,
+        ...approvedTaskAuthority, route_models: {}, progress: {}, result: null,
+      });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    const execute = await screen.findByRole("button", { name: "Execute approved task" });
+    await waitFor(() => expect(execute).toBeEnabled());
+    await userEvent.click(execute);
+    expect(await screen.findByText(/outcome.*unknown.*timed out/i)).toBeInTheDocument();
+    expect(execute).toBeDisabled();
+    const cancel = screen.getByRole("button", { name: "Cancel task" });
+    await waitFor(() => expect(cancel).toBeEnabled());
+    await userEvent.click(cancel);
+    expect(await screen.findByText("cancelled", { selector: ".status-message strong" })).toBeInTheDocument();
+    expect(executions).toBe(1);
   });
 
   it.each(["valid", "foreign", "stale"])("paginates bounded event history and handles a %s page", async (page) => {
@@ -196,7 +564,9 @@ describe("SynAI web foundation", () => {
       }
       if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
         task_id: task, project_id: project, snapshot_id: snapshot, state: "executing", state_version: 201,
-        target_id: "target", failure_code: null, plan: null, approval: null, route_models: {}, progress: {}, result: null,
+        target_id: "target", failure_code: null, preparation_requested: true, execution_reserved: true, execution_requested: true,
+        execution_reservation_invalid: false,
+        plan: null, approval: null, route_models: {}, progress: {}, result: null,
       });
       throw new Error(`Unexpected request: ${url} ${init?.method ?? "GET"}`);
     });
@@ -254,7 +624,9 @@ describe("SynAI web foundation", () => {
       });
       if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
         task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: 1,
-        target_id: "target", failure_code: failure, plan: null, approval: null, route_models: {},
+        target_id: "target", failure_code: failure, preparation_requested: true, execution_reserved: true, execution_requested: true,
+        execution_reservation_invalid: false,
+        plan: null, approval: null, route_models: {},
         progress: { completed_steps: ["step-1"], repair_attempts: 1,
           verification_history: [{ outcome: "code_failure" }], review: { outcome: "passed_with_warnings" } },
         result: state === "completed" ? { diff: "+fixed", diff_incomplete: false, diff_truncated: false } : null,
@@ -311,7 +683,8 @@ describe("SynAI web foundation", () => {
       });
       if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
         task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: version,
-        target_id: "target", image_profile_id: profile, failure_code: null,
+        target_id: "target", image_profile_id: profile, failure_code: null, preparation_requested: true, execution_reserved: false, execution_requested: false,
+        execution_reservation_invalid: false,
         plan: { goal: "Fix" }, approval: { approval_id: "approval", decision: "pending", plan_digest: "digest",
           image_profile_id: "python-dev", expires_at: 4_000_000_000, scope: {} },
         route_models: {}, progress: {}, result: null,
@@ -390,7 +763,8 @@ describe("SynAI web foundation", () => {
       state_version: version, failure_code: null, created_at: 1, updated_at: 1,
     });
     const detail = (version: number) => ({
-      ...summary(version), target_id: "target", plan: null, approval: null,
+      ...summary(version), target_id: "target", ...approvedTaskAuthority,
+      preparation_requested: false, execution_reserved: false, execution_requested: false, execution_reservation_invalid: false,
       route_models: {}, progress: {}, result: first === "list-completed" && version === 1
         ? { diff: "+old", diff_incomplete: false, diff_truncated: false } : null,
     });
@@ -584,7 +958,9 @@ describe("SynAI web foundation", () => {
         pending.detail = () => resolve(trigger === "detail-404"
           ? jsonResponse({ error: { code: "task_not_found", message: "Not found", request_id: "a".repeat(32) } }, 404)
           : jsonResponse({ task_id: task, project_id: project, state_version: 1, snapshot_id: "c".repeat(32),
-            state: "completed", progress: {}, result: { diff: "+stale-session" } }));
+            state: "completed", preparation_requested: true, execution_reserved: true, execution_requested: true,
+            execution_reservation_invalid: false,
+            progress: {}, result: { diff: "+stale-session" } }));
       });
       throw new Error(`Unexpected request: ${url}`);
     }));
@@ -768,219 +1144,385 @@ describe("SynAI web foundation", () => {
     expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
   });
 
-  it.each(["success", "refused", "ambiguous", "ambiguous-403", "storage-failure", "storage-removed", "storage-denied", "restore-denied", "storage-mismatch", "malformed-success"])("handles %s creation after switching projects", async (outcome) => {
-    const first = "a".repeat(32);
-    const second = "d".repeat(32);
-    const snapshot = "c".repeat(32);
-    const task = "b".repeat(32);
-    const target = "e".repeat(32);
-    const pending: { release?: () => void } = {};
-    let creates = 0;
+  it("recovers an ambiguous creation after reload without browser storage", async () => {
+    const project = "a".repeat(32), snapshot = "c".repeat(32), task = "b".repeat(32), target = "e".repeat(32);
+    let generation = 0;
+    let pending: { task_id: string; project_id: string; snapshot_id: string; target_id: string; goal: string; idempotency_key: string } | null = null;
     const bodies: string[] = [];
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Storage denied", "SecurityError"); });
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new DOMException("Storage denied", "SecurityError"); });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
       if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
-      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: first, name: "First" }, { id: second, name: "Second" }] });
+      if (url.endsWith("/api/v1/production-task-creation")) {
+        expect(new Headers(init?.headers).get("X-SynAI-Session-Binding")).toBe(sessionBinding);
+        return jsonResponse({ generation, pending });
+      }
+      if (url.endsWith("/api/v1/production-task-creation/acknowledge")) {
+        expect(JSON.parse(String(init?.body))).toEqual({ task_id: task, generation });
+        pending = null; generation += 1;
+        return jsonResponse({ generation });
+      }
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
       if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
         admission_available: true, execution_available: true,
         targets: [{ target_id: target, image_digest: "f".repeat(64), image_profile_id: "test", resource_profile: "small" }],
       });
-      if (url.endsWith(`/logical-projects/${first}/snapshots`)) return jsonResponse({ snapshots: [{ snapshot_id: snapshot, state: "available", created_at: 1 }] });
-      if (url.endsWith(`/logical-projects/${second}/snapshots`)) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [{ snapshot_id: snapshot, state: "available", created_at: 1 }] });
       if (url.endsWith("/production-tasks") && init?.method === "POST") {
-        creates += 1;
         bodies.push(String(init.body));
-        if (outcome === "storage-removed" && creates === 2) {
-          expect(sessionStorage.getItem("synai:pending-task-creation:v1")).toContain(JSON.parse(bodies[0]).idempotency_key);
-        }
-        if (creates === 1) return new Promise<Response>((resolve, reject) => {
-          pending.release = () => outcome === "success"
-            ? resolve(jsonResponse({ task_id: task, project_id: first, snapshot_id: snapshot, state: "created", state_version: 1, failure_code: null, created_at: 1, updated_at: 1 }))
-            : outcome === "malformed-success"
-              ? resolve(jsonResponse({ project_id: first, snapshot_id: snapshot }))
-            : outcome === "refused"
-              ? resolve(jsonResponse({ error: { code: "csrf_rejected", message: "Request could not be verified.", request_id: "a".repeat(32) } }, 403))
-            : reject(new Error("Connection lost"));
+        const request = JSON.parse(String(init.body));
+        expect(request.creation_generation).toBe(generation);
+        pending = { task_id: task, project_id: project, snapshot_id: snapshot, target_id: target, goal: request.goal, idempotency_key: request.idempotency_key };
+        throw new Error("Connection lost after commit");
+      }
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    const first = renderRoute(`/projects/${project}/agent-tasks`, false);
+    await waitFor(() => expect(screen.getByLabelText("Immutable snapshot")).toHaveTextContent(snapshot.slice(0, 12)));
+    await userEvent.selectOptions(screen.getByLabelText("Immutable snapshot"), snapshot);
+    await userEvent.type(screen.getByLabelText("Goal"), "Fix the calculation");
+    const create = screen.getByRole("button", { name: "Create supervised task" });
+    await waitFor(() => expect(create).toBeEnabled());
+    await userEvent.click(create);
+    expect(await screen.findByText(/awaiting acknowledgment/)).toBeInTheDocument();
+    expect(create).toBeDisabled();
+    first.unmount();
+    renderRoute(`/projects/${project}/agent-tasks`, false);
+    expect(await screen.findByText(/Fix the calculation/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create supervised task" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Acknowledge creation" }));
+    await waitFor(() => expect(screen.queryByText(/awaiting acknowledgment/)).not.toBeInTheDocument());
+    expect(bodies).toHaveLength(1);
+    expect(generation).toBe(1);
+  });
+
+  it("times out creation without replay and preserves the exact explicit retry", async () => {
+    const project = "a".repeat(32), snapshot = "c".repeat(32), target = "e".repeat(32);
+    const bodies: string[] = [];
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 8000 ? 50 : timeout, ...args));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/production-task-creation")) return jsonResponse({ generation: 0, pending: null });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+        admission_available: true, execution_available: true,
+        targets: [{ target_id: target, image_digest: "f".repeat(64), image_profile_id: "test", resource_profile: "small" }],
+      });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [{ snapshot_id: snapshot, state: "available", created_at: 1 }] });
+      if (url.endsWith("/production-tasks") && init?.method === "POST") {
+        bodies.push(String(init.body));
+        return new Promise<Response>(() => {});
+      }
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`, false);
+    await waitFor(() => expect(screen.getByLabelText("Immutable snapshot")).toHaveTextContent(snapshot.slice(0, 12)));
+    await userEvent.selectOptions(screen.getByLabelText("Immutable snapshot"), snapshot);
+    await userEvent.type(screen.getByLabelText("Goal"), "Fix the calculation");
+    const create = screen.getByRole("button", { name: "Create supervised task" });
+    await waitFor(() => expect(create).toBeEnabled());
+    await userEvent.click(create);
+    expect(await screen.findByText(/Creation outcome.*unknown.*timed out/)).toBeInTheDocument();
+    expect(bodies).toHaveLength(1);
+    const retry = screen.getByRole("button", { name: "Retry original creation" });
+    await waitFor(() => expect(retry).toBeEnabled());
+    await userEvent.click(retry);
+    await waitFor(() => expect(bodies).toHaveLength(2));
+    expect(bodies[1]).toBe(bodies[0]);
+  });
+
+  it("times out creation acknowledgment as unknown without automatic replay", async () => {
+    const project = "a".repeat(32);
+    let acknowledgments = 0;
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 8000 ? 50 : timeout, ...args));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/production-task-creation")) return jsonResponse({ generation: 0, pending: {
+        task_id: "b".repeat(32), project_id: project, snapshot_id: "c".repeat(32),
+        target_id: "e".repeat(32), goal: "Fix the calculation", idempotency_key: "pending-task-key",
+      } });
+      if (url.endsWith("/api/v1/production-task-creation/acknowledge") && init?.method === "POST") {
+        acknowledgments += 1;
+        return new Promise<Response>(() => {});
+      }
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`, false);
+    await userEvent.click(await screen.findByRole("button", { name: "Acknowledge creation" }));
+    expect(await screen.findByText(/Acknowledgment outcome is unknown.*timed out/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Acknowledge creation" })).toBeEnabled());
+    expect(acknowledgments).toBe(1);
+  });
+
+  it("recovers an exhausted-generation backlog without allowing new creation", async () => {
+    const project = "a".repeat(32), snapshot = "c".repeat(32), target = "e".repeat(32);
+    const records = ["first", "second"].map((label, index) => ({
+      task_id: (index ? "d" : "b").repeat(32), project_id: project, snapshot_id: snapshot, target_id: target,
+      goal: `${label} legacy task`, idempotency_key: `${label}-legacy-key`,
+    }));
+    let index = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/production-task-creation")) return jsonResponse({
+        generation: Number.MAX_SAFE_INTEGER, pending: records[index] ?? null,
+      });
+      if (url.endsWith("/api/v1/production-task-creation/acknowledge") && init?.method === "POST") {
+        expect(JSON.parse(String(init.body))).toEqual({ task_id: records[index].task_id, generation: Number.MAX_SAFE_INTEGER });
+        index += 1;
+        return jsonResponse({ acknowledged: true, generation: Number.MAX_SAFE_INTEGER });
+      }
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`, false);
+    expect(await screen.findByText(/first legacy task/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Acknowledge creation" }));
+    expect(await screen.findByText(/second legacy task/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Acknowledge creation" }));
+    expect(await screen.findByText(/Task creation capacity is exhausted/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create supervised task" })).toBeDisabled();
+  });
+
+  it("explains cross-tab CSRF rejection without replaying creation", async () => {
+    const project = "a".repeat(32), snapshot = "c".repeat(32), target = "e".repeat(32);
+    let attempts = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/production-task-creation")) return jsonResponse({ generation: 0, pending: null });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+        admission_available: true, execution_available: true,
+        targets: [{ target_id: target, image_digest: "f".repeat(64), image_profile_id: "test", resource_profile: "small" }],
+      });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [{ snapshot_id: snapshot, state: "available", created_at: 1 }] });
+      if (url.endsWith("/production-tasks") && init?.method === "POST") {
+        attempts += 1;
+        return jsonResponse({ error: {
+          code: "csrf_rejected", message: "Request could not be verified.", request_id: "a".repeat(32),
+        } }, 403);
+      }
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`, false);
+    await waitFor(() => expect(screen.getByLabelText("Immutable snapshot")).toHaveTextContent(snapshot.slice(0, 12)));
+    await userEvent.selectOptions(screen.getByLabelText("Immutable snapshot"), snapshot);
+    await userEvent.type(screen.getByLabelText("Goal"), "Fix the calculation");
+    const create = screen.getByRole("button", { name: "Create supervised task" });
+    await waitFor(() => expect(create).toBeEnabled());
+    await userEvent.click(create);
+    expect(await screen.findByText(/Browser verification changed or expired.*Reload this tab/)).toBeInTheDocument();
+    expect(attempts).toBe(1);
+  });
+
+  it("disables creation when server recovery is invalid or unavailable", async () => {
+    const project = "a".repeat(32);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/production-task-creation")) return jsonResponse({ generation: -1, pending: null });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`, false);
+    expect(await screen.findByText(/Task creation is disabled.*invalid/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Create (supervised task|task — execution unavailable)/ })).toBeDisabled();
+  });
+
+  it.each([
+    ["supplementary characters", "\u{1f600}".repeat(8193)],
+    ["Python-valid whitespace semantics", "\ufeff"],
+  ])("recovers a server-valid goal with %s", async (_label, goal) => {
+    const project = "a".repeat(32);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/production-task-creation")) return jsonResponse({ generation: 0, pending: {
+        task_id: "b".repeat(32), project_id: project, snapshot_id: "c".repeat(32),
+        target_id: "e".repeat(32), goal, idempotency_key: "unicode-goal-key",
+      } });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`, false);
+    expect(await screen.findByText(/awaiting acknowledgment/)).toBeInTheDocument();
+    expect(screen.queryByText(/Task creation is disabled/)).not.toBeInTheDocument();
+  });
+
+  it("does not select a delayed creation under a different project", async () => {
+    const project = "a".repeat(32), other = "d".repeat(32), snapshot = "c".repeat(32);
+    const task = "b".repeat(32), target = "e".repeat(32);
+    const delayed: { release?: () => void } = {};
+    let pending: object | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/production-task-creation")) return jsonResponse({ generation: 0, pending });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "First" }, { id: other, name: "Second" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+        admission_available: true, execution_available: true,
+        targets: [{ target_id: target, image_digest: "f".repeat(64), image_profile_id: "test", resource_profile: "small" }],
+      });
+      if (url.endsWith(`/logical-projects/${project}/snapshots`)) return jsonResponse({ snapshots: [{ snapshot_id: snapshot, state: "available", created_at: 1 }] });
+      if (url.endsWith(`/logical-projects/${other}/snapshots`)) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks") && init?.method === "POST") {
+        const request = JSON.parse(String(init.body));
+        pending = { task_id: task, project_id: project, snapshot_id: snapshot, target_id: target,
+          goal: request.goal, idempotency_key: request.idempotency_key };
+        return new Promise<Response>((resolve) => {
+          delayed.release = () => resolve(jsonResponse({ task_id: task, project_id: project, snapshot_id: snapshot,
+            state: "created", state_version: 1, failure_code: null, created_at: 1, updated_at: 1 }));
         });
-        if (outcome === "ambiguous-403" && creates === 2) return jsonResponse({
-          error: { code: "csrf_rejected", message: "Request could not be verified.", request_id: "a".repeat(32) },
-        }, 403);
-        return jsonResponse({ task_id: task, project_id: first, snapshot_id: snapshot, state: "created", state_version: 1, failure_code: null, created_at: 1, updated_at: 1 });
       }
       if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
       throw new Error(`Unexpected request: ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
-    renderRoute(`/projects/${first}/agent-tasks`);
-    await waitFor(() => expect(screen.getByLabelText("Immutable snapshot")).toHaveTextContent(snapshot.slice(0, 12)));
-    await userEvent.selectOptions(await screen.findByLabelText("Immutable snapshot"), snapshot);
-    await userEvent.type(screen.getByLabelText("Goal"), "Fix the calculation");
-    if (outcome === "storage-failure") {
-      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Storage denied", "SecurityError"); });
-    }
-    await userEvent.click(screen.getByRole("button", { name: "Create supervised task" }));
-    if (outcome === "storage-failure") {
-      expect(await screen.findByText(/Task creation was not sent because recovery state could not be saved or verified/)).toBeInTheDocument();
-      expect(bodies).toHaveLength(0);
-      return;
-    }
-    await waitFor(() => expect(pending.release).toBeDefined());
-    await userEvent.selectOptions(screen.getByLabelText("Project"), second);
-    await act(async () => { pending.release?.(); await Promise.resolve(); });
-    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
-    if (outcome === "refused") {
-      expect(await screen.findByText(/Task creation .* failed/)).toBeInTheDocument();
-      expect(sessionStorage.getItem("synai:pending-task-creation:v1")).toBeNull();
-      expect(screen.queryByRole("button", { name: "Retry original creation" })).not.toBeInTheDocument();
-      return;
-    }
-    if (outcome !== "success") {
-      expect(await screen.findByText(/Creation outcome .* is unknown/)).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Create supervised task" })).toBeDisabled();
-      await userEvent.selectOptions(screen.getByLabelText("Project"), first);
-      if (outcome === "storage-removed" || outcome === "restore-denied") sessionStorage.removeItem("synai:pending-task-creation:v1");
-      if (outcome === "storage-mismatch") sessionStorage.setItem("synai:pending-task-creation:v1", JSON.stringify({
-        binding: "f".repeat(64), attempt: { goal: "another session" },
-      }));
-      if (outcome === "restore-denied") {
-        vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Storage denied", "SecurityError"); });
-      }
-      if (outcome === "storage-denied") {
-        vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new DOMException("Storage denied", "SecurityError"); });
-      }
-      await userEvent.click(screen.getByRole("button", { name: "Retry original creation" }));
-      if (outcome === "storage-denied" || outcome === "restore-denied" || outcome === "storage-mismatch") {
-        expect(await screen.findByText(/recovery state could not be saved or verified/)).toBeInTheDocument();
-        expect(screen.getByText(/original task creation outcome remains unknown/)).toBeInTheDocument();
-        expect(screen.getByText(/Do not reload or close this tab/)).toBeInTheDocument();
-        expect(bodies).toHaveLength(1);
-        return;
-      }
-      await waitFor(() => expect(bodies).toHaveLength(2));
-      expect(JSON.parse(bodies[1])).toEqual(JSON.parse(bodies[0]));
-      if (outcome === "ambiguous-403") {
-        expect(await screen.findByText(/Creation outcome .* is unknown/)).toBeInTheDocument();
-        expect(screen.getByRole("button", { name: "Create supervised task" })).toBeDisabled();
-        await userEvent.click(screen.getByRole("button", { name: "Retry original creation" }));
-        await waitFor(() => expect(bodies).toHaveLength(3));
-        expect(JSON.parse(bodies[2])).toEqual(JSON.parse(bodies[0]));
-      }
-      return;
-    }
-    expect(await screen.findByText(`Task ${task.slice(0, 12)} was created for project ${first}. Select that project to inspect it.`)).toBeInTheDocument();
-    await userEvent.selectOptions(screen.getByLabelText("Project"), first);
-    expect(screen.getByText(`Task ${task.slice(0, 12)} was created for project ${first}. Select that project to inspect it.`)).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Task supervision" })).not.toBeInTheDocument();
-    expect(fetchMock.mock.calls.some(([url]) => String(url).includes(`/logical-projects/${second}/production-tasks/${task}`))).toBe(false);
-  });
-
-  it("restores a pending creation after reload and retries its key even when the target was removed", async () => {
-    const project = "a".repeat(32);
-    const other = "d".repeat(32);
-    const snapshot = "c".repeat(32);
-    const task = "b".repeat(32);
-    const target = "e".repeat(32);
-    const pending: { release?: () => void; retryRelease?: () => void } = {};
-    const bodies: string[] = [];
-    const bindings: (string | null)[] = [];
-    let capabilities = 0;
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
-      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
-      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "First" }, { id: other, name: "Second" }] });
-      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
-        admission_available: true, execution_available: true, targets: ++capabilities === 1
-          ? [{ target_id: target, image_digest: "f".repeat(64), image_profile_id: "test", resource_profile: "small" }] : [],
-      });
-      if (url.endsWith(`/logical-projects/${project}/snapshots`)) return jsonResponse({ snapshots: [{ snapshot_id: snapshot, state: "available", created_at: 1 }] });
-      if (url.endsWith(`/logical-projects/${other}/snapshots`)) return jsonResponse({ snapshots: [] });
-      if (url.endsWith("/production-tasks") && init?.method === "POST") {
-        bodies.push(String(init.body));
-        bindings.push(new Headers(init.headers).get("X-SynAI-Session-Binding"));
-        if (bodies.length === 1) return new Promise<Response>((resolve) => {
-          pending.release = () => resolve(jsonResponse({ task_id: task, project_id: project, snapshot_id: snapshot, state: "created", state_version: 1, failure_code: null, created_at: 1, updated_at: 1 }));
-        });
-        if (bodies.length === 2) return new Promise<Response>((resolve) => {
-          pending.retryRelease = () => resolve(jsonResponse({ task_id: task, project_id: project, snapshot_id: snapshot, state: "created", state_version: 1, failure_code: null, created_at: 1, updated_at: 1 }));
-        });
-        return jsonResponse({ task_id: task, project_id: project, snapshot_id: snapshot, state: "created", state_version: 1, failure_code: null, created_at: 1, updated_at: 1 });
-      }
-      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
-      throw new Error(`Unexpected request: ${url}`);
-    }));
-    const first = renderRoute(`/projects/${project}/agent-tasks`);
+    renderRoute(`/projects/${project}/agent-tasks`, false);
     await waitFor(() => expect(screen.getByLabelText("Immutable snapshot")).toHaveTextContent(snapshot.slice(0, 12)));
     await userEvent.selectOptions(screen.getByLabelText("Immutable snapshot"), snapshot);
     await userEvent.type(screen.getByLabelText("Goal"), "Fix the calculation");
-    await userEvent.click(screen.getByRole("button", { name: "Create supervised task" }));
-    await waitFor(() => expect(pending.release).toBeDefined());
-    expect(sessionStorage.getItem("synai:pending-task-creation:v1")).toContain(JSON.parse(bodies[0]).idempotency_key);
-    first.unmount();
-    const second = renderRoute(`/projects/${project}/agent-tasks`);
-    expect(await screen.findByText(/task creation .* may be unresolved/i)).toBeInTheDocument();
-    await userEvent.selectOptions(await screen.findByLabelText("Project"), other);
-    sessionStorage.removeItem("synai:pending-task-creation:v1");
-    const retry = screen.getByRole("button", { name: "Retry original creation" });
-    await waitFor(() => expect(retry).toBeEnabled());
-    await userEvent.click(retry);
-    await waitFor(() => expect(pending.retryRelease).toBeDefined());
-    expect(sessionStorage.getItem("synai:pending-task-creation:v1")).toContain(JSON.parse(bodies[0]).idempotency_key);
-    second.unmount();
-    renderRoute(`/projects/${project}/agent-tasks`);
-    expect(await screen.findByText(/task creation .* may be unresolved/i)).toBeInTheDocument();
-    await userEvent.selectOptions(await screen.findByLabelText("Project"), other);
-    const retryAgain = screen.getByRole("button", { name: "Retry original creation" });
-    await waitFor(() => expect(retryAgain).toBeEnabled());
-    await userEvent.click(retryAgain);
+    const create = screen.getByRole("button", { name: "Create supervised task" });
+    await waitFor(() => expect(create).toBeEnabled());
+    await userEvent.click(create);
+    await waitFor(() => expect(delayed.release).toBeDefined());
+    await userEvent.selectOptions(screen.getByLabelText("Project"), other);
+    await act(async () => { delayed.release?.(); await Promise.resolve(); });
     expect(await screen.findByText(`Task ${task.slice(0, 12)} was created for project ${project}. Select that project to inspect it.`)).toBeInTheDocument();
-    expect(JSON.parse(bodies[1])).toEqual(JSON.parse(bodies[0]));
-    expect(JSON.parse(bodies[2])).toEqual(JSON.parse(bodies[0]));
-    expect(bindings).toEqual([sessionBinding, sessionBinding, sessionBinding]);
-    expect(sessionStorage.getItem("synai:pending-task-creation:v1")).toBeNull();
-    await act(async () => { pending.release?.(); pending.retryRelease?.(); await Promise.resolve(); });
-    expect(sessionStorage.getItem("synai:pending-task-creation:v1")).toBeNull();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes(`/logical-projects/${other}/production-tasks/${task}`))).toBe(false);
+    expect(await screen.findByText(/awaiting acknowledgment/)).toBeInTheDocument();
   });
 
-  it("blocks creation without revealing a previous session's pending goal", async () => {
-    const project = "a".repeat(32);
-    sessionStorage.setItem("synai:pending-task-creation:v1", JSON.stringify({
-      binding: "f".repeat(64), attempt: { goal: "private previous goal" },
-    }));
+  it.each(["before", "after"])("rejects a delayed creation %s polling observes another tab", async (timing) => {
+    const project = "a".repeat(32), snapshot = "c".repeat(32), target = "e".repeat(32);
+    const oldTask = "b".repeat(32), newerTask = "d".repeat(32);
+    const delayed: { release?: () => void } = {};
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timing === "after" && timeout === 10_000 ? 50 : timeout, ...args));
+    let generation = 0;
+    let pending: object | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/production-task-creation")) return jsonResponse({ generation, pending });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+        admission_available: true, execution_available: true,
+        targets: [{ target_id: target, image_digest: "f".repeat(64), image_profile_id: "test", resource_profile: "small" }],
+      });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [{ snapshot_id: snapshot, state: "available", created_at: 1 }] });
+      if (url.endsWith("/production-tasks") && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          delayed.release = () => resolve(jsonResponse({ task_id: oldTask, project_id: project, snapshot_id: snapshot,
+            state: "created", state_version: 1, failure_code: null, created_at: 1, updated_at: 1 }));
+        });
+      }
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
+      if (url.includes(`/production-tasks/${oldTask}`)) return jsonResponse({ error: {
+        code: "task_not_found", message: "Task not found.", request_id: "f".repeat(32),
+      } }, 404);
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute(`/projects/${project}/agent-tasks`, false);
+    await waitFor(() => expect(screen.getByLabelText("Immutable snapshot")).toHaveTextContent(snapshot.slice(0, 12)));
+    await userEvent.selectOptions(screen.getByLabelText("Immutable snapshot"), snapshot);
+    await userEvent.type(screen.getByLabelText("Goal"), "Original goal");
+    const create = screen.getByRole("button", { name: "Create supervised task" });
+    await waitFor(() => expect(create).toBeEnabled());
+    await userEvent.click(create);
+    await waitFor(() => expect(delayed.release).toBeDefined());
+    generation = 1;
+    pending = { task_id: newerTask, project_id: project, snapshot_id: snapshot, target_id: target,
+      goal: "Newer task from another tab", idempotency_key: "newer-task-key-001" };
+    if (timing === "after") expect(await screen.findByText(/Newer task from another tab/)).toBeInTheDocument();
+    await act(async () => { delayed.release?.(); await Promise.resolve(); });
+    expect(await screen.findByText(/newer or different task creation was observed/i)).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes(`/production-tasks/${oldTask}`))).toBe(false);
+    expect(screen.getByText(/Newer task from another tab/)).toBeInTheDocument();
+  });
+
+  it("rejects stale recovery state after another tab advances the generation", async () => {
+    const project = "a".repeat(32), task = "b".repeat(32), snapshot = "c".repeat(32), target = "e".repeat(32);
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 10_000 ? 50 : timeout, ...args));
+    let reads = 0;
+    const pending = { task_id: task, project_id: project, snapshot_id: snapshot, target_id: target,
+      goal: "original goal", idempotency_key: "original-key-001" };
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
       if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/production-task-creation")) {
+        reads += 1;
+        if (reads === 1) return jsonResponse({ generation: 0, pending });
+        if (reads === 2) return jsonResponse({ generation: 1, pending: null });
+        return jsonResponse({ generation: 0, pending });
+      }
       if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
       if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
       if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
       if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
       throw new Error(`Unexpected request: ${url}`);
     }));
-    renderRoute(`/projects/${project}/agent-tasks`);
-    expect(await screen.findByText(/previous browser session has an unresolved task creation/)).toBeInTheDocument();
-    expect(screen.queryByText("private previous goal")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Create (supervised task|task — execution unavailable)/ })).toBeDisabled();
-    expect(screen.queryByRole("button", { name: "Retry original creation" })).not.toBeInTheDocument();
+    renderRoute(`/projects/${project}/agent-tasks`, false);
+    expect(await screen.findByText(/Task creation is disabled.*stale/)).toBeInTheDocument();
+    expect(screen.queryByText(/awaiting acknowledgment/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create supervised task" })).toBeDisabled();
   });
 
-  it("blocks creation when the stored recovery record is malformed", async () => {
+  it("invalidates recovery when the cookie has been replaced in another tab", async () => {
     const project = "a".repeat(32);
-    sessionStorage.setItem("synai:pending-task-creation:v1", "{");
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
       if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
-      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
-      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
+      if (url.endsWith("/api/v1/production-task-creation")) return jsonResponse({
+        error: { code: "session_changed", message: "Browser session changed.", request_id: "a".repeat(32) },
+      }, 409);
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: false, execution_available: false });
       if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
       if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
       throw new Error(`Unexpected request: ${url}`);
     }));
-    renderRoute(`/projects/${project}/agent-tasks`);
-    expect(await screen.findByText(/Task creation is disabled/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Create (supervised task|task — execution unavailable)/ })).toBeDisabled();
+    renderRoute(`/projects/${project}/agent-tasks`, false);
+    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeInTheDocument();
   });
 
   it("invalidates an empty task list when the server detects a missed session change", async () => {

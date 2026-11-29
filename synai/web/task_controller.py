@@ -12,9 +12,10 @@ import threading
 from dataclasses import dataclass
 
 from synai.intelligence.worker_async import run_worker_call
+from synai.intelligence.worker_protocol import WorkerError
 from synai.web.distributed import DistributedError
 from synai.web.task_authority import PRE_ADMISSION_STATES, TERMINAL_STATES
-from synai.web.task_lifecycle import ProductionTaskRunner
+from synai.web.task_lifecycle import ProductionTaskRunner, QueuedExecutionBlocked
 from synai.web.task_views import _owned_task
 
 
@@ -51,17 +52,30 @@ class ProductionTaskController:
                 "EXISTS(SELECT 1 FROM production_task_events e WHERE e.event_key = "
                 "'task-command:' || t.task_id || ':execute') AS execute_requested, "
                 "EXISTS(SELECT 1 FROM production_task_events e WHERE e.event_key = "
+                "'task-command:' || t.task_id || ':reserve_execution') AS execute_reserved, "
+                "EXISTS(SELECT 1 FROM production_task_events e WHERE e.event_key = "
                 "'task-command:' || t.task_id || ':cancel') AS cancel_requested "
                 "FROM production_tasks t WHERE t.state IN "
                 "('created', 'snapshot_bound', 'context_ready', 'planned', 'awaiting_approval', 'approved')",
             ).fetchall()
         for row in rows:
             task_id = row["task_id"]
+            if row["failure_code"] == "worker_cleanup_unresolved" and row["owner_id"] is None:
+                try:
+                    self.runner.recover_worker_custody(task_id)
+                except (WorkerError, DistributedError):
+                    _logger.warning("Production task worker custody remains unresolved for %s", task_id)
+                continue
             if task_id in self.running or row["owner_id"] is not None or row["failure_code"] == "worker_cleanup_unresolved":
                 continue
             if row["cancel_requested"]:
                 continue
-            elif row["state"] == "approved" and row["execute_requested"]:
+            elif row["state"] == "approved" and row["execute_requested"] and row["execute_reserved"]:
+                try:
+                    self.tasks.validate_queued_execution(task_id)
+                except DistributedError as exc:
+                    _logger.warning("Queued execution remains blocked for %s: %s", task_id, exc.code)
+                    continue
                 self._schedule(task_id, "execute")
             elif row["state"] not in {"approved", "awaiting_approval"} and row["prepare_requested"]:
                 self._schedule(task_id, "prepare")
@@ -97,6 +111,14 @@ class ProductionTaskController:
             self._schedule(task_id, command)
         return new
 
+    def reserve_execution(
+        self, project_id: str, task_id: str, principal_token_hash: str, key: str, expected_state_version: int,
+    ) -> bool:
+        self.authorize(project_id, task_id, principal_token_hash)
+        return self.tasks.request_command(
+            task_id, principal_token_hash, "reserve_execution", key, expected_state_version=expected_state_version,
+        )
+
     def cancel(self, project_id: str, task_id: str, principal_token_hash: str, key: str) -> bool:
         self.authorize(project_id, task_id, principal_token_hash)
         new = self.tasks.request_command(task_id, principal_token_hash, "cancel", key)
@@ -120,6 +142,8 @@ class ProductionTaskController:
                     await self.runner.execute(task_id, cancellation=cancellation)
         except asyncio.CancelledError:
             raise
+        except QueuedExecutionBlocked as exc:
+            _logger.warning("Queued execution remains blocked for %s: %s", task_id, exc.code)
         except Exception:
             _logger.exception("Production task worker failed unexpectedly")
             try:

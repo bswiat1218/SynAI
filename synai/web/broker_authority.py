@@ -105,7 +105,6 @@ class CoreBrokerAuthority:
             operator_token, self.integration_test_token,
         ):
             raise DistributedError("broker_test_gate_closed", "Broker integration-test authority is disabled.", 403)
-        timestamp = int(time.time()) if now is None else now
         for name, value in (
             ("task_id", task_id), ("target_id", target_id), ("plan_id", plan_id),
             ("approval_id", approval_id),
@@ -130,6 +129,7 @@ class CoreBrokerAuthority:
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                timestamp = int(time.time()) if now is None else now
                 task = connection.execute(
                     "SELECT t.task_id, t.project_id, t.snapshot_id, t.state, "
                     "s.manifest_digest, s.state AS snapshot_state, s.expires_at "
@@ -194,7 +194,6 @@ class CoreBrokerAuthority:
         *,
         now: int | None = None,
     ) -> IssuedBrokerClaim:
-        timestamp = int(time.time()) if now is None else now
         if not _ID.fullmatch(task_id) or not _ID.fullmatch(operation_id):
             raise DistributedError("broker_claim_invalid", "Task or operation identity is invalid.", 422)
         try:
@@ -206,6 +205,7 @@ class CoreBrokerAuthority:
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                timestamp = int(time.time()) if now is None else now
                 record = connection.execute(
                     "SELECT a.*, l.generation, l.fencing_token, l.fencing_token_hash, l.expires_at AS lease_expires, "
                     "l.revoked_at AS lease_revoked, t.fencing_generation "
@@ -344,6 +344,8 @@ class CoreBrokerAuthority:
             ).fetchone()
             if row is None:
                 return False
+            timestamp = int(time.time()) if now is None else now
+            verify_claim(claim, signature, self.public_key, timestamp)
             token_hash = hashlib.sha256(claim.fencing_token.encode("ascii")).hexdigest()
             live = bool(
                 row["state"] in {"issued", "running"}
@@ -379,6 +381,8 @@ class CoreBrokerAuthority:
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                timestamp = int(time.time()) if now is None else now
+                verify_claim(claim, signature, self.public_key, timestamp)
                 row = connection.execute(
                     "SELECT c.state, c.claim_digest, c.signature, c.expires_at, "
                     "a.revoked_at AS auth_revoked, a.expires_at AS auth_expires, a.authorization_kind, "
@@ -439,8 +443,9 @@ class CoreBrokerAuthority:
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                timestamp = int(time.time()) if now is None else now
                 grant = connection.execute(
-                    "SELECT g.* FROM broker_snapshot_grants g "
+                    "SELECT g.*, a.authorization_kind FROM broker_snapshot_grants g "
                     "JOIN broker_claims c USING(claim_id) "
                     "JOIN broker_task_authorizations a USING(task_id) "
                     "JOIN broker_task_leases l USING(task_id) "
@@ -463,6 +468,8 @@ class CoreBrokerAuthority:
                     or not hmac.compare_digest(grant["token_hash"], grant_hash)
                 ):
                     raise DistributedError("snapshot_grant_invalid", "Exact snapshot grant is invalid, expired, or consumed.", 403)
+                if grant["authorization_kind"] == PRODUCTION_AUTHORIZATION_KIND:
+                    self._check_production(connection, claim, "live", timestamp)
                 connection.execute(
                     "UPDATE broker_snapshot_grants SET consumed_at = ? WHERE grant_id = ? AND consumed_at IS NULL",
                     (timestamp, grant["grant_id"]),
@@ -492,10 +499,10 @@ class CoreBrokerAuthority:
         return manifest, files
 
     def revoke_task(self, task_id: str, *, now: int | None = None) -> None:
-        timestamp = int(time.time()) if now is None else now
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                timestamp = int(time.time()) if now is None else now
                 cursor = connection.execute(
                     "UPDATE broker_task_authorizations SET revoked_at = ? "
                     "WHERE task_id = ? AND revoked_at IS NULL",
@@ -527,10 +534,10 @@ class CoreBrokerAuthority:
                 raise
 
     def advance_fence(self, task_id: str, *, now: int | None = None) -> int:
-        timestamp = int(time.time()) if now is None else now
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                timestamp = int(time.time()) if now is None else now
                 active = connection.execute(
                     "SELECT count(*) AS count FROM broker_claims "
                     "WHERE task_id = ? AND state IN ('issued', 'running', 'uncertain')",
@@ -578,7 +585,6 @@ class CoreBrokerAuthority:
             raise DistributedError("broker_operation_state_invalid", "Operation state is invalid.", 422)
         if not expected_states or not set(expected_states) <= {"issued", "running"}:
             raise DistributedError("broker_operation_state_invalid", "Operation source state is invalid.", 422)
-        timestamp = int(time.time()) if now is None else now
         from synai.broker.protocol import verify_claim
         verify_claim(claim, signature, self.public_key, claim.issued_at)
         claim_digest = hashlib.sha256(canonical_json(claim.to_dict())).hexdigest()
@@ -587,6 +593,7 @@ class CoreBrokerAuthority:
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                timestamp = int(time.time()) if now is None else now
                 cursor = connection.execute(
                     "UPDATE broker_claims SET state = ? WHERE claim_id = ? AND operation_id = ? "
                     "AND task_id = ? AND claim_digest = ? AND signature = ? "
@@ -641,6 +648,8 @@ class CoreBrokerAuthority:
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                timestamp = int(time.time()) if now is None else now
+                verify_claim(claim, signature, self.public_key, timestamp)
                 row = connection.execute(
                     "SELECT c.state, c.claim_digest, a.authorization_kind FROM broker_claims c "
                     "JOIN broker_task_authorizations a USING(task_id) "

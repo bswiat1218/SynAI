@@ -164,6 +164,11 @@ and result recording each recheck:
 - approval and lease.
 
 The existing claim signer, fencing and revocation are reused unchanged.
+Core samples lease and claim expiration after acquiring the SQLite write lock.
+Broker preparation rechecks live authority after snapshot retrieval and before
+staging; a monitor-owned cancellation fence also prevents a cancellation-
+resistant retrieval from starting staging. These are deterministic offline
+guards, not real-host containment evidence.
 
 **Without targets,** the authority is `None` and every production claim fails
 closed (`stale_fence`).
@@ -178,11 +183,14 @@ adapter or the runner. A boundary test asserts this.
 
 ## Reconciliation exchange (13F-D)
 
-`MutualTLSBrokerTransport.reconcile(request, signature)` posts a Core-signed
-reconciliation request to `POST /v1/tasks/{task_id}/reconciliation` over the
-same connection policy. It returns the reply together with the SHA-256 of the
-DER leaf certificate the Broker presented on that connection. If the peer
-certificate cannot be observed, the result is an interruption, never evidence.
+`MutualTLSBrokerTransport.reconcile(request, signature)` currently refuses
+before dispatch with `broker_peer_pinning_unavailable`. A loopback mTLS
+regression test demonstrated that checking the leaf after receiving a response
+allows a differently pinned, CA/hostname-valid peer to receive the signed
+request first. A health probe cannot prove that a later POST uses the same
+connection. Restoring this path requires a reviewed leaf-pin check on the
+actual TLS stream before any request bytes are sent. The ordinary operation
+transport is unchanged and remains unreachable from production task routes.
 `DisabledBrokerTransport.reconcile` fails closed with
 `production_broker_not_qualified`. See
 [Phase 13F-D](phase-13f-d-reconciliation.md).

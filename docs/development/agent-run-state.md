@@ -1,5 +1,418 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Slot-domain custody follow-up — 2026-11-29T21:12Z
+
+- **Scope/state.** Phase 13F-E remediation on `main`, HEAD `f3e6bb8`; this
+  session's changes are staged and unstaged. Authority remains limited to
+  offline implementation and deterministic testing. See
+  [verification](phase-13-verification.md) and
+  [13F-E](../phase-13f-e-agent-tasks.md).
+- **Changes/evidence.** Pending inspection cannot be superseded; legacy
+  pending releases acquire uncertain custody atomically before quarantine;
+  and admission/reconciliation fence historical slot custody and reassigned
+  slots. Python 3.12: 334 combined tests before the final slot guard, then
+  100 affected Broker/owner/transport, 20 worker/child and 252 web/Chat tests
+  passed. Frontend typecheck, 68 tests, build and schema check passed. The
+  final scoped review is pending; independent-model status is unverified.
+- **Gates.** Offline and production NO-GO: trusted full current-diff
+  discovery/native CI, protected history anchoring, independent restart
+  custody and stream-bound mTLS pinning are unproven. Default `/tmp` fails the
+  unchanged ancestry predicate. No host changes, Podman or dispatch occurred.
+- **Next action.** Incorporate the review, repair demonstrated findings and
+  revalidate; update the report and commit the authorized changes locally
+  without pushing.
+
+## Custody serialization and deadline guards — 2026-11-29T20:53Z
+
+- **Scope/state.** Phase 13F-E offline remediation on `main`, HEAD
+  `f3e6bb8baef0487a2840352cf7b5444a15e21dbf`; index and worktree contain this
+  session's changes. Authority is limited to repository implementation and
+  deterministic tests; no push, host changes, Podman, production dispatch,
+  client patch or readiness bypass. See [13F-E](../phase-13f-e-agent-tasks.md),
+  [13F-D](../phase-13f-d-reconciliation.md) and
+  [verification](phase-13-verification.md).
+- **Changes.** The owner proxy refuses unsupported terminal custody claims
+  and uses its own clock. Broker claims and reconciliation recheck deadlines
+  at lock, commit and dispatch boundaries; cleanup and staging check before further
+  mutations. Shared-registry admission/dispatch now fences overlapping ordinary
+  operations, the local task lock spans durable result publication, and pending
+  or inconclusive removal prevents later inspection and cleanup across instances.
+  Active workers block both containment and cleanup; monitor containment is
+  recorded as an effect. Normal cleanup completes its operation atomically with
+  slot release and publishes its Core result afterward. Restart quarantines
+  pending releases, and watchdog/recovery actions reserve durable Broker
+  custody before runtime work. Without quarantine/custody authority, emergency
+  containment is refused. These are fail-closed guards, not kernel-enforced
+  termination.
+- **Evidence.** The combined task/API/worker/reconciliation/transport/owner
+  batch passed 323 Python tests before the last release/deadline guards;
+  91 affected Broker/owner/transport tests and 20 selected worker/child
+  lifetime tests then passed. The web/Chat/OpenAPI batch passed 252 tests
+  before these guards. Frontend typecheck, 68 tests, build and schema check
+  passed again. Exact commands and scope are in
+  [verification](phase-13-verification.md). A narrow review identified six
+  findings, followed by two further cross-instance races; all were reproduced
+  and repaired in fixtures. Additional premature-publication and recovery
+  inspection gaps were also reproduced and repaired. Reviewer model identity
+  and independent-model status were unavailable. A final bounded follow-up
+  and the latest affected batch are in progress.
+  The modified native owner/VFS fixture has not been rerun on this diff.
+- **Outstanding.** Trusted full current-diff discovery and native CI require
+  an approved trusted environment; default `/tmp` is rejected by unchanged
+  ancestry checks. Independent-model review, physical worker supervision
+  across restart, protected history anchoring and stream-bound mTLS pinning
+  remain unverified. Offline and production acceptance remain NO-GO.
+- **Next action.** Incorporate the narrow security review, repair any
+  demonstrated issues, revalidate, then record and commit the authorized
+  changes locally without pushing.
+
+## Custody and admission follow-up — 2026-11-29T19:53Z
+
+- **Scope/state.** Uncommitted Phase 13F-E remediation on `main`, HEAD
+  `f3e6bb8baef0487a2840352cf7b5444a15e21dbf`. The index and worktree contain
+  this session's changes. Authority is offline implementation and tests;
+  no push, host changes, Podman, production dispatch, patch application or
+  readiness bypass. See [13F-E](../phase-13f-e-agent-tasks.md) and
+  [verification](phase-13-verification.md).
+- **Repairs.** The non-activated owner proxy refuses release without
+  independently protected custody evidence. A second Broker instance cannot
+  inspect, clean or release an uncertain operation; the registry also
+  rejects its release. A rejected `prepare` retains Core's slot because
+  allocation may already have occurred. Broker claims are checked for expiry
+  after the write lock and before commit. The fake Broker follows the same
+  uncertain-custody refusal. Reservation ordering, task/version binding and
+  reapproval fences remain enforced.
+- **Evidence.** A deterministic two-instance asyncio/SQLite test reproduced
+  unsafe slot release with a live simulated worker; no live kernel-custody
+  claim follows. An expiry-at-lock test first admitted an expired signed
+  claim and now rejects it; expiry before commit rolls back and an unexpired
+  claim still succeeds. The first 279-test affected batch found two stale
+  transport expectations for rejected prepare; five focused transport and
+  allocation cases then passed. The full affected batch is rerunning.
+- **Outstanding.** The original static review did not establish model
+  independence, and its follow-up failed without a result. A new review is
+  narrowly scoped to the subsequent Broker fences. Exclusive crash-safe
+  Broker-instance ownership, independently retained child custody,
+  stream-bound mTLS pinning, a protected history-deletion anchor, trusted
+  full current-diff discovery and current-diff native CI remain unproven.
+  Offline and production acceptance remain NO-GO.
+- **Next action.** Complete the affected tests and narrow review, record
+  exact results, update the verification report and commit the authorized
+  work locally without pushing.
+
+## Security-review repairs — 2026-11-29T19:39Z
+
+- On uncommitted `f3e6bb8baef0487a2840352cf7b5444a15e21dbf`, reproduced
+  reversed execution/reservation ordering, queued recovery against a replaced
+  approval, cross-task/future-version command records, reservation-only
+  admission, and incompatible owner-proxy methods. Recovery and admission now
+  fence these cases without revoking a replacement approval; the workbench
+  explicitly shows an invalid reservation.
+- An authenticated owner-IPC peer could fabricate physical cleanup and free
+  a slot, reproduced using the actual proxy and an in-memory registry. The
+  non-activated proxy now refuses both normal release and reconciliation
+  finish pending independent physical-custody evidence. The late quarantined
+  container identity uses the corrected proxy method. No runtime was invoked.
+- Focused owner/custody/reconciliation tests passed 17 cases. Frontend
+  typecheck, 68 tests, build and generated-schema check passed. The first
+  270-test Python batch found one changed direct-runner error code; its
+  regression was fixed and the focused cases passed. The full affected batch
+  is rerunning. The reviewer is still clarifying the two cross-ledger/custody
+  claims. Reviewer model independence, trusted full discovery, current-diff
+  native CI and live-host proof remain outstanding.
+- **Next action:** incorporate the reviewer follow-up, complete Python
+  regression and document exact evidence; keep offline and production NO-GO
+  unless every required acceptance gate is met.
+
+## Final security review — 2026-11-29T19:25Z
+
+- A fresh static SynAI Security Reviewer reported six concerns: concurrent
+  Broker instances and worker custody, owner-IPC cleanup proof, reversed
+  execution/reservation events, reapproval before queued recovery, prepare
+  failure across the Core/Broker ledgers, and owner-proxy API incompatibility.
+  The reviewer did not inspect the combined diff or execute tests; its model
+  and independent-model status are unknown. These are review claims until
+  reproduced. The reviewer is clarifying the first and fifth findings.
+- All prior 264-task, 252-web, 130-authority/API, final 44-API and 67-frontend
+  test results remain fixture evidence, not live-host acceptance. The API and
+  frontend contracts include exact-version execution reservation. Worktree
+  and index remain uncommitted on `f3e6bb8baef0487a2840352cf7b5444a15e21dbf`.
+- **Next action.** Reproduce the event ordering, stale recovery and owner-proxy
+  findings, repair verified regressions, assess the remaining custody claims,
+  rerun affected tests, update verification and commit without pushing.
+
+## Execution reservation and final regression — 2026-11-29T19:06Z
+
+- **Scope/state.** Phase 13F-E offline remediation remains uncommitted on
+  `f3e6bb8baef0487a2840352cf7b5444a15e21dbf`; the index and worktree both
+  contain this session's changes. No host configuration, Podman, production
+  dispatch, client patch application or readiness bypass is authorized.
+  Authority: [13F-E](../phase-13f-e-agent-tasks.md) and
+  [verification](phase-13-verification.md).
+- **Latest repairs.** Reconciliation now rechecks evidence deadlines after
+  lock waits and at receipt; physical worker/staging admission rechecks
+  cancellation, custody and lease authority. Retain and inspection paths
+  bound SQLite materialization. A delayed execution HTTP request could
+  previously be absent from the durable log when a reloaded tab re-enabled
+  Execute. A session/project-bound, idempotent reservation now precedes
+  dispatch, and a reservation alone is not recovered as execution. The UI
+  requires its new reservation response and refuses to dispatch after unmount;
+  reload shows the reservation as uncertain and disables retry. A focused
+  reproduction showed mutations ignored a supplied stale session binding;
+  all task mutations now require and check it. Additional reproductions
+  showed that a reservation could survive a changed/reapproved plan and that
+  a legacy queued execute could be reactivated by a later reservation.
+  Reservations now bind the exact approval/plan/authority and are rechecked
+  at dispatch and admission; unreserved legacy commands cannot be recovered,
+  admitted or retroactively reserved. A reservation must also match the exact
+  task state version displayed before the request, preventing a stale page
+  from implicitly selecting a replacement approval. Command event reads are
+  limited to 4 KiB in SQLite and reject malformed or duplicate-key JSON.
+- **Evidence.** Python 3.12.3: seven focused API/authority tests passed,
+  including NO-GO, same-key concurrency, cancellation and recovery.
+  Frontend typecheck and six focused UI tests passed, including delayed
+  reservation and execution responses across unmount/reload. An initial
+  frontend invocation failed because it ran at the repository root; the
+  corrected `npm --prefix web` commands passed. OpenAPI and TypeScript
+  contracts were regenerated with Python 3.12. The worker/API batch passed
+  264 tests before the final displayed-version binding and bounded command
+  reads; the affected authority/API suites then passed 130 tests. A related
+  252-test batch had one unchanged snapshot-publication ordering failure;
+  that case passed in isolation and the full batch passed without competing
+  suites. Frontend typecheck, 67 tests, build and generated-schema check passed.
+  The full API suite passed 44 tests after hardening legacy replay.
+- **Outstanding.** A fresh focused SynAI Security Reviewer review is running;
+  model identity and independent-model evidence must not be assumed. Full
+  current-diff trusted discovery/native CI, independent worker supervision,
+  protected history anchoring and stream-bound mTLS pinning are not proven.
+  Default `/tmp` remains rejected by unchanged Broker ancestry checks.
+  Runtime/production and offline acceptance remain NO-GO pending evidence.
+- **Next action.** Investigate the focused review, update verification, then
+  commit locally without pushing.
+
+## Focused re-review findings — 2026-11-29T18:53Z
+
+- The static SynAI Security Reviewer re-reviewed current source and reported
+  nine additional concerns: start-gate revocation, approval expiry after
+  sampling, lost late container identity, full checkpoints blocking cleanup,
+  reconciliation deadlines, physical-work admission races, indefinite joins,
+  corrupt-history memory bounds and delayed command arrival across reload.
+  These are reviewer arguments, not yet reproduced findings. The reviewer
+  could not inspect the actual diff or run tests, and model identity and
+  independent-model evidence were unavailable.
+- Focused failing-then-passing tests reproduced approval, owner and snapshot
+  expiry during admission; full checkpoints blocking cleanup; legacy
+  multibyte detail refusal; a late container ID lost after quarantine; and
+  revocation before and after the locked start. Admission rechecks live
+  authority at grant. Cleanup preserves the checkpoint and validates the
+  existing cleanup event; legacy reads remain character-bounded. Late IDs
+  stay quarantined; start rechecks under its gate and attempts exact
+  containment after an ambiguous start. Only controlled doubles and an
+  in-memory real registry were used; no runtime was invoked.
+- **Next action:** investigate reconciliation deadlines and physical-work
+  admission barriers, then the remaining memory and browser-reload concerns.
+  Keep custody and slots fail-closed; do not infer acceptance from fixtures.
+
+## Security-review follow-up — 2026-11-29T18:30Z
+
+- **Scope/state.** Uncommitted Phase 13F-E offline remediation on
+  `f3e6bb8baef0487a2840352cf7b5444a15e21dbf`; no push, host mutation,
+  Podman, production dispatch, patch application or readiness bypass.
+  Authoritative requirements remain [13F-E](../phase-13f-e-agent-tasks.md)
+  and [verification](phase-13-verification.md).
+- **Reproduced and repaired.** Real SQLite lock contention admitted expired
+  approval/owner and Broker claim authority; clocks now sample after writer
+  lock acquisition. Failed/refused operations with a non-existent bound
+  claim now refuse release. Canonical and bounded pending-request/audit reads
+  and indexed schema-v18 lookup prevent duplicate-key dispatch and unbounded
+  inspection. The SQLite bound is 16 MiB, accommodating measured legacy
+  multibyte task rows over 11 MiB; new task JSON uses UTF-8 byte bounds.
+  Queued cancellation settles only when owner-generation evidence proves no
+  acquisition; ambiguous custody remains blocked. An isolated Broker test
+  reproduced staging after cancellation-resistant snapshot retrieval; the
+  monitor fence and a fresh pre-staging lease check now refuse it. Mocked
+  container creation also reproduced a start after containment, and a
+  separate test reproduced revocation before the monitor tick; start now
+  rechecks the lease and cancellation fence and remains quarantined on an
+  ambiguous outcome. These tests do not invoke a runtime. Durable
+  prepare/execute request flags disable replay after UI refresh.
+- **Evidence.** Python 3.12.3: the five-module task/API/reconciliation/
+  transport/worker batch plus isolated Broker fence tests passed 243 tests;
+  seven focused tests passed after the final wall-clock start check. An
+  earlier 235-test batch had three stale threshold/version expectations
+  corrected before the rerun.
+  The related web/Chat/planner/snapshot/Broker-authority batch passed
+  252 tests. Six isolated Broker race/Core authority/OpenAPI tests passed;
+  queued-cancellation, expired-lease, pending/audit, UTF-8 and migration
+  cases also passed focused reruns. Frontend typecheck, 61 Vitest tests,
+  production build, TypeScript schema check and `git diff --check` passed.
+  Default `/tmp` remains rejected by unchanged Broker ancestry checks.
+  No current-diff trusted full discovery or native CI has run.
+- **Outstanding.** The fresh focused security review is in progress; record
+  reviewer identity only if actually supplied. Pending/acknowledged task changes at
+  maximum generation may need a cross-tab reload, session replacement may
+  strand a slot, and missing independently retained worker custody, protected
+  history anchor and pre-dispatch stream-bound TLS pinning remain fail-closed.
+  Offline acceptance and production remain NO-GO pending required evidence.
+- **Next action.** Investigate the focused re-review, update verification and
+  attempt the authorized local commit.
+
+## Security-review remediation — 2026-11-29T18:10Z (historical)
+
+- **Baseline/scope.** HEAD remains
+  `f3e6bb8baef0487a2840352cf7b5444a15e21dbf`; the offline remediation is
+  uncommitted. No host configuration, Podman, production dispatch, patch
+  application or readiness bypass is authorized.
+- **Review and repairs.** A fresh SynAI Security Reviewer performed a static
+  review; its model identity and independent-model status are unavailable.
+  Focused failing-then-passing tests cover failed worker-custody persistence,
+  expired-owner fencing, consumed descriptor reuse, stale pending evidence,
+  duplicate/mismatched claims, claimless effectful operations and a legal
+  nonpositive SQLite evidence rowid. Schema v17 migrates earlier v16
+  databases while preserving pending tasks and legacy backlog; generation is
+  mandatory for every task admission and exhausted generations refuse new
+  tasks. A migrated pending task and legacy backlog can still be acknowledged
+  at the maximum generation without a replay clearing a later task. Frontend
+  recovery accepts server-valid Unicode, verifies the current
+  pending identity after create responses, and bounds mutations while retaining
+  explicit retry identity and allowing cancellation after unknown execution.
+- **Additional adversarial repairs.** Tests reproduced acceptance of stale
+  worker-custody evidence from a newer expired owner or a generation advanced
+  twice; settlement now requires the matching owner generation or its
+  immediately fenced successor. A real retained-child test covers that
+  successor path. A separate SQLite probe showed `substr` can materialize a
+  value up to the default 1,000,000,000-byte engine limit. The dedicated
+  release-validation connection now limits strings/rows to 4 MiB; oversized
+  current or historical evidence refuses and retains the slot.
+- **Follow-up review.** The SynAI Security Reviewer reported: (1) time sampled
+  before a SQLite writer lock can outlive an owner/approval lease; (2) failed
+  operations need reverse claim-binding checks; (3) the new 4-MiB engine
+  limit rejects previously accepted multibyte task rows; (4) inspection and
+  pending-request reads also need bounded validation; (5) queued cancellation
+  can remain nonterminal after restart; (6) a snapshot may stage after a
+  delayed fetch despite cancellation; (7) an ambiguous queued execute can
+  re-enable on reload. Model identity and independent-model status were not
+  available. Investigate with reproductions and repair before another review.
+  Findings (3) and (7) have already been reproduced; in-progress task-detail
+  flags fix (7), while (3) still fails until the length policy is corrected.
+- **Demonstrated transport regression.** A loopback mTLS test showed a
+  CA/hostname-valid but differently pinned peer received a signed removal
+  before the leaf mismatch was checked. Real mTLS reconciliation now refuses
+  before dispatch with `broker_peer_pinning_unavailable`; inspection reports
+  evidence/removal unavailable. Test-double reconciliation remains controlled.
+  A subsequent focused mTLS test passed with no request sent and the slot held.
+- **Current validation.** Focused regression tests for the fixes above passed.
+  The five-module custody/API/reconciliation/transport/worker batch passed
+  223 tests after the stale-owner and initial SQLite-bound repairs but before
+  the new task-detail flags and follow-up review changes. The
+  related web, OpenAPI, Chat, planning and snapshot batch passed 249 tests.
+  Full frontend typecheck, 60 tests and build passed before the latest
+  stale-response message edit. Focused new custody and history tests passed;
+  final affected reruns and review remain necessary. An initial five-module Python run had five expected
+  regression failures after owner-fencing and first-pass cursor changes; its
+  affected tests were updated to assert the new fail-closed behavior and five
+  focused reruns passed. The frontend typecheck passed after fixing narrowing
+  errors. A same-session cross-tab CSRF rotation test passed: a stale token
+  refuses without a mutation, and explicit refresh permits exact replay.
+  Two Python cases and one UI case for maximum-generation recovery passed
+  after first reproducing the deadlock. The TypeScript OpenAPI generator's
+  `--check` passed. Local SQLite is 3.46.1, not the native CI job's pinned
+  3.45.1, and its pinned Rust toolchain is unavailable.
+- **Outstanding.** Full local discovery needs separately approved trusted
+  scratch outside the checkout or a trusted CI run. Session loss can strand
+  an uncertain slot; history scans can starve under unrelated writes or expire
+  before full validation; no protected deletion anchor or independent
+  supervisor proof is established. A synchronous worker can hang outside a
+  bounded kernel-custody path. Stream-bound pre-dispatch TLS pinning requires
+  a separately reviewed implementation. Production and offline acceptance
+  remain NO-GO pending these gates and review evidence.
+- **Next action.** Reproduce and address the high-priority timing, multibyte,
+  claim, history and cancellation findings; assess the Broker staging race
+  with a deterministic test. Finish task-detail flags, rerun affected tests
+  and obtain a focused re-review before committing without pushing.
+
+## Phase 13F-E offline acceptance remediation — 2026-11-29T17:27Z
+
+- **Scope/baseline.** Clean `main` at
+  `f3e6bb8baef0487a2840352cf7b5444a15e21dbf`. The user reports Actions
+  run 46285167290 passed 1,184 Python tests (31 skips), deterministic-native
+  and toolcache diagnostics. This is prior CI evidence, not a local rerun.
+  Authority is limited to offline changes and tests; no host configuration,
+  Podman, production dispatch, patch application or readiness bypass.
+- **Queue.** Reconstruct task creation, worker custody, reconciliation and
+  existing contracts; implement bounded server-authoritative recovery,
+  task-scoped operator access, safe worker-custody improvements and complete
+  bounded history validation where the existing trust model permits; add
+  frontend CI; test, independently review, repair and update verification.
+  See [13F-E](../phase-13f-e-agent-tasks.md) and
+  [verification](phase-13-verification.md).
+- **Frontend CI.** Added a separate Ubuntu 24.04 job using setup-node pinned
+  to its verified v4 commit, Node 22.22.1 and `npm ci`; existing jobs are
+  unchanged. `cd web && npm run typecheck && npm test -- --reporter=dot &&
+  npm run build` passed locally (58 tests). An initial command in the
+  repository root failed because there is no root `package.json`; the
+  corrected command above passed. The new job has not run on GitHub.
+- **Creation recovery.** Schema v16 stores a session-scoped generation and
+  pending task in the existing ledger; creation and acknowledgment are
+  transactional and stale requests are fenced. The workbench now polls this
+  authority rather than relying on tab storage. The integration tests exercise
+  ambiguous responses, storage denial, cross-session access, same-key and
+  different-key races and delayed requests. The v15 migration conservatively
+  requires acknowledgment of the owning session's existing tasks; old-key
+  exact replay remains valid, and delayed creation is generation-fenced.
+- **Reconciliation access.** Inspection, evidence and decisions now require
+  the owning session, exact project and session binding; replay is authorized
+  before returning a stored decision. The UI requests read-only inspection
+  with these bindings. Cross-session/project tests preserve the held slot.
+- **Worker custody.** Task worker launches recheck owner authority while
+  holding the worker lease. Expired pre-admission owners are fenced even
+  without a browser command record; revocation does not finish a task while
+  an owner is present. A retained task-bound pidfd and direct-child handle
+  can verify exit/reaping and settle a pre-admission task without replay;
+  missing handles and execution-stage custody remain fail-closed.
+- **History validation.** Complete evidence and request history is scanned
+  at at most 32 validated rows per pass (33 fetched including lookahead),
+  with 128-KiB serialized-record bounds. Progress is transient,
+  does not hold a transaction between passes, and restarts whenever SQLite
+  reports a concurrent commit; the final version check and release share a
+  write transaction. Canonical parsing rejects duplicate-key/tampered and
+  incomplete records. Indexed claim/operation bindings and historical
+  request/evidence-to-authorization bindings are rechecked. An untrustworthy
+  historical response retains the slot. No history is deleted or
+  permanently capped.
+- **Adversarial repairs.** A traced query-plan test reproduced an unindexed
+  claim-to-operation join, and corruption tests reproduced release with a
+  missing claim binding and altered historical evidence. The indexed lookup
+  and complete binding checks now refuse those cases. A cross-tab UI test
+  reproduced selection of an old delayed create response after a newer
+  generation; the workbench now rejects responses superseded by recovery
+  state it has observed. These tests passed after repair.
+- **Current evidence.** Python 3.12
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_web_production_tasks
+  tests.test_task_reconciliation`: 65 passed before the custody/history
+  changes; `tests.test_task_reconciliation`: 44 passed afterwards. The
+  task/worker/API batch passed 128 before the added custody cases; four
+  targeted custody cases passed subsequently. `npm --prefix web run typecheck`
+  and `npm --prefix web test -- --run src/App.test.tsx`: 50 passed. The
+  later `npm --prefix web run typecheck`, `npm --prefix web test --
+  --reporter=dot` and `npm --prefix web run build` passed with 52 tests.
+  The generated TypeScript schema was independently regenerated to a
+  temporary file and compared equal. A broader Python run initially had one
+  error in 316 tests because the mutual-TLS fixture lacked the new project
+  parameter; its call sites were corrected and the broader batch then passed
+  319 tests before the final history-binding changes. The subsequent
+  reconciliation/transport batch passed 72, and the production API suite
+  passed 27, including every NO-GO task action, before the final migration
+  repair. Planner/reviewer/coordination/snapshot-journal tests passed 131.
+  Four focused creation/migration race tests and the expanded legacy
+  migration isolation test passed; the authority/API/distributed/OpenAPI
+  migration batch passed 195, followed by the concurrent legacy race test.
+- **Next action.** Finish the fresh focused security review, repair findings,
+  update verification, and commit. Full local
+  discovery requires separately approved trusted scratch ancestry. Real-host
+  qualification and custody without a retained verifiable handle remain
+  blocked.
+
 ## Phase 13F-E regression continuation — 2026-11-29T08:16Z
 
 - **Baseline/scope.** Clean `main` at

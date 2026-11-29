@@ -174,19 +174,21 @@ class FakeQuotaManager:
     def open_task_root(self, task_id: str, *, allow_quarantined: bool = False) -> Directory:
         return Directory(self.task_path_for_inspection(task_id, allow_quarantined=allow_quarantined))
 
-    def remove_empty_task_root(self, task_id: str) -> None:
+    def remove_empty_task_root(self, task_id: str, *, before_remove=None) -> None:
         root = self.task_path_for_inspection(task_id, allow_quarantined=True)
         if root.exists():
             with Directory(root) as directory:
                 if os.listdir(directory.fd):
                     raise BrokerError("workspace_cleanup_incomplete", "Task root is not empty.", 409)
+            if before_remove is not None:
+                before_remove()
             root.rmdir()
 
-    def clean_task_root(self, task_id: str, *, allow_quarantined: bool = False) -> None:
+    def clean_task_root(self, task_id: str, *, allow_quarantined: bool = False, before_remove=None) -> None:
         root = self.task_path_for_inspection(task_id, allow_quarantined=allow_quarantined)
         if root.exists():
             with Directory(root) as directory:
-                remove_tree(directory)
+                remove_tree(directory, before_remove=before_remove)
     def recover_pending_releases(self) -> None:
         return None
 
@@ -908,8 +910,9 @@ class DurableQuotaSlotRegistryTests(unittest.TestCase):
         self.registry.begin_operation(removal.operation_id)
         evidence = "verified-stopped-and-removed"
         self.registry.mark_slot_release_pending(first.task_id, removal.operation_id, evidence)
-        self.registry.complete_operation(removal.operation_id, "completed")
-        self.registry.release_slot(first.task_id, evidence)
+        self.registry.release_slot(
+            first.task_id, evidence, operation_id=removal.operation_id, result_json="{}", deadline=removal.deadline,
+        )
         second = self.prepare_claim(1)
         self.registry.authorize(second, sign_claim(second, CLAIM_PRIVATE))
         self.assertEqual(self.registry.task_slot(second.task_id)["slot_id"], "slot-00")
@@ -1667,6 +1670,7 @@ class BrokerServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_storage_assurance_loss_quarantines_and_verifies_exact_container(self) -> None:
         request = claim("prepare", {})
         self.service.registry.authorize(request, sign_claim(request, CLAIM_PRIVATE))
+        self.service.registry.complete_operation(request.operation_id, "completed")
         self.service.registry.transition(request.task_id, "ready")
         self.service.registry.reserve_container(request.task_id, request.allocation_id)
         self.service.registry.bind_container(request.task_id, request.allocation_id, "c" * 64)
@@ -1690,6 +1694,7 @@ class BrokerServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_storage_loss_with_unconfirmed_termination_stays_quarantined(self) -> None:
         request = claim("prepare", {})
         self.service.registry.authorize(request, sign_claim(request, CLAIM_PRIVATE))
+        self.service.registry.complete_operation(request.operation_id, "completed")
         self.service.registry.transition(request.task_id, "ready")
         self.service.registry.reserve_container(request.task_id, request.allocation_id)
         self.service.registry.bind_container(request.task_id, request.allocation_id, "d" * 64)
@@ -1709,6 +1714,7 @@ class BrokerServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_storage_loss_containment_is_independent_of_quota_readiness(self) -> None:
         request = claim("prepare", {})
         self.service.registry.authorize(request, sign_claim(request, CLAIM_PRIVATE))
+        self.service.registry.complete_operation(request.operation_id, "completed")
         self.service.registry.transition(request.task_id, "ready")
         self.service.registry.reserve_container(request.task_id, request.allocation_id)
         self.service.registry.bind_container(request.task_id, request.allocation_id, "e" * 64)
@@ -1730,6 +1736,7 @@ class BrokerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.service.runtime.image_id = "image-id"
         request = claim("prepare", {})
         self.service.registry.authorize(request, sign_claim(request, CLAIM_PRIVATE))
+        self.service.registry.complete_operation(request.operation_id, "completed")
         self.service.registry.transition(request.task_id, "ready")
         self.service.registry.reserve_container(
             request.task_id, request.allocation_id,
@@ -2028,7 +2035,7 @@ class BrokerServiceTests(unittest.IsolatedAsyncioTestCase):
             side_effect=sqlite3.OperationalError("state write failed"),
         ):
             await self.service._handle_storage_assurance_loss(("inspector_unavailable",))
-        self.service.runtime.contain_recorded.assert_awaited_once_with(record["task_id"])
+        self.service.runtime.contain_recorded.assert_not_awaited()
         self.assertEqual(
             self.service.registry.container_record(record["task_id"])["lifecycle_state"],
             "owned",
@@ -2431,6 +2438,7 @@ class BrokerServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_claimed_operation_recovery_never_replays_mutation(self) -> None:
         prepared = claim("prepare", {})
         self.service.registry.authorize(prepared, sign_claim(prepared, CLAIM_PRIVATE))
+        self.service.registry.complete_operation(prepared.operation_id, "completed")
         self.service.registry.transition(prepared.task_id, "ready")
         operation = claim("write_file", {
             "path": "src/file.txt", "content": "new", "expected_sha256": None,

@@ -620,6 +620,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute/reserve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reserve Production Execution */
+        post: operations["reserve_production_execution_api_v1_logical_projects__project_id__production_tasks__task_id__execute_reserve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/prepare": {
         parameters: {
             query?: never;
@@ -750,6 +767,40 @@ export interface paths {
         put?: never;
         /** Request Task Reconciliation Evidence */
         post: operations["request_task_reconciliation_evidence_api_v1_operator_production_tasks__task_id__reconciliation_evidence_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/production-task-creation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Task Creation */
+        get: operations["get_task_creation_api_v1_production_task_creation_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/production-task-creation/acknowledge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Acknowledge Creation */
+        post: operations["acknowledge_creation_api_v1_production_task_creation_acknowledge_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1237,6 +1288,8 @@ export interface components {
         };
         /** ProductionTaskCreateRequest */
         ProductionTaskCreateRequest: {
+            /** Creation Generation */
+            creation_generation: number;
             /** Goal */
             goal: string;
             /** Idempotency Key */
@@ -1245,6 +1298,45 @@ export interface components {
             snapshot_id: string;
             /** Target Id */
             target_id: string;
+        };
+        /** ProductionTaskCreationAcknowledgeRequest */
+        ProductionTaskCreationAcknowledgeRequest: {
+            /** Generation */
+            generation: number;
+            /** Task Id */
+            task_id: string;
+        };
+        /** ProductionTaskCreationAcknowledgeResponse */
+        ProductionTaskCreationAcknowledgeResponse: {
+            /**
+             * Acknowledged
+             * @default true
+             * @constant
+             */
+            acknowledged: true;
+            /** Generation */
+            generation: number;
+        };
+        /** ProductionTaskCreationPendingResponse */
+        ProductionTaskCreationPendingResponse: {
+            /** Goal */
+            goal: string;
+            /** Idempotency Key */
+            idempotency_key: string;
+            /** Project Id */
+            project_id: string;
+            /** Snapshot Id */
+            snapshot_id: string;
+            /** Target Id */
+            target_id: string;
+            /** Task Id */
+            task_id: string;
+        };
+        /** ProductionTaskCreationResponse */
+        ProductionTaskCreationResponse: {
+            /** Generation */
+            generation: number;
+            pending: components["schemas"]["ProductionTaskCreationPendingResponse"] | null;
         };
         /** ProductionTaskDecisionRequest */
         ProductionTaskDecisionRequest: {
@@ -1279,6 +1371,12 @@ export interface components {
             created_at: number;
             /** Device Id */
             device_id: string;
+            /** Execution Requested */
+            execution_requested: boolean;
+            /** Execution Reservation Invalid */
+            execution_reservation_invalid: boolean;
+            /** Execution Reserved */
+            execution_reserved: boolean;
             /** Failure Code */
             failure_code: string | null;
             /** Goal */
@@ -1293,6 +1391,8 @@ export interface components {
             plan: {
                 [key: string]: unknown;
             } | null;
+            /** Preparation Requested */
+            preparation_requested: boolean;
             progress: components["schemas"]["ProductionTaskProgressResponse"];
             /** Project Id */
             project_id: string;
@@ -1344,6 +1444,13 @@ export interface components {
             state_version: number;
             /** Task Id */
             task_id: string;
+        };
+        /** ProductionTaskExecutionReservationRequest */
+        ProductionTaskExecutionReservationRequest: {
+            /** Expected State Version */
+            expected_state_version: number;
+            /** Idempotency Key */
+            idempotency_key: string;
         };
         /** ProductionTaskListResponse */
         ProductionTaskListResponse: {
@@ -3328,7 +3435,9 @@ export interface operations {
     cancel_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__cancel_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
             path: {
                 project_id: string;
                 task_id: string;
@@ -3364,7 +3473,9 @@ export interface operations {
     decide_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__decision_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
             path: {
                 project_id: string;
                 task_id: string;
@@ -3446,7 +3557,9 @@ export interface operations {
     execute_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__execute_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
             path: {
                 project_id: string;
                 task_id: string;
@@ -3479,10 +3592,50 @@ export interface operations {
             };
         };
     };
+    reserve_production_execution_api_v1_logical_projects__project_id__production_tasks__task_id__execute_reserve_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProductionTaskExecutionReservationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductionTaskCommandResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     prepare_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__prepare_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
             path: {
                 project_id: string;
                 task_id: string;
@@ -3685,8 +3838,12 @@ export interface operations {
     };
     inspect_task_reconciliation_api_v1_operator_production_tasks__task_id__reconciliation_get: {
         parameters: {
-            query?: never;
-            header?: never;
+            query: {
+                project_id: string;
+            };
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
             path: {
                 task_id: string;
             };
@@ -3736,8 +3893,12 @@ export interface operations {
     };
     decide_task_reconciliation_api_v1_operator_production_tasks__task_id__reconciliation_decision_post: {
         parameters: {
-            query?: never;
-            header?: never;
+            query: {
+                project_id: string;
+            };
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
             path: {
                 task_id: string;
             };
@@ -3800,8 +3961,12 @@ export interface operations {
     };
     request_task_reconciliation_evidence_api_v1_operator_production_tasks__task_id__reconciliation_evidence_post: {
         parameters: {
-            query?: never;
-            header?: never;
+            query: {
+                project_id: string;
+            };
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
             path: {
                 task_id: string;
             };
@@ -3858,6 +4023,81 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_task_creation_api_v1_production_task_creation_get: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductionTaskCreationResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    acknowledge_creation_api_v1_production_task_creation_acknowledge_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProductionTaskCreationAcknowledgeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductionTaskCreationAcknowledgeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

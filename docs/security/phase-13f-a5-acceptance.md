@@ -113,6 +113,26 @@ NO-GO/acceptance requirements. See the
 
 ## Matrix
 
+**2026-11-29 owner-IPC correction:** a deterministic in-memory registry test
+showed that an authenticated Broker peer could fabricate cleanup evidence.
+The non-activated owner proxy now refuses both normal slot release and
+reconciliation finish until independent physical custody is established.
+Historical owner-IPC compatibility results predate this refusal; the existing
+VFS build results and all live NO-GO classifications are unchanged.
+An uncertain Broker operation also blocks inspection-based absence claims,
+cleanup and registry slot release; this does not prove exclusive Broker-instance
+ownership or physical worker termination across a crash.
+The owner proxy now refuses peer assertions of worker completion and terminal
+task/container custody, unverified container reservation/binding and removal
+evidence, and uses its own clock for time-limited authority.
+The shared registry fences overlapping ordinary operations and the staging
+worker checks cancellation and deadlines between mutations. Pending or
+inconclusive Broker cleanup and inspection also retain durable custody fences
+across restart. Legacy pending releases acquire uncertain custody before
+quarantine, and slot reuse checks unresolved historical workers. These are
+deterministic refusal semantics, not independently observed termination,
+exclusive instance ownership or live acceptance.
+
 Current-run classifications below refer to the 2026-11-28 Class A continuation;
 earlier OFFLINE_VERIFIED descriptions remain historical evidence unless
 explicitly rerun. Every live column is still LIVE_EVIDENCE_REQUIRED /

@@ -210,6 +210,11 @@ class BrokerExecutionAdapter:
         self, owner: TaskOwner, operation_id: str, issued: IssuedBrokerClaim, exc: BrokerTransportRejected,
     ) -> dict[str, Any]:
         code = exc.code if isinstance(exc.code, str) and exc.code else "broker_rejected"
+        if issued.claim.tool_kind == "prepare":
+            self._uncertain(owner, operation_id, issued, "broker_prepare_allocation_unknown")
+            raise BrokerOutcomeUnknown(
+                "broker_prepare_allocation_unknown", "Broker may have allocated a slot before refusing preparation.",
+            ) from exc
         state = self._claim_state(issued)
         if state == "issued":
             # The Broker replied with an error before marking the operation running.
@@ -433,9 +438,14 @@ def _validate_result_schema(claim: Any, kind: str, arguments: dict[str, Any], re
             if not result["termination_evidence"] or not result["cleanup_evidence"]:
                 raise ValueError("remove evidence missing")
     elif kind in {"cancel", "terminate"}:
-        _exact(result, {"state", "termination_evidence"})
-        if result["state"] != "cleaning_up":
-            raise ValueError("cancel result mismatch")
+        if kind == "cancel" and result.get("cancelled_before_start") is True:
+            _exact(result, {"state", "cancelled_before_start"})
+            if result["state"] != "removed":
+                raise ValueError("cancel result mismatch")
+        else:
+            _exact(result, {"state", "termination_evidence"})
+            if result["state"] != "cleaning_up":
+                raise ValueError("cancel result mismatch")
     else:
         raise ValueError("unsupported kind")
 
