@@ -201,7 +201,7 @@ _RECONCILIATION_SCHEMA = (
 class MetadataDatabase:
     """Private, versioned browser-service metadata, separate from conversation history."""
 
-    SCHEMA_VERSION = 13
+    SCHEMA_VERSION = 14
 
     def __init__(self, data_root: Path) -> None:
         self.storage = ConversationStorage(data_root)
@@ -218,7 +218,7 @@ class MetadataDatabase:
                 raise ValueError("Web metadata must be a private regular file owned by this user")
         with self.connect() as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, self.SCHEMA_VERSION}:
+            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, self.SCHEMA_VERSION}:
                 raise ValueError("Unsupported web metadata schema version")
             if version == 0:
                 connection.executescript(
@@ -325,6 +325,9 @@ class MetadataDatabase:
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version == 12:
                 self._migrate_to_reconciliation_v13(connection)
+                current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if current_version == 13:
+                self._migrate_to_task_image_profile_v14(connection)
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version != self.SCHEMA_VERSION:
                 raise ValueError("Web metadata migration did not reach the current schema version")
@@ -825,6 +828,20 @@ class MetadataDatabase:
             for statement in _RECONCILIATION_SCHEMA:
                 connection.execute(statement)
             connection.execute("PRAGMA user_version = 13")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
+    @staticmethod
+    def _migrate_to_task_image_profile_v14(connection: sqlite3.Connection) -> None:
+        connection.execute("BEGIN EXCLUSIVE")
+        try:
+            if connection.execute("PRAGMA user_version").fetchone()[0] != 13:
+                connection.commit()
+                return
+            connection.execute("ALTER TABLE production_tasks ADD COLUMN image_profile_id TEXT")
+            connection.execute("PRAGMA user_version = 14")
             connection.commit()
         except BaseException:
             connection.rollback()

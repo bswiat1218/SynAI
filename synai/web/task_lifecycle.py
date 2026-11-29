@@ -105,12 +105,16 @@ class RunnerLimits:
 class WorkerRepository:
     """Planner/agent repository queries answered only by the supervised SnapshotWorker."""
 
-    def __init__(self, runner: ProductionTaskRunner, task: dict[str, Any], cancellation: threading.Event | None) -> None:
+    def __init__(
+        self, runner: ProductionTaskRunner, owner: TaskOwner, task: dict[str, Any], cancellation: threading.Event | None,
+    ) -> None:
         self.runner = runner
+        self.owner = owner
         self.task = task
         self.cancellation = cancellation
 
     def query(self, operation: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        self.runner.tasks.check_preparation(self.owner)
         return self.runner._worker(self.task, "query", {"operation": operation, "arguments": arguments}, self.cancellation)
 
 
@@ -204,6 +208,7 @@ class ProductionTaskRunner:
         self, owner: TaskOwner, task_id: str, cancellation: threading.Event | None,
     ) -> dict[str, Any]:
         try:
+            self.tasks.check_preparation(owner)
             task = self.tasks.task(task_id)
             manifest = self._manifest(task)
             if task["state"] == "awaiting_approval":
@@ -212,9 +217,12 @@ class ProductionTaskRunner:
                 verified = await run_worker_call(lambda: self._worker(task, "verify", {}, cancellation), cancellation)
                 if verified.get("verified_files") != len(manifest):
                     raise _Stop("failed", "snapshot_verification_failed", "Snapshot verification was incomplete.")
+                self.tasks.check_preparation(owner)
                 self.tasks.bind_snapshot(owner, {"verified_files": verified.get("verified_files")})
                 task = self.tasks.task(task_id)
-            context = await run_worker_call(lambda: self._context(task, cancellation), cancellation)
+            self.tasks.check_preparation(owner)
+            context = await run_worker_call(lambda: self._authorized_context(owner, task, cancellation, False), cancellation)
+            self.tasks.check_preparation(owner)
             if task["context_digest"] and digest_json(context.to_dict()) != task["context_digest"]:
                 raise _Stop("failed", "context_changed", "Snapshot context changed after it was recorded.")
             if task["state"] == "snapshot_bound":
@@ -222,7 +230,8 @@ class ProductionTaskRunner:
                 task = self.tasks.task(task_id)
             if task["state"] == "context_ready":
                 route = await self._routes(task, cancellation)
-                plan = await self._plan(task, context, manifest, route, cancellation)
+                self.tasks.check_preparation(owner)
+                plan = await self._plan(owner, task, context, manifest, route, cancellation)
                 self.tasks.record_plan(owner, plan.to_dict(), route)
                 task = self.tasks.task(task_id)
             if task["state"] != "planned":
@@ -242,7 +251,8 @@ class ProductionTaskRunner:
             self._fail_pre_admission(owner, outcome, "context_worker_failed", f"Snapshot worker failed: {exc.code}")
             return self.report(task_id)
         except DistributedError as exc:
-            self._fail_pre_admission(owner, "failed", exc.code, exc.public_message)
+            outcome = "cancelled" if exc.code == "task_cancelled" else "failed"
+            self._fail_pre_admission(owner, outcome, exc.code, exc.public_message)
             return self.report(task_id)
 
     # -- execution ---------------------------------------------------------------------------
@@ -266,7 +276,8 @@ class ProductionTaskRunner:
             current = await self._routes(task, cancellation)
             self.tasks.confirm_route(owner, current)
             self.tasks.live_check(task_id)
-            context = await run_worker_call(lambda: self._context(task, cancellation), cancellation)
+            context = await run_worker_call(lambda: self._authorized_context(owner, task, cancellation, False), cancellation)
+            self.tasks.check_preparation(owner)
             if digest_json(context.to_dict()) != task["context_digest"]:
                 raise _Stop("failed", "context_changed", "Snapshot context changed after approval.")
             self.tasks.admit(owner)
@@ -274,7 +285,8 @@ class ProductionTaskRunner:
             self._fail_pre_admission(owner, stop.outcome, stop.code, stop.message)
             return self.report(task_id)
         except DistributedError as exc:
-            self._fail_pre_admission(owner, "failed", exc.code, exc.public_message)
+            outcome = "cancelled" if exc.code == "task_cancelled" else "failed"
+            self._fail_pre_admission(owner, outcome, exc.code, exc.public_message)
             return self.report(task_id)
         except WorkerError as exc:
             if exc.code in {"worker_cleanup_unresolved", "worker_shutdown_unresolved"}:
@@ -330,7 +342,8 @@ class ProductionTaskRunner:
             self.tasks.advance(owner, "executing")
             plan = AgentPlan.from_dict(json.loads(task["plan_json"]))
             route = json.loads(task["route_json"])
-            context = await run_worker_call(lambda: self._context(task, cancellation), cancellation)
+            context = await run_worker_call(lambda: self._authorized_context(owner, task, cancellation, True), cancellation)
+            self.tasks.check_execution(owner)
             if digest_json(context.to_dict()) != task["context_digest"]:
                 raise _Stop("failed", "context_changed", "Snapshot context changed after approval.")
             for step in plan.steps:
@@ -389,7 +402,8 @@ class ProductionTaskRunner:
         except BrokerAdapterError as exc:
             return await self._cleanup(owner, state, "failed", _code(exc.code), exc.message)
         except DistributedError as exc:
-            return await self._cleanup(owner, state, "failed", _code(exc.code), exc.public_message)
+            outcome = "cancelled" if exc.code == "task_cancelled" else "failed"
+            return await self._cleanup(owner, state, outcome, _code(exc.code), exc.public_message)
         except asyncio.CancelledError:
             self._uncertain(owner, "execution_cancelled_in_flight", "Execution was cancelled during a Broker operation.")
             raise
@@ -496,13 +510,17 @@ class ProductionTaskRunner:
             ),
         )
         engine = ReviewEngine(SimpleNamespace(provider=self.provider), limits=self.review_limits)
+        self.tasks.check_execution(owner)
         try:
             summary, findings = await engine._review_model(
                 SimpleNamespace(cancellation=cancellation), request,
                 time.monotonic() + self.review_limits.max_review_seconds,
+                authority_check=lambda: self.tasks.check_execution(owner),
             )
         except _ReviewStop as stop:
+            self.tasks.check_execution(owner)
             return {"outcome": stop.outcome.value, "summary": str(stop)[:1024], "findings": 0, "blocking": 0, "details": []}
+        self.tasks.check_execution(owner)
         blocking = sum(1 for item in findings if item.blocking)
         outcome = (
             ReviewOutcome.CHANGES_REQUESTED if blocking
@@ -599,11 +617,13 @@ class ProductionTaskRunner:
     ) -> str:
         for _ in range(self.limits.max_tool_rounds):
             self._check(cancellation, state)
+            self.tasks.check_execution(owner)
             try:
                 async with asyncio.timeout(max(0.0, state.deadline - time.monotonic())):
                     content, calls = await self._chat(model, messages)
             except TimeoutError as exc:
                 raise _Stop("timed_out", "task_deadline", "Model call exceeded the execution deadline.") from exc
+            self.tasks.check_execution(owner)
             if not calls:
                 return content
             messages.append(Message("assistant", content, tool_calls=calls))
@@ -625,15 +645,15 @@ class ProductionTaskRunner:
             payload = {key: arguments.get(key)} if key else {}
             try:
                 result = await run_worker_call(
-                    lambda: self._worker(
-                        self.tasks.task(owner.task_id), "query", {"operation": name, "arguments": payload}, cancellation,
-                    ),
+                    lambda: self._intelligence_query(owner, name, payload, cancellation),
                     cancellation,
                 )
             except WorkerError as exc:
                 if exc.code in {"worker_cancelled", "worker_cleanup_unresolved", "worker_shutdown_unresolved"}:
                     raise
+                self.tasks.check_execution(owner)
                 return json.dumps({"error": f"worker_{exc.code}"})
+            self.tasks.check_execution(owner)
             return json.dumps(result, sort_keys=True)[:MAX_TOOL_OUTPUT_CHARACTERS]
         if name in UNSUPPORTED_AGENT_TOOLS or name not in SUPPORTED_AGENT_TOOLS:
             return json.dumps({"error": "tool_unsupported", "detail": UNSUPPORTED_AGENT_TOOLS.get(name, "unsupported")})
@@ -661,6 +681,23 @@ class ProductionTaskRunner:
                 return json.dumps({"error": exc.code})
             raise
         return json.dumps(result, sort_keys=True)
+
+    def _intelligence_query(
+        self, owner: TaskOwner, name: str, payload: dict[str, Any], cancellation: threading.Event | None,
+    ) -> dict[str, Any]:
+        self.tasks.check_execution(owner)
+        return self._worker(
+            self.tasks.task(owner.task_id), "query", {"operation": name, "arguments": payload}, cancellation,
+        )
+
+    def _authorized_context(
+        self, owner: TaskOwner, task: dict[str, Any], cancellation: threading.Event | None, admitted: bool,
+    ) -> ContextPackage:
+        if admitted:
+            self.tasks.check_execution(owner)
+        else:
+            self.tasks.check_preparation(owner)
+        return self._context(task, cancellation)
 
     async def _chat(self, model: str, messages: list[Message]) -> tuple[str, list[dict[str, Any]]]:
         chunks: list[str] = []
@@ -830,18 +867,18 @@ class ProductionTaskRunner:
         return route
 
     async def _plan(
-        self, task: dict[str, Any], context: ContextPackage, manifest: dict[str, Any],
+        self, owner: TaskOwner, task: dict[str, Any], context: ContextPackage, manifest: dict[str, Any],
         route: dict[str, Any], cancellation: threading.Event | None,
     ) -> AgentPlan:
         workspace = SnapshotPlanningWorkspace(
             manifest_paths=frozenset(manifest), manifest_digest=task["manifest_digest"],
-            repository=WorkerRepository(self, task, cancellation), label=f"snapshot:{task['snapshot_id']}",
+            repository=WorkerRepository(self, owner, task, cancellation), label=f"snapshot:{task['snapshot_id']}",
         )
         planner = Planner(self.provider, self.planner_limits)
         result = await planner.plan(PlanningRequest(
             task=task["goal"], context=context, available_capabilities=PLAN_CAPABILITIES,
             workspace=workspace, selected_model=route["planning"]["selected_model"],
-        ), cancellation)
+        ), cancellation, authority_check=lambda: self.tasks.check_preparation(owner))
         if not result.ok or result.plan is None:
             detail = "; ".join(issue.message for issue in result.errors)[:512] or "Planner returned no valid plan."
             raise _Stop("failed", "plan_invalid", detail)

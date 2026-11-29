@@ -132,7 +132,7 @@ describe("SynAI web foundation", () => {
       });
       if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
         task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: version,
-        target_id: "target", image_digest: "image", resource_profile: "small", failure_code: null,
+        target_id: "target", image_digest: "image", image_profile_id: "python-dev", resource_profile: "small", failure_code: null,
         plan: { goal: "Fix calculation", steps: [{ paths: ["app/calc.py"] }] },
         approval: { approval_id: "approval", decision: state === "awaiting_approval" ? "pending" : "approved",
           plan_digest: digest, authority_digest: "authority", image_profile_id: "python-dev",
@@ -151,6 +151,7 @@ describe("SynAI web foundation", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Execute approved task" })).toBeEnabled());
     await userEvent.click(screen.getByRole("button", { name: "Execute approved task" }));
     expect(await screen.findByText(/execution slot remains held/)).toBeInTheDocument();
+    expect(screen.getByText(/worker-custody proof must resolve ownership/)).toBeInTheDocument();
     expect(screen.getByText("No completed result is available.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Execute approved task" })).toBeDisabled();
     expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes("production-tasks") && options?.method === "POST")).toHaveLength(2);
@@ -198,6 +199,61 @@ describe("SynAI web foundation", () => {
     expect(screen.getByRole("button", { name: "Execute approved task" })).toBeDisabled();
     if (state === "completed") expect(screen.getByText("+fixed")).toBeInTheDocument();
     else expect(screen.getByText("No completed result is available.")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["awaiting_approval", "Deny plan", "decision", "python-dev"],
+    ["awaiting_approval", "Deny plan", "decision", null],
+    ["executing", "Cancel task", "cancel", "python-dev"],
+  ])("sends a deliberate %s action with the existing task authority", async (initialState, button, endpoint, profile) => {
+    const project = "a".repeat(32);
+    const task = "b".repeat(32);
+    const snapshot = "c".repeat(32);
+    let state = initialState;
+    let version = 1;
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+        schema_version: 1, admission_available: true, execution_available: true, targets: [],
+      });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [{
+        task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: version, failure_code: null,
+      }] });
+      if (url.endsWith(`/${endpoint}`) && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        expect(body.idempotency_key).toBeTruthy();
+        if (endpoint === "decision") expect(body).toMatchObject({ approve: false, approval_id: "approval", expected_plan_digest: "digest" });
+        state = endpoint === "decision" ? "denied" : "cancelled";
+        version += 1;
+        return jsonResponse({ task_id: task, state, state_version: version, new_request: true });
+      }
+      if (url.includes("/events?")) return jsonResponse({
+        task_id: task, project_id: project, state_version: version, has_more: false,
+        events: Array.from({ length: version }, (_, i) => ({ state_version: i + 1, to_state: state })),
+      });
+      if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
+        task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: version,
+        target_id: "target", image_profile_id: profile, failure_code: null,
+        plan: { goal: "Fix" }, approval: { approval_id: "approval", decision: "pending", plan_digest: "digest",
+          image_profile_id: "python-dev", expires_at: 4_000_000_000, scope: {} },
+        route_models: {}, progress: {}, result: null,
+      });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    const action = await screen.findByRole("button", { name: button });
+    expect(action).toBeEnabled();
+    if (profile === null) expect(screen.getByRole("button", { name: "Approve plan" })).toBeDisabled();
+    await userEvent.click(action);
+    await waitFor(() => expect(action).toBeDisabled());
+    expect(fetchMock.mock.calls.filter(([url, options]) => String(url).endsWith(`/${endpoint}`) && options?.method === "POST")).toHaveLength(1);
   });
 
   it("rejects a production task response for another project", async () => {

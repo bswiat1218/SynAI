@@ -30,8 +30,16 @@ These are production lifecycle records, not the older informational `/tasks`
 contract. Approval includes scope, immutable snapshot, model routes, plan and
 authority digests, target, image, image profile, resources and expiration.
 The existing authority rejects changes after approval; autonomous mode is not
-accepted. Profile binding was strengthened in the preceding increment, so old
-approvals fail closed. Creation-time profile pinning remains an open issue.
+accepted. New tasks pin the image profile at creation and refuse a changed
+target before gathering context or planning. Schema v14 leaves the creation
+profile unknown for pre-existing tasks rather than guessing it; those tasks
+cannot be prepared or admitted and must be replaced with a new task. Old
+approval records without the profile also fail closed. Preparation checks
+authority before each planner snapshot query. Execution checks ownership,
+durable cancellation and live authority around tool-loop model calls and
+intelligence queries, as well as review-model calls and context collection.
+These checks are point-in-time: an already in-flight model or worker request
+cannot be recalled.
 
 Controller recovery resumes only requests known not to have acquired an owner,
 serializes worker work, and classifies abandoned execution through existing
@@ -41,7 +49,10 @@ is unresolved, the task stays nonterminal and fenced: no safe independent
 worker-custody proof or settlement path is implemented yet. Likewise,
 Broker-only evidence cannot release a task after execution-owner recovery or
 unresolved worker cleanup. Existing reconciliation routes remain separately
-gated. No original project files are modified.
+gated. Target/profile drift after allocation can also prevent normal `remove`;
+it must be treated as uncertain, not as proven containment. A separately
+authorized exact-allocation cleanup path remains required. No original project
+files are modified.
 
 Results and diffs are bounded. A missing captured preimage is explicitly
 marked incomplete, with a bounded postimage preview rather than an applicable
@@ -65,7 +76,7 @@ there is no separately authorized operator discovery surface. Single-operator
 session authentication is not a separate operator role.
 
 The controlled integration and UI tests are not live-host proof. The unresolved
-worker-custody/settlement path, creation-time profile pin, cross-login operator
+worker-custody/settlement and exact-allocation cleanup paths, cross-login operator
 discovery, broader UI/integration coverage, full local discovery and
 independent-model security review remain open; see
 [verification](development/phase-13-verification.md).

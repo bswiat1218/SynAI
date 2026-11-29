@@ -22,12 +22,14 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from synai.coding_agent.policies import AutonomyPolicy, AutonomyPolicyConfig
+from synai.coding_agent.reviewer import ReviewEngine
 from synai.intelligence import worker_entry
 from synai.intelligence.worker_protocol import VERSION, WorkerError, authority as worker_authority
 from synai.models import ChatEvent, ModelInfo
 from synai.web.broker_adapter import (
     BrokerExecutionAdapter,
     BrokerRefused,
+    BrokerToolAdapter,
     BrokerTransportRejected,
     DisabledBrokerTransport,
     UnsupportedOperation,
@@ -41,7 +43,7 @@ from synai.web.task_authority import (
     TaskOwner,
     build_scope,
 )
-from synai.web.task_lifecycle import ProductionTaskRunner, RunnerLimits, discover_checks
+from synai.web.task_lifecycle import ProductionTaskRunner, RunnerLimits, WorkerRepository, discover_checks
 from tests import test_web_distributed
 from tests.broker_double import FakeBroker
 
@@ -464,15 +466,267 @@ class AuthorizationTests(ProductionTaskHarness):
                 pending_task, pending["approval_id"], principal_token_hash=self.web_principal, approve=True,
                 expected_plan_digest=pending["plan_digest"], decision_key="profile-decision-key",
             )
-        self.assertEqual(changed.exception.code, "approval_authority_changed")
+        self.assertEqual(changed.exception.code, "task_target_changed")
         self.tasks.targets[TARGET_ID] = self.target
         task_id, _ = self.approved()
         self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
         with self.assertRaises(DistributedError) as live:
             self.tasks.live_check(task_id)
-        self.assertEqual(live.exception.code, "approval_authority_changed")
+        self.assertEqual(live.exception.code, "task_target_changed")
         report = self.run_async(self.runner.execute(task_id))
-        self.assertEqual((report["state"], report["failure_code"]), ("failed", "approval_authority_changed"))
+        self.assertEqual((report["state"], report["failure_code"]), ("failed", "task_target_changed"))
+        self.assertEqual(self.broker.requests, [])
+
+    def test_creation_pins_image_profile_before_planning(self):
+        task_id = self.create()
+        self.assertEqual(self.tasks.task(task_id)["image_profile_id"], "python-dev")
+        self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
+        report = self.run_async(self.runner.prepare(task_id))
+        self.assertEqual((report["state"], report["failure_code"]), ("failed", "task_target_changed"))
+        self.assertEqual(self.worker.calls, [])
+        self.assertEqual(self.provider.prompts, [])
+        self.assertEqual(self.broker.requests, [])
+
+    def test_creation_replay_survives_target_removal(self):
+        task_id = self.create()
+        del self.tasks.targets[TARGET_ID]
+        self.assertEqual(self.create(), task_id)
+        with self.assertRaises(DistributedError) as refused:
+            self.create("new-target-key-01")
+        self.assertEqual(refused.exception.code, "execution_target_unknown")
+
+    def test_profile_drift_during_snapshot_verification_blocks_context_and_planner(self):
+        task_id = self.create()
+        original = self.worker.run
+
+        def change_profile(*args, **kwargs):
+            output = original(*args, **kwargs)
+            if output["kind"] == "verify":
+                self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
+            return output
+
+        self.worker.run = change_profile
+        report = self.run_async(self.runner.prepare(task_id))
+        self.assertEqual((report["state"], report["failure_code"]), ("failed", "task_target_changed"))
+        self.assertEqual(self.worker.calls, ["verify"])
+        self.assertEqual(self.provider.prompts, [])
+        self.assertEqual(self.broker.requests, [])
+
+    def test_cancellation_during_snapshot_verification_blocks_context_and_planner(self):
+        task_id = self.create()
+        original = self.worker.run
+
+        def cancel_after_verify(*args, **kwargs):
+            output = original(*args, **kwargs)
+            if output["kind"] == "verify":
+                self.tasks.request_command(task_id, self.web_principal, "cancel", "verify-cancel-key")
+            return output
+
+        self.worker.run = cancel_after_verify
+        report = self.run_async(self.runner.prepare(task_id))
+        self.assertEqual((report["state"], report["failure_code"]), ("cancelled", "task_cancelled"))
+        self.assertEqual(self.worker.calls, ["verify"])
+        self.assertEqual(self.provider.prompts, [])
+
+    def test_cancellation_between_check_and_snapshot_binding_is_cancelled(self):
+        task_id = self.create()
+        bind_snapshot = self.tasks.bind_snapshot
+
+        def cancel_before_bind(owner, verification):
+            self.tasks.request_command(task_id, self.web_principal, "cancel", "bind-cancel-key")
+            return bind_snapshot(owner, verification)
+
+        with mock.patch.object(self.tasks, "bind_snapshot", side_effect=cancel_before_bind):
+            report = self.run_async(self.runner.prepare(task_id))
+        self.assertEqual((report["state"], report["failure_code"]), ("cancelled", "task_cancelled"))
+        self.assertEqual(self.worker.calls, ["verify"])
+
+    def test_cancellation_during_worker_failure_is_recorded_transactionally(self):
+        task_id = self.create()
+
+        def cancel_and_fail(*args, **kwargs):
+            self.tasks.request_command(task_id, self.web_principal, "cancel", "worker-error-cancel")
+            raise WorkerError("query_failed")
+
+        with mock.patch.object(self.worker, "run", side_effect=cancel_and_fail):
+            report = self.run_async(self.runner.prepare(task_id))
+        self.assertEqual((report["state"], report["failure_code"]), ("cancelled", "task_cancelled"))
+
+    def test_unresolved_worker_blocks_pre_admission_cancellation_with_live_owner(self):
+        task_id = self.create()
+        owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+        self.tasks.mark_pre_admission_worker_unresolved(owner)
+        self.tasks.request_command(task_id, self.web_principal, "cancel", "unresolved-owner-cancel")
+        with self.assertRaises(DistributedError) as refused:
+            self.tasks.fail_before_admission(owner, "failed", "context_worker_failed", "Worker failed.")
+        self.assertEqual(refused.exception.code, "worker_cleanup_unresolved")
+        self.assertEqual(self.tasks.task(task_id)["state"], "created")
+
+    def test_profile_drift_during_planning_blocks_validation_and_retry(self):
+        task_id = self.create()
+        original = self.provider.chat
+        planning_calls = 0
+
+        async def change_profile(model, messages, tools):
+            nonlocal planning_calls
+            if messages[0].content.startswith(PLANNER_PREFIX):
+                planning_calls += 1
+                self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
+                yield ChatEvent(content="invalid plan", done=True)
+            else:
+                async for event in original(model, messages, tools):
+                    yield event
+
+        self.provider.chat = change_profile
+        report = self.run_async(self.runner.prepare(task_id))
+        self.assertEqual((report["state"], report["failure_code"]), ("failed", "task_target_changed"))
+        self.assertEqual(planning_calls, 1)
+        self.assertEqual(self.broker.requests, [])
+
+    def test_profile_drift_fences_each_snapshot_symbol_query(self):
+        task_id = self.create()
+        owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+        repository = WorkerRepository(self.runner, owner, self.tasks.task(task_id), None)
+        repository.query("find_symbol", {"name": "add"})
+        self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
+        with self.assertRaises(DistributedError) as refused:
+            repository.query("find_symbol", {"name": "other"})
+        self.assertEqual(refused.exception.code, "task_target_changed")
+        self.assertEqual(self.worker.calls, ["query"])
+        self.tasks.release_owner(owner)
+
+    def test_execution_query_rejects_profile_drift_during_worker_call(self):
+        task_id, _ = self.approved()
+        owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+        self.tasks.admit(owner)
+        tools = BrokerToolAdapter(self.adapter, owner, {})
+        run = self.worker.run
+
+        def drift_after_query(*args, **kwargs):
+            result = run(*args, **kwargs)
+            self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
+            return result
+
+        with mock.patch.object(self.worker, "run", side_effect=drift_after_query):
+            with self.assertRaises(DistributedError) as refused:
+                self.run_async(self.runner._invoke(owner, tools, "find_symbol", {"name": "add"}, "step-1", None))
+        self.assertEqual(refused.exception.code, "task_target_changed")
+        self.assertEqual(self.worker.calls.count("query"), 1)
+
+    def test_execution_query_rechecks_authority_after_worker_error(self):
+        task_id, _ = self.approved()
+        owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+        self.tasks.admit(owner)
+        tools = BrokerToolAdapter(self.adapter, owner, {})
+
+        def drift_and_fail(*args, **kwargs):
+            self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
+            raise WorkerError("query_failed")
+
+        with mock.patch.object(self.worker, "run", side_effect=drift_and_fail):
+            with self.assertRaises(DistributedError) as refused:
+                self.run_async(self.runner._invoke(owner, tools, "find_symbol", {"name": "add"}, "step-1", None))
+        self.assertEqual(refused.exception.code, "task_target_changed")
+
+    def test_execution_query_rejects_stale_owner_and_durable_cancellation(self):
+        task_id, _ = self.approved()
+        owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+        self.tasks.admit(owner)
+        tools = BrokerToolAdapter(self.adapter, owner, {})
+        self.tasks.request_command(task_id, self.web_principal, "cancel", "query-cancel-key")
+        with self.assertRaises(DistributedError) as cancelled:
+            self.run_async(self.runner._invoke(owner, tools, "find_symbol", {"name": "add"}, "step-1", None))
+        self.assertEqual(cancelled.exception.code, "task_cancelled")
+        self.tasks.release_owner(owner)
+        with self.assertRaises(DistributedError) as stale:
+            self.run_async(self.runner._invoke(owner, tools, "find_symbol", {"name": "add"}, "step-1", None))
+        self.assertEqual(stale.exception.code, "task_owner_stale")
+        self.assertNotIn("query", self.worker.calls)
+
+    def test_profile_drift_during_model_call_prevents_tool_dispatch(self):
+        task_id, _ = self.approved()
+        self.provider.on_step = lambda: self.tasks.targets.update({
+            TARGET_ID: ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small"),
+        })
+        report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual(report["state"], "uncertain")
+        self.assertFalse(any(request["kind"] == "read_file" for request in self.broker.requests))
+
+    def test_profile_drift_after_broker_start_blocks_admitted_context(self):
+        task_id, _ = self.approved()
+        context = self.runner._authorized_context
+        contexts_before = self.worker.calls.count("context")
+
+        def drift_before_context(owner, task, cancellation, admitted):
+            if admitted:
+                self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
+            return context(owner, task, cancellation, admitted)
+
+        with mock.patch.object(self.runner, "_authorized_context", side_effect=drift_before_context):
+            report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual(report["state"], "uncertain")
+        self.assertEqual(self.worker.calls.count("context"), contexts_before + 1)
+        self.assertFalse(any(prefix.startswith(STEP_PREFIX) for prefix, _ in self.provider.prompts))
+
+    def test_profile_drift_after_review_source_read_prevents_review_model_call(self):
+        task_id, _ = self.approved()
+        execute = self.adapter.execute
+
+        async def drift_after_read(owner, kind, arguments, **kwargs):
+            result = await execute(owner, kind, arguments, **kwargs)
+            if kind == "read_file" and kwargs.get("step_id") == "review":
+                self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
+            return result
+
+        with mock.patch.object(self.adapter, "execute", side_effect=drift_after_read):
+            report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual(report["state"], "uncertain")
+        self.assertFalse(any(prefix.startswith(REVIEW_PREFIX) for prefix, _ in self.provider.prompts))
+
+    def test_review_retry_is_fenced_after_profile_drift(self):
+        task_id, _ = self.approved()
+        chat = self.provider.chat
+        review_calls = 0
+
+        async def drift_during_review(model, messages, tools):
+            nonlocal review_calls
+            if messages[0].content.startswith(REVIEW_PREFIX):
+                review_calls += 1
+                self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
+                yield ChatEvent(content="invalid review", done=True)
+            else:
+                async for event in chat(model, messages, tools):
+                    yield event
+
+        self.provider.chat = drift_during_review
+        report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual(report["state"], "uncertain")
+        self.assertEqual(review_calls, 1)
+
+    def test_cancellation_during_review_model_prevents_completion(self):
+        task_id, _ = self.approved()
+        review_model = ReviewEngine._review_model
+
+        async def cancel_after_review(engine, *args, **kwargs):
+            result = await review_model(engine, *args, **kwargs)
+            self.tasks.request_command(task_id, self.web_principal, "cancel", "review-cancel-key")
+            return result
+
+        with mock.patch.object(ReviewEngine, "_review_model", autospec=True, side_effect=cancel_after_review):
+            report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual(report["state"], "cancelled")
+        self.assertFalse(any(request["kind"] == "complete" for request in self.broker.requests))
+
+    def test_legacy_task_with_unknown_creation_profile_fails_closed(self):
+        task_id, _ = self.approved()
+        with self.database.connect() as connection:
+            connection.execute("ALTER TABLE production_tasks DROP COLUMN image_profile_id")
+            connection.execute("PRAGMA user_version = 13")
+            connection.commit()
+        self.database.initialize()
+        self.assertIsNone(self.tasks.task(task_id)["image_profile_id"])
+        report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual((report["state"], report["failure_code"]), ("failed", "task_target_changed"))
         self.assertEqual(self.broker.requests, [])
 
     def test_admission_uses_approved_image_profile_even_if_target_changes_during_admission(self):

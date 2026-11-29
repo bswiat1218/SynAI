@@ -1284,7 +1284,8 @@ function TaskInspection({ projectId, taskId, enabled, onChange }: { projectId: s
   const action = async (command: "prepare" | "execute" | "cancel" | "approve" | "deny") => {
     if (!detail || detail.cancellation_requested || detail.failure_code === "worker_cleanup_unresolved" || error || !enabled || !auth.csrfToken || busy) return;
     const approval = detail.approval;
-    if ((command === "approve" || command === "deny") && (!approval || detail.state !== "awaiting_approval" || !detail.plan || !approval.image_profile_id || approval.expires_at * 1000 <= Date.now())) return;
+    if ((command === "approve" || command === "deny") && (!approval || approval.decision !== "pending" || detail.state !== "awaiting_approval" || !detail.plan || approval.expires_at * 1000 <= Date.now())) return;
+    if (command === "approve" && (!detail.image_profile_id || approval?.image_profile_id !== detail.image_profile_id)) return;
     if (!window.confirm(command === "approve"
       ? `Approve the displayed plan ${approval?.plan_digest} for snapshot ${detail.snapshot_id} and target ${detail.target_id}?`
       : `${command === "deny" ? "Deny the displayed plan" : `${command[0].toUpperCase()}${command.slice(1)} this task`}?`)) return;
@@ -1309,8 +1310,9 @@ function TaskInspection({ projectId, taskId, enabled, onChange }: { projectId: s
       setBusy(false);
     }
   };
-  const approvalReady = !!detail?.approval && detail.approval.decision === "pending" && !!detail.approval.image_profile_id
+  const decisionReady = !!detail?.approval && detail.approval.decision === "pending"
     && detail.approval.expires_at * 1000 > Date.now() && detail.state === "awaiting_approval" && !!detail.plan;
+  const approvalReady = decisionReady && !!detail?.image_profile_id && detail.approval?.image_profile_id === detail.image_profile_id;
   const cancellable = !!detail && ["created", "snapshot_bound", "context_ready", "planned", "awaiting_approval", "approved", "admitted", "executing", "verifying", "repairing", "reviewing", "collecting"].includes(detail.state);
   const unavailable = !detail || detail.cancellation_requested || detail.failure_code === "worker_cleanup_unresolved"
     || !!error || !enabled || !auth.csrfToken || busy;
@@ -1323,12 +1325,12 @@ function TaskInspection({ projectId, taskId, enabled, onChange }: { projectId: s
     <ResourceMessage loading={!detail && !error} error={error} stale={!!detail} />
     {detail && <>
       <StatusMessage tone={detail.state === "uncertain" || detail.failure_code === "worker_cleanup_unresolved" ? "error" : "neutral"} title={statusTitle}>
-        {detail.state === "uncertain" ? "The execution slot remains held until operator reconciliation proves removal. Do not retry the task." : detail.failure_code === "worker_cleanup_unresolved" ? "Worker ownership is unresolved. Do not retry without independent cleanup proof." : pendingCancellation ? "Cancellation is recorded; worker and execution cleanup have not been confirmed." : detail.failure_code ?? `Task ${detail.task_id} · version ${detail.state_version}`}
+        {detail.state === "uncertain" ? "The execution slot remains held. Operator reconciliation and any required worker-custody proof must resolve ownership before release. Do not retry the task." : detail.failure_code === "worker_cleanup_unresolved" ? "Worker ownership is unresolved. Do not retry without independent cleanup proof." : pendingCancellation ? "Cancellation is recorded; worker and execution cleanup have not been confirmed." : detail.failure_code ?? `Task ${detail.task_id} · version ${detail.state_version}`}
       </StatusMessage>
       <div className="task-actions">
         <Button type="button" variant="secondary" disabled={unavailable || detail.state !== "created"} onClick={() => void action("prepare")}>Prepare plan</Button>
         <Button type="button" disabled={unavailable || !approvalReady} onClick={() => void action("approve")}>Approve plan</Button>
-        <Button type="button" variant="secondary" disabled={unavailable || !approvalReady} onClick={() => void action("deny")}>Deny plan</Button>
+        <Button type="button" variant="secondary" disabled={unavailable || !decisionReady} onClick={() => void action("deny")}>Deny plan</Button>
         <Button type="button" variant="secondary" disabled={unavailable || detail.state !== "approved"} onClick={() => void action("execute")}>Execute approved task</Button>
         <Button type="button" variant="secondary" disabled={unavailable || !cancellable} onClick={() => void action("cancel")}>Cancel task</Button>
       </div>
@@ -1338,7 +1340,7 @@ function TaskInspection({ projectId, taskId, enabled, onChange }: { projectId: s
       <pre className="task-json">{JSON.stringify({
         project: detail.project_id, snapshot: detail.snapshot_id, manifest_digest: detail.manifest_digest,
         device: detail.device_id, binding: detail.binding_id, target: detail.target_id, image_digest: detail.image_digest,
-        image_profile: detail.approval?.image_profile_id ?? null, resource_profile: detail.resource_profile,
+        image_profile: detail.image_profile_id, resource_profile: detail.resource_profile,
         route_models: detail.route_models, plan_digest: detail.approval?.plan_digest ?? null,
         authority_digest: detail.approval?.authority_digest ?? null, approval_expires_at: detail.approval?.expires_at ?? null,
       }, null, 2)}</pre>

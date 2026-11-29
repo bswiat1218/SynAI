@@ -408,6 +408,7 @@ class ProductionTaskDetailResponse(ProductionTaskSummaryResponse):
     goal: str = Field(max_length=16_384)
     target_id: str
     image_digest: str
+    image_profile_id: str | None
     resource_profile: str
     cancellation_requested: bool
     plan: dict[str, object] | None

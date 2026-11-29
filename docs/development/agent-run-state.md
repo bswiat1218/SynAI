@@ -1,5 +1,55 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Phase 13F-E profile pin continuation — 2026-11-29T07:16Z
+
+- **Baseline.** Continued from clean local commit
+  `ace9ba8233fcd14038b41d3346b7fc7d8dd1d6e8`; no push or runtime authorization.
+- **Changes.** Schema v14 pins image profile when new tasks are created;
+  legacy records retain an unknown pin and fail closed. Profile drift blocks
+  snapshot context and planner calls when observed, approval and admission.
+  Matching creation replays survive target removal. Detail/approval UI and
+  generated contracts expose the pinned profile.
+- **Evidence.** Python 3.12.3:
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_production_tasks
+  tests.test_web_production_tasks tests.test_task_reconciliation
+  tests.test_web_openapi`: 107 passed.
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_web_distributed
+  tests.test_web_foundation`: 104 passed. `cd web && npm run typecheck &&
+  npm test -- --reporter=dot && npm run build`: passed, 22 frontend tests.
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_planner`: 40 passed.
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_web_chat
+  tests.test_web_coordination tests.test_web_snapshot_journal
+  tests.test_broker_transport tests.test_index_worker`: 122 passed.
+  Task/API/reconciliation/OpenAPI/planner regression batch: 156 passed before
+  the later review-retry and transactional cancellation changes. The same
+  batch plus `tests.test_coding_agent_reviewer` then passed 191 tests before
+  the final pre-admission cancellation-outcome fix, and 192 after it:
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_production_tasks
+  tests.test_web_production_tasks tests.test_task_reconciliation
+  tests.test_web_openapi tests.test_planner tests.test_coding_agent_reviewer`.
+  Two focused unresolved-worker/cancellation tests subsequently passed.
+  These are offline results, not host qualification.
+- **Review and open work.** A focused static security reviewer found profile
+  drift can prevent ordinary Broker cleanup after allocation; this is
+  conservatively uncertain, not containment. Exact-allocation cleanup with
+  separately authorized authority, worker-custody settlement, cross-login
+  operator discovery, broader integration coverage, independent-model review,
+  full discovery and runtime qualification remain open. No bypass or host
+  action was authorized. Profile checks now precede planning attempts,
+  validation and each planner query. Execution checks ownership, cancellation
+  and live authority around model calls, including review retries, intelligence
+  queries and context collection. Cancellation is resolved transactionally
+  without releasing an unresolved worker. Checks are point-in-time; already
+  in-flight requests cannot be recalled.
+  An attempted full discovery with repository-local scratch was stopped after
+  recognizing that Core fixtures must remain outside the checkout; its
+  interrupted fixture was removed. It provides no full-suite result.
+  The focused review rechecked the final cancellation-outcome fix and found no
+  concrete regression; its unresolved-worker test gap was then covered locally.
+- **Next action.** Design and review durable worker-custody proof and a safe,
+  separately authorized exact-allocation cleanup path. Preserve the fixed
+  production NO-GO while these are unresolved.
+
 ## Phase 13F-E lifecycle continuation — 2026-11-29T06:54Z
 
 - **Scope and baseline.** The active user request and
@@ -25,8 +75,9 @@
   pre-admission owner and unresolved worker remain nonterminal; a recovered
   execution cannot be released on Broker evidence alone. A durable,
   independently enforced worker-custody and settlement protocol remains
-  unimplemented. Creation-time image-profile pinning, cross-login operator
-  discovery and broader adversarial UI/API tests remain open. No GO decision
+  unimplemented. At this checkpoint, creation-time image-profile pinning,
+  cross-login operator discovery and broader adversarial UI/API tests remained
+  open; profile pinning is addressed by the continuation above. No GO decision
   for production or claim of finished offline milestone.
 - **Next action.** Design and review worker-custody proof and recovery
   settlement without trusting a same-UID-replaceable lease, then add

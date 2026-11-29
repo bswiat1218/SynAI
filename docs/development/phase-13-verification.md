@@ -6,13 +6,49 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Phase 13F-E creation-profile pin — 2026-11-29
+
+Schema v14 pins the target image profile at creation; pre-existing tasks
+without that pin fail closed rather than inheriting current configuration.
+The [API/design note](../phase-13f-e-agent-tasks.md) describes the migration
+and limitations. Python 3.12.3 task/API/reconciliation/OpenAPI batch: 107
+passed; distributed/foundation batch: 104 passed; planner: 40 passed.
+The final task/API/reconciliation/OpenAPI/planner/reviewer batch passed 192:
+`.venv-3.12-ubuntu/bin/python -m unittest tests.test_production_tasks
+tests.test_web_production_tasks tests.test_task_reconciliation
+tests.test_web_openapi tests.test_planner tests.test_coding_agent_reviewer`.
+Two later focused unresolved-worker/cancellation tests also passed.
+The Chat, coordination, snapshot-journal, Broker transport and index-worker
+batch ran 122 tests successfully:
+`.venv-3.12-ubuntu/bin/python -m unittest tests.test_web_chat
+tests.test_web_coordination tests.test_web_snapshot_journal
+tests.test_broker_transport tests.test_index_worker`.
+Frontend typecheck, 22 tests and production build passed. A later attempted
+full discovery with repository-local scratch was stopped after recognizing
+that Core fixtures must remain outside the checkout; its interrupted fixture
+was removed. The earlier full discovery failure is documented below;
+deterministic-native CI was not rerun. Static security review found drift
+during allocation may prevent normal cleanup; this remains uncertain and
+requires a separately authorized cleanup design. Reviewer findings led to
+per-query preparation checks and execution ownership, cancellation and
+authority checks around model calls including review retries, intelligence
+queries and context collection. Cancellation is resolved transactionally,
+without releasing an unresolved worker. These checks are point-in-time;
+already in-flight model and worker requests cannot be recalled.
+The focused static reviewer rechecked the final cancellation-outcome fix and
+found no concrete regression; its unresolved-worker test gap was subsequently
+covered locally.
+Neither independent-model nor real-host qualification was established.
+Production execution remains **NO-GO**.
+
 ## Phase 13F-E lifecycle API and workbench increment — 2026-11-29
 
-**PARTIALLY COMPLETE — EXTERNAL ACCEPTANCE BLOCKED.** The offline milestone
-is also unfinished: snapshot-worker custody and settlement after an expired
-owner have no independently enforced proof, creation-time image-profile
-pinning and cross-login operator discovery remain open, and broader
-adversarial UI/API coverage and independently verified review are outstanding.
+**PARTIALLY COMPLETE — EXTERNAL ACCEPTANCE BLOCKED.** At this checkpoint the
+offline milestone was also unfinished: snapshot-worker custody and settlement
+after an expired owner had no independently enforced proof, creation-time
+image-profile pinning and cross-login operator discovery were open, and broader
+adversarial UI/API coverage and independently verified review were outstanding.
+The later profile-pin increment above resolves creation-time pinning.
 Production Broker and real task execution remain **NO-GO**.
 
 The [API/design notes](../phase-13f-e-agent-tasks.md) describe the

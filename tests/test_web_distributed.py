@@ -2692,13 +2692,14 @@ class DistributedFoundationTests(unittest.TestCase):
                 "production_reconciliation_requests",
             ):
                 connection.execute(f"DROP TABLE {table}")
+            connection.execute("ALTER TABLE production_tasks DROP COLUMN image_profile_id")
             connection.execute("PRAGMA user_version = 12")
         self.database.initialize()
         with self.database.connect() as connection:
             tables = {
                 row["name"] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
             }
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 13)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], MetadataDatabase.SCHEMA_VERSION)
         self.assertLessEqual(reconciliation | {"production_tasks", "production_execution_slot"}, tables)
 
     def test_snapshot_staging_schema_upgrade_preserves_existing_snapshots(self) -> None:

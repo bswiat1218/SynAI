@@ -8,6 +8,7 @@ import math
 import re
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
@@ -1222,6 +1223,8 @@ class ReviewEngine:
         request: ReviewInput,
         review: ReviewRequest,
         deadline: float,
+        *,
+        authority_check: Callable[[], None] | None = None,
     ) -> tuple[str, tuple[ReviewFinding, ...]]:
         payload = json.dumps(review.to_payload(), ensure_ascii=True, sort_keys=True)
         system_prompt = (
@@ -1258,34 +1261,45 @@ class ReviewEngine:
         for attempt in range(self.limits.max_attempts):
             self._check_cancelled(request)
             self._check_deadline(deadline)
+            if authority_check is not None:
+                authority_check()
             try:
                 raw = await self._collect_response(
                     request, review.model, messages, deadline,
                 )
-                self._check_cancelled(request)
-                try:
-                    parsed = self._parse_response(raw, review)
-                    self._check_cancelled(request)
-                    return parsed
-                except ValueError as exc:
-                    parse_error = str(exc)
-                    if attempt + 1 >= self.limits.max_attempts:
-                        break
-                    retry_message = (
-                        "The previous response failed strict JSON/schema/evidence validation: "
-                        f"{parse_error[:512]}. Return only a corrected JSON object matching "
-                        "the exact schema; do not add markdown or unsupported fields."
-                    )
-                    if sum(len(message.content) for message in messages) + len(retry_message) > (
-                        self.limits.max_context_characters
-                    ):
-                        raise _ReviewStop(
-                            ReviewOutcome.BLOCKED,
-                            "Structured-output retry exceeds the configured context limit.",
-                        )
-                    messages = [*messages, Message("user", retry_message)]
             except asyncio.CancelledError:
                 raise
+            except _ReviewStop:
+                raise
+            except Exception as exc:
+                raise _ReviewStop(
+                    ReviewOutcome.ERROR,
+                    f"Review provider failed: {str(exc)[:1024]}",
+                ) from exc
+            if authority_check is not None:
+                authority_check()
+            self._check_cancelled(request)
+            try:
+                parsed = self._parse_response(raw, review)
+                self._check_cancelled(request)
+                return parsed
+            except ValueError as exc:
+                parse_error = str(exc)
+                if attempt + 1 >= self.limits.max_attempts:
+                    break
+                retry_message = (
+                    "The previous response failed strict JSON/schema/evidence validation: "
+                    f"{parse_error[:512]}. Return only a corrected JSON object matching "
+                    "the exact schema; do not add markdown or unsupported fields."
+                )
+                if sum(len(message.content) for message in messages) + len(retry_message) > (
+                    self.limits.max_context_characters
+                ):
+                    raise _ReviewStop(
+                        ReviewOutcome.BLOCKED,
+                        "Structured-output retry exceeds the configured context limit.",
+                    )
+                messages = [*messages, Message("user", retry_message)]
             except _ReviewStop:
                 raise
             except Exception as exc:

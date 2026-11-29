@@ -8,6 +8,7 @@ import json
 import re
 import stat
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
@@ -337,6 +338,7 @@ class Planner:
 
     async def plan(
         self, request: PlanningRequest, cancellation: threading.Event | None = None,
+        *, authority_check: Callable[[], None] | None = None,
     ) -> PlanningResult:
         if not isinstance(request, PlanningRequest):
             issue = PlanningIssue(
@@ -370,6 +372,8 @@ class Planner:
         for attempt in range(1, self.limits.max_planning_attempts + 1):
             if cancellation and cancellation.is_set():
                 return self._cancelled(request, attempt - 1, provider_name, context_hash)
+            if authority_check is not None:
+                authority_check()
             try:
                 messages, attempt_context_truncated = self._messages(
                     request, feedback, previous_output,
@@ -402,6 +406,8 @@ class Planner:
                 )
             if cancellation and cancellation.is_set():
                 return self._cancelled(request, attempt, provider_name, context_hash)
+            if authority_check is not None:
+                authority_check()
             previous_output = output
             try:
                 parse = lambda: self._parse_validate(

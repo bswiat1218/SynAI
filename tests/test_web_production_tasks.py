@@ -92,6 +92,7 @@ class ProductionTaskReadRoutesTests(ProductionTaskApiHarness):
         self.assertEqual(body["approval"]["plan_digest"], approval["plan_digest"])
         self.assertEqual(body["approval"]["scope"], approval["scope"])
         self.assertEqual(body["approval"]["image_profile_id"], self.target.image_profile_id)
+        self.assertEqual(body["image_profile_id"], self.target.image_profile_id)
         self.assertEqual(body["plan"]["steps"][0]["paths"], ["app/calc.py"])
         self.assertEqual(body["route_models"]["implementation"], "coder")
         self.assertIsNone(body["result"])

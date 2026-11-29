@@ -292,13 +292,8 @@ class ProductionTaskAuthority:
                 "autonomy_mode_unsupported",
                 "Production tasks currently require SUPERVISED plan approval.", 422,
             )
-        if mode not in self.policy.configuration.permitted_modes:
-            raise DistributedError("autonomy_mode_unsupported", "Trusted policy does not permit this mode.", 403)
         if not _ID.fullmatch(str(project_id)) or not _ID.fullmatch(str(snapshot_id)):
             raise DistributedError("task_request_invalid", "Project or snapshot identity is invalid.", 422)
-        target = self.targets.get(target_id)
-        if target is None:
-            raise DistributedError("execution_target_unknown", "Execution target is not configured.", 404)
         request_digest = digest_json({
             "principal": principal, "project_id": project_id, "snapshot_id": snapshot_id,
             "goal": goal, "mode": mode.value, "target_id": target_id,
@@ -312,6 +307,11 @@ class ProductionTaskAuthority:
                 if not hmac.compare_digest(previous["request_digest"], request_digest):
                     raise DistributedError("idempotency_conflict", "Idempotency key was used for a different task.", 409)
                 return previous["task_id"]
+            if mode not in self.policy.configuration.permitted_modes:
+                raise DistributedError("autonomy_mode_unsupported", "Trusted policy does not permit this mode.", 403)
+            target = self.targets.get(target_id)
+            if target is None:
+                raise DistributedError("execution_target_unknown", "Execution target is not configured.", 404)
             snapshot = connection.execute(
                 "SELECT * FROM immutable_snapshots WHERE snapshot_id = ? AND project_id = ? "
                 "AND state = 'available' AND expires_at > ?",
@@ -336,15 +336,15 @@ class ProductionTaskAuthority:
             connection.execute(
                 "INSERT INTO production_tasks(task_id, project_id, device_id, binding_id, snapshot_id, "
                 "manifest_digest, principal_digest, goal, goal_digest, autonomy_mode, policy_version, "
-                "policy_fingerprint, target_id, image_digest, resource_profile, state, state_version, "
+                "policy_fingerprint, target_id, image_digest, image_profile_id, resource_profile, state, state_version, "
                 "creation_key, request_digest, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'supervised', ?, ?, ?, ?, ?, 'created', 1, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'supervised', ?, ?, ?, ?, ?, ?, 'created', 1, ?, ?, ?, ?)",
                 (
                     task_id, project_id, snapshot["device_id"], snapshot["binding_id"], snapshot_id,
                     snapshot["manifest_digest"], principal, goal,
                     hashlib.sha256(goal.encode("utf-8")).hexdigest(), POLICY_VERSION,
                     self.policy.fingerprint, target.target_id, target.image_digest,
-                    target.resource_profile_id, idempotency_key, request_digest, timestamp, timestamp,
+                    target.image_profile_id, target.resource_profile_id, idempotency_key, request_digest, timestamp, timestamp,
                 ),
             )
             self._event(connection, task_id, 1, "created", "created", 0, {"request_digest": request_digest}, timestamp)
@@ -463,6 +463,7 @@ class ProductionTaskAuthority:
         with self._transaction() as connection:
             row = self._owned(connection, owner, timestamp, ("planned",))
             self._require_live_source(connection, row, timestamp, pre_admission=True)
+            self._require_policy_and_target(row)
             self._require_plan_integrity(row)
             # The approved scope is always re-derived from the persisted plan and exact manifest.
             manifest = connection.execute(
@@ -496,6 +497,23 @@ class ProductionTaskAuthority:
             "scope_digest": scope_digest, "authority_digest": digest_json(authority),
             "expires_at": expires_at,
         }
+
+    def check_preparation(self, owner: TaskOwner, *, now: int | None = None) -> None:
+        timestamp = _now(now)
+        with self._transaction() as connection:
+            row = self._owned(connection, owner, timestamp, tuple(PRE_ADMISSION_STATES))
+            if self._cancel_requested(connection, owner.task_id):
+                raise DistributedError("task_cancelled", "Task cancellation was requested.", 409)
+            self._require_live_source(connection, row, timestamp, pre_admission=True)
+            self._require_policy_and_target(row)
+
+    def check_execution(self, owner: TaskOwner, *, now: int | None = None) -> None:
+        timestamp = _now(now)
+        with self._transaction() as connection:
+            row = self._owned(connection, owner, timestamp, tuple(EXECUTION_STATES - {"cleanup"}))
+            if self._cancel_requested(connection, owner.task_id):
+                raise DistributedError("task_cancelled", "Task cancellation was requested.", 409)
+            self._live_authority(connection, row, timestamp, pre_admission=False)
 
     def decide_approval(
         self,
@@ -794,6 +812,8 @@ class ProductionTaskAuthority:
             row = self._owned(connection, owner, timestamp, tuple(PRE_ADMISSION_STATES))
             if row["failure_code"] == "worker_cleanup_unresolved":
                 raise DistributedError("worker_cleanup_unresolved", "Snapshot worker cleanup is not proven.", 409)
+            if self._cancel_requested(connection, row["task_id"]):
+                outcome, code, message = "cancelled", "task_cancelled", "Task was cancelled."
             connection.execute(
                 "UPDATE production_task_approvals SET decision = 'revoked', decided_at = ? "
                 "WHERE task_id = ? AND decision IN ('pending', 'approved')",
@@ -1448,6 +1468,8 @@ class ProductionTaskAuthority:
     def _require_live_source(
         self, connection: sqlite3.Connection, row: sqlite3.Row, timestamp: int, *, pre_admission: bool,
     ) -> None:
+        if pre_admission and self._cancel_requested(connection, row["task_id"]):
+            raise DistributedError("task_cancelled", "Task cancellation was requested.", 409)
         if row["revoked_at"] is not None:
             raise DistributedError("task_revoked", "Task authority was revoked.", 409)
         self._require_source(connection, row["project_id"], row["device_id"], row["binding_id"], timestamp)
@@ -1472,7 +1494,7 @@ class ProductionTaskAuthority:
             raise DistributedError("task_policy_changed", "Trusted policy changed after task authorization.", 409)
         target = self.targets.get(row["target_id"])
         if target is None or target.image_digest != row["image_digest"] or (
-            target.resource_profile_id != row["resource_profile"]
+            target.image_profile_id != row["image_profile_id"] or target.resource_profile_id != row["resource_profile"]
         ):
             raise DistributedError("task_target_changed", "Execution target changed after task authorization.", 409)
 
@@ -1492,9 +1514,6 @@ class ProductionTaskAuthority:
             raise DistributedError("task_route_changed", "Persisted route does not match its digest.", 409)
 
     def _authority_document(self, row: sqlite3.Row, scope_digest: str) -> dict[str, Any]:
-        target = self.targets.get(row["target_id"])
-        if target is None:
-            raise DistributedError("task_target_changed", "Execution target changed after task authorization.", 409)
         return {
             "schema_version": 1,
             "task_id": row["task_id"], "project_id": row["project_id"],
@@ -1508,7 +1527,7 @@ class ProductionTaskAuthority:
             "plan_digest": hashlib.sha256((row["plan_json"] or "").encode("utf-8")).hexdigest(),
             "route_digest": row["route_digest"], "selected_model": row["selected_model"],
             "target_id": row["target_id"], "image_digest": row["image_digest"],
-            "image_profile_id": target.image_profile_id,
+            "image_profile_id": row["image_profile_id"],
             "resource_profile": row["resource_profile"], "scope_digest": scope_digest,
         }
 

@@ -96,6 +96,7 @@ def task_detail(
                 "context_digest", "plan_id", "plan_digest", "route_digest", "selected_model",
                 "target_id", "image_digest", "resource_profile",
             ))
+            or (row["image_profile_id"] is not None and authority.get("image_profile_id") != row["image_profile_id"])
             or authority.get("scope_digest") != approval["scope_digest"]
         ):
             raise _invalid()
@@ -126,7 +127,7 @@ def task_detail(
         "manifest_digest": row["manifest_digest"], "goal": row["goal"],
         "state": row["state"], "state_version": row["state_version"],
         "failure_code": row["failure_code"], "created_at": row["created_at"], "updated_at": row["updated_at"],
-        "target_id": row["target_id"], "image_digest": row["image_digest"],
+        "target_id": row["target_id"], "image_digest": row["image_digest"], "image_profile_id": row["image_profile_id"],
         "resource_profile": row["resource_profile"], "cancellation_requested": cancellation_requested,
         "plan": plan, "route_models": routes,
         "approval": approval_view,

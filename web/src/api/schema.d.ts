@@ -1281,6 +1281,8 @@ export interface components {
             goal: string;
             /** Image Digest */
             image_digest: string;
+            /** Image Profile Id */
+            image_profile_id: string | null;
             /** Manifest Digest */
             manifest_digest: string;
             /** Plan */

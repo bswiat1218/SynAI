@@ -1294,6 +1294,17 @@
             "title": "Image Digest",
             "type": "string"
           },
+          "image_profile_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Profile Id"
+          },
           "manifest_digest": {
             "title": "Manifest Digest",
             "type": "string"
@@ -1385,6 +1396,7 @@
           "goal",
           "target_id",
           "image_digest",
+          "image_profile_id",
           "resource_profile",
           "cancellation_requested",
           "plan",
