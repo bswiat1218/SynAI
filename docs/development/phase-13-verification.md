@@ -6,6 +6,112 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Phase 13F-D exact-allocation cleanup and operator reconciliation — 2026-11-29
+
+| Status item | State |
+| --- | --- |
+| Offline reconciliation protocol and operator workflow | **Implemented and deterministically tested.** Fake runtime, Broker double, and real loopback mTLS with test PKI. |
+| Repository CI | **Not yet run** on this commit. It is committed locally and not pushed. |
+| Real Podman cleanup / host evidence | **Not performed.** No container was started and the host was not modified. |
+| Operator routes | Present but **unwired**. They return `503 production_reconciliation_unavailable` because no application path constructs the service. |
+| Production Broker and Agent Tasks | **NO-GO.** |
+
+Design and contract: [Phase 13F-D](../phase-13f-d-reconciliation.md).
+The starting commit was `15636ec` (CI run 46217236916, user-reported green;
+1,063 tests, 31 skips).
+
+### What was implemented
+
+- **Versioned contract** (`synai/broker/reconciliation.py`).
+  - Core-signed, allocation-bound requests with a lifetime of at most 120 s.
+  - Sealed evidence that distinguishes `verified_running`,
+    `verified_stopped_allocated`, `verified_absent`,
+    `inspection_inconclusive`, `runtime_unavailable`, `ownership_mismatch` and
+    `cleanup_uncertain`.
+  - `proves_release` and `reconciliation_fence`.
+- **Broker.**
+  - Registry ledger `broker_reconciliation_requests`. Requests are
+    single-use, generations are monotonic, and the fence is installed before
+    any inspection.
+  - Owner RPC operations.
+  - Exact-ID and label `observe_recorded` and `remove_recorded`.
+  - Storage cleanup of quarantined roots only after proven absence.
+  - `BrokerService.reconcile` and the route
+    `POST /v1/tasks/{task_id}/reconciliation`.
+  - `broker_identity` is the SHA-256 of the served DER leaf.
+- **Core.**
+  - `sign_reconciliation_request`, limited to Core's own issuer.
+  - `MutualTLSBrokerTransport.reconcile`, which captures the peer leaf.
+  - `DisabledBrokerTransport.reconcile`, which fails closed.
+  - `TaskReconciliationService`: read-only inspection, write-ahead requests,
+    evidence verification, idempotent operator decisions and an audit log.
+  - `ProductionTaskAuthority.release_after_verified_removal`.
+  - DB schema v13 (four reconciliation tables plus
+    `broker_claim_acknowledgements`, with backfill).
+  - Authenticated, CSRF-protected operator routes and schemas, with
+    OpenAPI and TypeScript types regenerated.
+
+### Security review
+
+The `SynAI Security Reviewer` subagent made a static, single-model review
+followed by a re-check. It found no critical or high finding. All findings
+are fixed, each with a mutation-checked regression:
+
+- **M1** (medium, latent behind the storage-launch gate). A Podman "missing"
+  answer was accepted without verified storage roles. Now
+  `reconciliation_runtime_trusted()` is required before and after every probe,
+  including the shared absence path (re-check gap 1).
+- **L1.** The Broker could act on a request after its deadline. Now the clock
+  is re-read after the lock, the registry uses its own clock, and the deadline
+  is re-checked before removal and before every storage cleanup or slot
+  release (re-check gap 2).
+- **L2.** A revoked-after-running start could be accepted as
+  `never_created`. Broker acknowledgements are now durable in
+  `broker_claim_acknowledgements`, backfilled conservatively on migration.
+- **L3.** The reconciliation fence has a public preimage. Claims whose token
+  carries the reconciliation prefix are now refused.
+- **Re-check item 3** (in-place v13 change). v13 was never committed; the
+  migration now backfills acknowledgements.
+- **Documented.** Core keeps no independent container-ID record. A
+  first-evidence substitution relies on the authenticated Broker's registry
+  check; later evidence must match.
+
+### Executed verification (Python 3.12.3, this run)
+
+- `TMPDIR=<repo> python -m unittest tests.test_broker_reconciliation`: 27 OK.
+- `TMPDIR=<repo> python -m unittest tests.test_broker_reconciliation tests.test_broker_registry_owner tests.test_broker`: 147 OK. This was before the
+  re-check fixes; the reconciliation module was re-run afterwards.
+- `python -m unittest tests.test_broker_transport tests.test_production_tasks tests.test_task_reconciliation tests.test_web_openapi tests.test_web_foundation tests.test_web_distributed tests.test_web_snapshot_journal`: 242 OK. These suites must run without the `TMPDIR`
+  override, because web storage refuses to overlap the source tree.
+- `tests.test_task_reconciliation`: 20 OK. It includes forged, stale, replay,
+  cross-task and container-substitution cases, a Core crash, cancellation,
+  timeout, revocation, idempotent decisions, the routes (authentication, CSRF,
+  origin, confirmation), and a successful recovery that admits the next task.
+- Loopback mTLS reconciliation
+  (`test_reconciliation_evidence_is_bound_to_the_observed_broker_leaf`): OK.
+  A trusted-chain peer pinned to a different identity is refused.
+- `npm run typecheck` in `web/`: OK after the types were regenerated.
+- Mutation checks:
+  - disabling the Core conflict check;
+  - the acknowledgement join;
+  - the M1 trust gate;
+  - the L1 deadline;
+  - the L3 prefix;
+  - gap 1;
+  - gap 2.
+
+  Each makes its regression fail.
+- Full discovery: `python -m unittest discover -s tests` ran 1,112 tests with 4 skips.
+  All 324 failures and errors are `Filesystem ancestor is untrusted`, from the
+  13 known sandbox-blocked Broker/quota modules plus the new
+  `test_broker_reconciliation`, which uses the same fixtures under the default
+  `/tmp`. Re-running those 14 modules with `TMPDIR=<repo>` passed 413 tests;
+  `test_broker_prepare_workers` was run via discovery (12 OK). No other module
+  failed.
+
+Not executed: real Podman, the real-host mTLS handshake, deterministic-native
+CI jobs (`prototypes/` is unchanged), and browser tests.
+
 ## Phase 13F-C production Core-to-Broker mTLS transport — 2026-11-29
 
 | Status item | State |

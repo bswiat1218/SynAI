@@ -15,7 +15,7 @@ refusals and explicit approvals continue to apply.
 | Core and web | Authenticated single-user Chat, project/device metadata and snapshot storage work; Agent Tasks and Sandboxes are informational, with execution explicitly unavailable. Chat has no tools. |
 | Client Agent | Linux pairing, local binding, preview and per-upload consent exist. There is no patch receipt, preview, application or local write authority. |
 | Planning and agent | `Planner`, `ModelRouter`, `VerificationEngine`, the repair classifier and `ReviewEngine` are reused by the offline Phase 13F-B `ProductionTaskRunner` (`synai/web/task_lifecycle.py`). Repository intelligence goes only through `SnapshotWorker`, and the plan goes through `SnapshotPlanningWorkspace`. The runner is a Core service API with no web route, Chat path or UI control. |
-| Core–Broker | Offline Phase 13F-B implemented: durable SUPERVISED task/approval authority (`synai/web/task_authority.py`, schema v12), production claim hooks in `CoreBrokerAuthority`, and the `BrokerExecutionAdapter` (`synai/web/broker_adapter.py`). These are verified only against a deterministic Broker double. Phase 13F-C adds the offline Core→Broker mTLS transport (`synai/web/broker_transport.py`) and wires production authority into the Core control app; it is tested only offline over loopback with test PKI and is not wired to any route or UI. There is no Broker-side cleanup reconciliation or host evidence. See [Phase 13F-B](../phase-13f-b-production-task-authority.md) and [Phase 13F-C](../phase-13f-c-broker-transport.md). |
+| Core–Broker | Offline Phase 13F-B implemented: durable SUPERVISED task/approval authority (`synai/web/task_authority.py`, schema v12), production claim hooks in `CoreBrokerAuthority`, and the `BrokerExecutionAdapter` (`synai/web/broker_adapter.py`). These are verified only against a deterministic Broker double. Phase 13F-C adds the offline Core→Broker mTLS transport (`synai/web/broker_transport.py`) and wires production authority into the Core control app; it is tested only offline over loopback with test PKI and is not wired to any route or UI. Phase 13F-D adds offline exact-allocation cleanup evidence, a signed Broker reconciliation exchange over the same mTLS boundary, and an authenticated operator reconciliation API that releases the slot only on verified exact removal. The service is not wired into the deployed Core (its routes return 503), and there is no host cleanup evidence. See [Phase 13F-B](../phase-13f-b-production-task-authority.md), [Phase 13F-C](../phase-13f-c-broker-transport.md) and [Phase 13F-D](../phase-13f-d-reconciliation.md). |
 | Broker | A restricted service, staged snapshot handling, result validation, operation ledger and rootless Podman adapter exist. Readiness is deliberately refused and the identity-preserving workspace/runtime adapter is unfinished. No verified sandbox has been activated. |
 | Host | This session saw hostname `home-server`, Podman and snap LXD/LXC executables, but the command sandbox hides `/run/user`, cgroup controllers and snap sockets. Version probes failed; the effective host runtime, service identities, LSM, images and storage are **not freshly verified**. Previous host observations are historical. |
 
@@ -166,8 +166,10 @@ existing runtime, stop rather than fall back to host execution or LXD.
    host environment for actual runtime acceptance.
 3. **Phase 13F-B authority and adapter.** *Offline foundation implemented and
    repository CI-verified (`8092e01`, run 46208511690). The evidence is
-   fake-Broker only. Real transport, cleanup reconciliation and host
-   acceptance are outstanding; see the
+   fake-Broker only. The offline mTLS transport (13F-C) and exact-allocation
+   cleanup reconciliation (13F-D) are implemented and deterministically tested.
+   Real-host handshake, real cleanup proof and host acceptance are
+   outstanding; see the
    [first-task prerequisites](../phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites).*
    Add a production Core task
    lifecycle and durable approval record bound to project, device/binding,

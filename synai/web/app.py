@@ -10,7 +10,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
@@ -87,12 +87,17 @@ from synai.web.schemas import (
     SnapshotUploadStatusResponse,
     TaskContractResponse,
     TaskListResponse,
+    ReconciliationDecisionRequest,
+    ReconciliationEvidenceRequest,
     WorkspaceBindingCreateRequest,
     WorkspaceBindingListResponse,
     WorkspaceBindingResponse,
     SnapshotRequestResponse,
 )
 from synai.web.snapshots import SnapshotStore
+
+if TYPE_CHECKING:
+    from synai.web.task_reconciliation import TaskReconciliationService
 
 
 _logger = logging.getLogger(__name__)
@@ -132,6 +137,7 @@ class WebServices:
     activity: ProjectActivityStore | None = None
     device_connections: DeviceConnectionManager | None = None
     snapshot_cleanup_task: asyncio.Task[None] | None = None
+    task_reconciliation: TaskReconciliationService | None = None
     ready: bool = False
 
     async def start(self) -> None:
@@ -1464,6 +1470,62 @@ def create_app(
             body.legacy_identity, project_id, body.provenance,
         )
         return MemoryAssociationPreviewResponse(**result)
+
+    def reconciliation_service(current: WebServices) -> TaskReconciliationService:
+        # Not wired by ``WebServices.start``: production Broker readiness is NO-GO.
+        if current.task_reconciliation is None:
+            raise DistributedError(
+                "production_reconciliation_unavailable", "Production task reconciliation is not enabled.", 503,
+            )
+        return current.task_reconciliation
+
+    @router.get(
+        "/api/v1/operator/production-tasks/{task_id}/reconciliation",
+        responses={404: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+    )
+    async def inspect_task_reconciliation(
+        task_id: str,
+        _: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+    ) -> dict[str, Any]:
+        return reconciliation_service(current).inspect(task_id)
+
+    @router.post(
+        "/api/v1/operator/production-tasks/{task_id}/reconciliation/evidence",
+        responses={403: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+    )
+    async def request_task_reconciliation_evidence(
+        task_id: str,
+        body: ReconciliationEvidenceRequest,
+        request: Request,
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+        csrf_token: str | None = Depends(_csrf_header),
+    ) -> dict[str, Any]:
+        require_csrf(request, session, current, csrf_token)
+        return await reconciliation_service(current).request_evidence(
+            task_id, mode=body.mode, principal_token_hash=session.token_hash,
+            confirm_task_id=body.confirm_task_id,
+        )
+
+    @router.post(
+        "/api/v1/operator/production-tasks/{task_id}/reconciliation/decision",
+        responses={403: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+    )
+    async def decide_task_reconciliation(
+        task_id: str,
+        body: ReconciliationDecisionRequest,
+        request: Request,
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+        csrf_token: str | None = Depends(_csrf_header),
+    ) -> dict[str, Any]:
+        require_csrf(request, session, current, csrf_token)
+        return reconciliation_service(current).decide(
+            task_id, evidence_id=body.evidence_id, decision=body.decision,
+            idempotency_key=body.idempotency_key, principal_token_hash=session.token_hash,
+            confirm_task_id=body.confirm_task_id,
+        )
 
     app.include_router(router)
     return app

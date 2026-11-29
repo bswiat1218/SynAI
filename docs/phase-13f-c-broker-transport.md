@@ -176,6 +176,17 @@ credential.
 no route, Chat path, UI, CLI or app factory constructs the transport, the
 adapter or the runner. A boundary test asserts this.
 
+## Reconciliation exchange (13F-D)
+
+`MutualTLSBrokerTransport.reconcile(request, signature)` posts a Core-signed
+reconciliation request to `POST /v1/tasks/{task_id}/reconciliation` over the
+same connection policy. It returns the reply together with the SHA-256 of the
+DER leaf certificate the Broker presented on that connection. If the peer
+certificate cannot be observed, the result is an interruption, never evidence.
+`DisabledBrokerTransport.reconcile` fails closed with
+`production_broker_not_qualified`. See
+[Phase 13F-D](phase-13f-d-reconciliation.md).
+
 ## Evidence class
 
 `tests/test_broker_transport.py` uses real loopback TLS sockets, runtime test

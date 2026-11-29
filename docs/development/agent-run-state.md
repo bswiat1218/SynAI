@@ -1,5 +1,45 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Phase 13F-D exact-allocation reconciliation — 2026-11-29
+
+- **Authority and scope.** This run follows the user's Phase 13F-D request.
+  It covers offline development and deterministic tests only. Commit locally;
+  no push. No host changes, no Podman, no containers, and no readiness change.
+- **Starting point.** Started from `15636ec`. CI run 46217236916 is
+  user-reported green.
+- **Implemented.** See
+  [verification](phase-13-verification.md#phase-13f-d-exact-allocation-cleanup-and-operator-reconciliation--2026-11-29)
+  and [Phase 13F-D](../phase-13f-d-reconciliation.md).
+  - `synai/broker/reconciliation.py`.
+  - Broker `reconcile`, registry ledger and exact-ID runtime cleanup.
+  - Core `TaskReconciliationService`, `release_after_verified_removal`, the
+    mTLS `reconcile` exchange, DB v13, and the operator routes (unwired, 503).
+- **Tests this run** (Python 3.12.3):
+  - Broker reconciliation: 27.
+  - Core reconciliation: 20.
+  - Affected Broker suites: 147 OK.
+  - Affected Core and web suites: 242 OK.
+  - Full discovery: 1,112 run. The only failures are the 14
+    `/tmp`-ancestor sandbox-blocked Broker/quota modules, and all 425 of
+    those tests pass with `TMPDIR=<repo>`.
+- **Review.** `SynAI Security Reviewer` (static, single model) plus a
+  re-check. M1, L1–L3 and both re-check gaps are fixed with mutation-checked
+  regressions. No critical or high findings.
+- **Status.**
+  - Offline milestone: **implemented and tested**.
+  - CI: **pending** (not pushed).
+  - Production Broker and Agent Tasks: **NO-GO**.
+- **Open.**
+  - Real Podman removal proof.
+  - Host isolation qualification.
+  - Real deployed peer-certificate identity.
+  - A Broker tombstone for unknown tasks.
+  - Wiring the reconciliation service and the Agent Task API/UI.
+- **Next action:**
+  1. After an operator-authorized push, confirm CI.
+  2. Host isolation qualification (needs operator approval).
+  3. Connect the authenticated Agent Task API/UI.
+
 ## Phase 13F-C mTLS transport — 2026-11-29T02:10Z
 
 - **Authority and scope.** This run follows the user's Phase 13F-C request. It

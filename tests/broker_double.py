@@ -13,12 +13,23 @@ import base64
 import hashlib
 import hmac
 import inspect
+import time
 from collections.abc import Callable
 from typing import Any
 
 from synai.broker.operations import validate_claim_operation
 from synai.broker.protocol import BrokerError, TaskClaim, canonical_json, verify_claim
-from synai.web.broker_adapter import BrokerTransportRejected, BrokerTransportUnavailable
+from synai.broker.reconciliation import (
+    ReconciliationRequest,
+    reconciliation_fence,
+    seal_evidence,
+    verify_reconciliation_request,
+)
+from synai.web.broker_adapter import (
+    BrokerTransportInterrupted,
+    BrokerTransportRejected,
+    BrokerTransportUnavailable,
+)
 from synai.web.broker_authority import CoreBrokerAuthority
 from synai.web.distributed import DistributedError
 
@@ -42,6 +53,15 @@ class FakeBroker:
         self.requests: list[dict[str, Any]] = []
         self.hook: Callable[[str], None] | None = None
         self.result_override: dict[str, dict[str, Any]] = {}
+        # Broker-side durable state mirrored for Phase 13F-D reconciliation.
+        self.identity = "d" * 64
+        self.operations: dict[str, dict[str, dict[str, Any]]] = {}
+        self.fences: dict[str, int] = {}
+        self.reconcile_fault: str | None = None
+        self.reconcile_requests: list[tuple[dict[str, Any], str]] = []
+        self.seen_reconciliations: set[str] = set()
+        self.evidence_override: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+        self.clock: Callable[[], float] = time.time
 
     async def submit(self, request: dict[str, Any]) -> dict[str, Any]:
         self.requests.append(request)
@@ -63,14 +83,30 @@ class FakeBroker:
                 raise BrokerError("operation_arguments_mismatch", "arguments", 403)
             if claim.claim_id in self.seen_claims:
                 raise BrokerError("claim_replayed", "replay", 409)
+            if claim.lease_generation < self.fences.get(claim.task_id, 0):
+                raise BrokerError("stale_fence", "superseded", 409)
             self.seen_claims.add(claim.claim_id)
+            self.fences[claim.task_id] = max(self.fences.get(claim.task_id, 0), claim.lease_generation)
             if await _call(self.authority.validate_live_claim, claim, signature) is not True:
                 raise BrokerError("stale_fence", "stale", 409)
             if fault == "refuse_admission":
                 raise BrokerError("execution_unavailable", "readiness", 503)
             await _call(self.authority.mark_operation_running, claim, signature)
+            record = {
+                "operation_id": claim.operation_id, "claim_id": claim.claim_id, "kind": kind, "state": "running",
+            }
+            self.operations.setdefault(claim.task_id, {})[claim.claim_id] = record
+            if kind == "start" and claim.task_id in self.tasks:
+                # Mirrors the Broker's write-ahead container reservation before creation.
+                self.tasks[claim.task_id].setdefault(
+                    "container_id", hashlib.sha256(claim.allocation_id.encode()).hexdigest(),
+                )
             if fault == "hang_after_start":
-                await asyncio.sleep(3600)
+                try:
+                    await asyncio.sleep(3600)
+                finally:
+                    # Models a Broker restart: an interrupted running operation becomes uncertain.
+                    record["state"] = "uncertain"
         except (BrokerError, DistributedError) as exc:
             raise BrokerTransportRejected(exc.code, exc.status_code) from exc
         effects = {"started": False}
@@ -81,6 +117,7 @@ class FakeBroker:
         try:
             if fault == "crash_after_start":
                 mark()
+                record["state"] = "uncertain"
                 raise ConnectionResetError("broker connection lost")
             if self.hook is not None:
                 self.hook(kind)
@@ -90,11 +127,15 @@ class FakeBroker:
                 mark()
                 raise BrokerError("runtime_operation_failed", "after effect", 502)
         except BrokerError as exc:
+            record["state"] = "uncertain" if effects["started"] else "failed_before_effects"
             await _call(
                 self.authority.record_operation_state,
                 claim, signature, "uncertain" if effects["started"] else "failed", outcome={"code": exc.code},
             )
             raise BrokerTransportRejected(exc.code, exc.status_code) from exc
+        except BaseException:
+            record["state"] = "uncertain"
+            raise
         envelope = {
             "schema_version": 1, "claim_id": claim.claim_id, "operation_id": claim.operation_id,
             "task_id": claim.task_id, "project_id": claim.project_id, "snapshot_id": claim.snapshot_id,
@@ -104,10 +145,12 @@ class FakeBroker:
         try:
             await _call(self.authority.validate_and_record_result, claim, signature, envelope)
         except (BrokerError, DistributedError) as exc:
+            record["state"] = "uncertain"
             await _call(
                 self.authority.record_operation_state, claim, signature, "uncertain", outcome={"code": exc.code},
             )
             raise BrokerTransportRejected(exc.code, exc.status_code) from exc
+        record["state"] = "completed"
         self.log.append((claim.task_id, kind))
         if fault == "drop_reply":
             raise ConnectionResetError("reply lost")
@@ -124,6 +167,91 @@ class FakeBroker:
         elif fault == "malformed":
             reply = {"status": "completed"}
         return reply
+
+    async def reconcile(self, request: dict[str, Any], signature: str) -> tuple[dict[str, Any], str]:
+        """Mirror ``BrokerService.reconcile``: verify, consume once, fence, then inspect or remove.
+
+        ``reconcile_fault`` injects transport and runtime outcomes; it never creates a real container.
+        """
+        self.reconcile_requests.append((request, signature))
+        fault = self.reconcile_fault
+        if fault == "unavailable":
+            raise BrokerTransportUnavailable("broker_unreachable")
+        if fault == "hang":
+            await asyncio.sleep(3600)
+        try:
+            parsed = ReconciliationRequest.from_dict(request)
+            verify_reconciliation_request(parsed, signature, self.authority.public_key, int(self.clock()))
+            if parsed.request_id in self.seen_reconciliations:
+                raise BrokerError("request_replayed", "replay", 409)
+            self.seen_reconciliations.add(parsed.request_id)
+            operations = self.operations.get(parsed.task_id, {})
+            if any(item["state"] in {"claimed", "running"} for item in operations.values()):
+                raise BrokerError("operation_active", "active", 409)
+            task = self.tasks.get(parsed.task_id)
+            if task is not None and parsed.lease_generation <= self.fences.get(parsed.task_id, 0):
+                raise BrokerError("stale_fence", "stale", 409)
+        except BrokerError as exc:
+            raise BrokerTransportRejected(exc.code, exc.status_code) from exc
+        container_id = None
+        if task is None or task["allocation_id"] != parsed.allocation_id:
+            observed, outcome, ownership, error = "ownership_mismatch", "refused", False, (
+                "task_unknown" if task is None else "allocation_binding_mismatch"
+            )
+            task_state, slot_state, fence = None if task is None else task["state"], None, None
+        else:
+            self.fences[parsed.task_id] = parsed.lease_generation
+            fence = reconciliation_fence(parsed.request_id)
+            container_id = task.get("container_id")
+            error = None
+            if parsed.mode == "inspect":
+                outcome = "not_requested"
+                observed = "verified_running" if task["container"] else "verified_absent"
+                if fault in {"inconclusive", "runtime_unavailable"}:
+                    observed = "inspection_inconclusive" if fault == "inconclusive" else "runtime_unavailable"
+                    error = "container_state_unavailable"
+                ownership = observed.startswith("verified")
+                slot_state = "released" if task["state"] == "removed" else "quarantined"
+            elif fault in {"remove_fails", "stop_only", "inconclusive", "runtime_unavailable", "cleanup_exception"}:
+                observed = {
+                    "remove_fails": "cleanup_uncertain", "stop_only": "verified_stopped_allocated",
+                    "inconclusive": "inspection_inconclusive", "runtime_unavailable": "runtime_unavailable",
+                    "cleanup_exception": "cleanup_uncertain",
+                }[fault]
+                outcome = "failed"
+                ownership = fault == "stop_only"
+                error = "container_still_present" if fault != "stop_only" else None
+                if task["container"] and fault == "stop_only":
+                    task["state"] = "uncertain"
+                slot_state = "quarantined"
+            else:
+                outcome = "removed" if container_id is not None else "never_created"
+                observed, ownership = "verified_absent", True
+                task["container"] = False
+                task["state"] = "removed"
+                for item in operations.values():
+                    if item["state"] == "uncertain":
+                        item["state"] = "reconciled"
+                slot_state = "released"
+            task_state = task["state"]
+        evidence = {
+            "schema_version": 1, "evidence_id": hashlib.sha256(parsed.request_id.encode()).hexdigest()[:32],
+            "request_id": parsed.request_id, "mode": parsed.mode, "task_id": parsed.task_id,
+            "allocation_id": parsed.allocation_id, "container_id": container_id,
+            "ownership_verified": ownership, "snapshot_digest": parsed.snapshot_digest,
+            "image_digest": parsed.image_digest, "resource_profile": parsed.resource_profile,
+            "broker_identity": self.identity, "lease_generation": parsed.lease_generation,
+            "fencing_token_hash": fence,
+            "operations": [dict(item) for item in operations.values()],
+            "task_state": task_state, "slot_state": slot_state, "observed_state": observed,
+            "cleanup_outcome": outcome, "error_code": error, "observed_at": int(self.clock()),
+        }
+        sealed = seal_evidence(evidence)
+        if self.evidence_override is not None:
+            sealed = self.evidence_override(sealed)
+        if fault == "drop":
+            raise BrokerTransportInterrupted("broker_connection_lost")
+        return {"schema_version": 1, "evidence": sealed}, self.identity
 
     async def _execute(
         self, claim: TaskClaim, signature: str, request: dict[str, Any], kind: str,

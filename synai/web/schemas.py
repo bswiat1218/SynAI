@@ -352,3 +352,15 @@ class MemoryAssociationPreviewResponse(StrictSchema):
     provenance_validated: bool = True
     record_count: int | None
     migration_enabled: bool = False
+
+
+class ReconciliationEvidenceRequest(StrictSchema):
+    confirm_task_id: str = Field(min_length=32, max_length=32, pattern=r"^[a-f0-9]{32}$")
+    mode: Literal["inspect", "remove"]
+
+
+class ReconciliationDecisionRequest(StrictSchema):
+    confirm_task_id: str = Field(min_length=32, max_length=32, pattern=r"^[a-f0-9]{32}$")
+    evidence_id: str = Field(min_length=32, max_length=32, pattern=r"^[a-f0-9]{32}$")
+    decision: Literal["release", "retain"]
+    idempotency_key: str = Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")

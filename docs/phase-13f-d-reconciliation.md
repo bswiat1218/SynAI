@@ -1,0 +1,219 @@
+# Phase 13F-D — Exact-allocation cleanup and operator reconciliation
+
+Status: **offline repository implementation with deterministic tests.**
+Production Broker and Agent Tasks remain **NO-GO**. No host, Podman or real
+container evidence exists for this phase.
+
+## Purpose
+
+A production task becomes `uncertain` when Core cannot prove what the Broker
+did, for example after a timeout, a connection loss after dispatch, a
+cancellation or a crash. Such a task keeps the global execution slot (see
+[13F-B](phase-13f-b-production-task-authority.md)).
+
+13F-D adds the only path that can release it: Broker-produced evidence that
+the exact recorded allocation is gone, verified by Core and then accepted by
+an explicit, authenticated operator decision. Every other outcome leaves the
+task `uncertain` and the slot held. An uncertain task is never replayed.
+
+## Components
+
+| Component | Location |
+| --- | --- |
+| Versioned contract (request, evidence, `proves_release`, fence) | `synai/broker/reconciliation.py` |
+| Broker reconciliation ledger (`broker_reconciliation_requests`) | `synai/broker/registry.py`, RPC ops in `registry_owner.py` |
+| Exact-container observation and removal | `synai/broker/runtime.py` (`observe_recorded`, `remove_recorded`) |
+| Storage release of quarantined roots (only after proof) | `synai/broker/quota_slots.py` (`clean_task_root(allow_quarantined=)`) |
+| Broker service and route `POST /v1/tasks/{task_id}/reconciliation` | `synai/broker/app.py` |
+| Core signing of requests (own issuer only) | `synai/web/broker_authority.py` |
+| mTLS exchange and peer-leaf capture | `synai/web/broker_transport.py` (`reconcile`) |
+| Core verification, write-ahead, decisions, audit (DB schema v13) | `synai/web/task_reconciliation.py`, `synai/web/database.py` |
+| Slot release after verified removal | `synai/web/task_authority.py` (`release_after_verified_removal`) |
+| Operator routes | `synai/web/app.py` |
+
+No second container ownership ledger exists. The Broker identifies the
+allocation only from its existing protected registry row (task, allocation,
+recorded container ID, ownership labels and slot), never from a caller-supplied
+container name.
+
+## Request
+
+Core signs a `ReconciliationRequest` with the existing Ed25519 claim key. It
+carries the issuer `synai-core:<deployment>`, `request_id`, `mode`
+(`inspect` or `remove`), the task, allocation, snapshot and manifest digest,
+image digest and resource profile, the reconciliation generation, issue time
+and expiry (at most 120 s). The audience is bound to the allocation.
+
+- Core signs only for its own issuer.
+- Core allocates a generation strictly greater than the task's lease
+  generation and every previous reconciliation request.
+- The Broker verifies the signature with the existing Core claim public key,
+  refuses expired, future-dated or replayed requests and non-monotonic
+  generations, and records the request durably before any side effect.
+- The Broker re-reads its own clock after acquiring the task lock, and the
+  registry uses `max(caller time, owner time)`. Removal never begins after the
+  request deadline (`reconciliation_request_expired`).
+- Accepting a request installs a new fence,
+  `reconciliation_fence(request_id)`. Any older claim or operation is refused
+  with `stale_fence` afterwards. This also applies to inspect mode. The fence's
+  preimage is public, so the registry refuses every claim whose fencing token
+  carries the `synai-reconciliation:` prefix; no claim can satisfy the fence.
+
+## Evidence
+
+The Broker answers with sealed evidence (SHA-256 `evidence_digest` over the
+canonical body, domain-separated). The digest gives integrity only;
+authenticity comes from the mTLS connection. Core records the SHA-256 of the
+peer's DER leaf certificate and requires it to equal both the configured
+Broker identity and the evidence's `broker_identity`. The Broker derives
+`broker_identity` from the leaf of the certificate it serves.
+
+Evidence fields: `schema_version`, `evidence_id`, `request_id`, `mode`,
+`task_id`, `allocation_id`, `container_id`, `ownership_verified`,
+`snapshot_digest`, `image_digest`, `resource_profile`, `broker_identity`,
+`lease_generation`, `fencing_token_hash`, `operations` (operation ID, claim ID,
+kind and state, at most 512), `task_state`, `slot_state`, `observed_state`,
+`cleanup_outcome`, `error_code`, `observed_at` and `evidence_digest`. The
+evidence is at most 128 KiB.
+
+`observed_state`:
+
+| Value | Meaning |
+| --- | --- |
+| `verified_running` | The exact owned container exists and is running. |
+| `verified_stopped_allocated` | It exists and is stopped but still allocated. **Not** a removal. |
+| `verified_absent` | The runtime positively reports the exact recorded ID absent. |
+| `inspection_inconclusive` | The runtime answered but ownership or state could not be established. |
+| `runtime_unavailable` | The runtime could not be queried. |
+| `ownership_mismatch` | Recorded and observed identity or labels differ. |
+| `cleanup_uncertain` | Removal was attempted and its outcome is unproven. |
+
+`cleanup_outcome` is `not_requested`, `removed`, `never_created`, `refused`
+or `failed`.
+
+`proves_release` holds only when all of the following are true:
+
+- the mode is `remove` and `ownership_verified` is true;
+- `observed_state` is `verified_absent`;
+- the outcome is `removed` with a container ID, or `never_created` with no
+  container ID (the Broker's write-ahead ledger proves nothing was reserved);
+- the Broker task state is `removed` and the slot is `released`;
+- there is no error code;
+- every operation is settled (`completed`, `failed_before_effects` or
+  `reconciled`).
+
+A bare runtime error, a missing registry row (`task_unknown`), a stopped
+container, a user-supplied name or an unauthenticated assertion never proves
+absence.
+
+## Broker cleanup
+
+In `remove` mode the Broker:
+
+1. refuses if another operation is active or the lease or ownership cannot be
+   trusted. Runtime answers count only while
+   `reconciliation_runtime_trusted()` holds: storage roles currently
+   verified, no unresolved child processes, and the restricted service
+   identity. Otherwise the result is `runtime_unavailable`, because a Podman
+   "missing" answer against unverified storage proves nothing;
+2. terminates owned writers and confirms termination;
+3. stops and removes only the exact recorded container, by ID and ownership
+   labels, and re-observes it as absent;
+4. cleans the task storage, including a quarantined root only after proven
+   removal;
+5. persists the outcome and marks unresolved operations `reconciled`.
+
+Any failure produces non-releasable evidence and keeps the allocation,
+quarantine and request state durable across restarts. A restart never turns
+uncertain ownership into absence. Unrelated containers and files are never
+selected.
+
+## Core verification
+
+`TaskReconciliationService.request_evidence` refuses unless:
+
+- the task is `uncertain`;
+- there is no live owner;
+- the Broker authorization matches the task;
+- no issued claim is active;
+- no unexpired request is in flight.
+
+Core writes the request ahead of sending it. Transport errors, timeouts,
+cancellation and crashes mark it failed and keep the task uncertain.
+
+Evidence is stored with `releasable = 1` only if every check passes:
+
+- exact binding (request, mode, task, allocation, snapshot, image, profile,
+  generation);
+- peer and Broker identity;
+- freshness;
+- `proves_release`;
+- the expected fence;
+- consistency with Core's durable claims and operations. Unknown or missing
+  operations, an active claim, or a missing or substituted container ID are
+  refused. Core records each Broker acknowledgement (the running mark) in
+  `broker_claim_acknowledgements`. The record survives later revocation or
+  uncertainty, so an acknowledged claim must be reported, and an acknowledged
+  start rules out `never_created`.
+
+A replayed `evidence_id` is refused.
+
+## Operator workflow
+
+All routes require the existing session authentication. The POST routes also
+require CSRF and same-origin checks. Every body requires `confirm_task_id`
+equal to the path task.
+
+- `GET /api/v1/operator/production-tasks/{task_id}/reconciliation`. Read-only
+  inspection of state, slot holding, authorization, unresolved operations,
+  claims, requests, evidence, decisions, audit and `remaining_uncertainty`.
+- `POST …/reconciliation/evidence` `{confirm_task_id, mode}` requests Broker
+  evidence. A `remove` mode request is the separately authorized Broker
+  operation with host side effects.
+- `POST …/reconciliation/decision`
+  `{confirm_task_id, evidence_id, decision: release|retain, idempotency_key}`.
+  - `release` re-validates the stored evidence: it must be the latest request,
+    unexpired (15 minutes), valid, bound to the authorization and
+    conflict-free. Only then does it atomically fail the task, close
+    unresolved operations and the Broker authorization, and release the
+    contract and slot.
+  - `retain` records only an audit entry.
+  - Decisions are idempotent per key. Reusing a key with a different decision
+    is refused.
+
+No route accepts a container name, shell command or force flag, so release
+without acceptable evidence is impossible (`409`). Every request, outcome,
+refusal and decision is audited durably.
+
+**Reachability.** The routes return `503 production_reconciliation_unavailable`
+because no application wiring constructs the service. They remain disabled
+while Broker readiness is NO-GO. The Chat and browser surfaces gain no
+execution capability.
+
+## Tests (deterministic, offline)
+
+- `tests/test_broker_reconciliation.py`: Broker contract, registry, runtime
+  and service; restarts; exact-ID and label checks; unrelated containers and
+  files.
+- `tests/test_task_reconciliation.py`: Core verification, adversarial and
+  crash cases, idempotency and the operator routes. The successful recovery
+  proves exact removal before the next task is admitted.
+- `tests/test_broker_transport.py`: a reconciliation over real loopback mTLS
+  with peer-leaf identity pinning.
+
+This is fake-runtime and protocol-integration evidence only.
+
+## Known limitations
+
+- A task unknown to the Broker, for example because prepare never arrived, is
+  never releasable. A future Broker tombstone is needed.
+- Core keeps no independent record of the container ID. A substituted ID in
+  the *first* evidence for a task relies on the authenticated Broker's own
+  registry check; later evidence must match earlier evidence.
+- A start that Core dispatched but the Broker never acknowledged can be
+  released only as `never_created`, from the Broker's write-ahead ledger.
+- A successful reconciliation does not clear the Broker process's in-memory
+  `recovery_incomplete`. A restart followed by `recover()` does.
+- Real Podman removal semantics, host isolation, and the deployed peer
+  certificate identity must still be qualified on a real disposable host with
+  explicit operator approval.

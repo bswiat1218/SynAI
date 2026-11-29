@@ -34,8 +34,10 @@ from synai.web.snapshots import SnapshotLimits, SnapshotStore
 
 
 def _drop_v12_schema(connection) -> None:
-    """Remove schema-v12 production-task tables so a test can simulate an older database."""
+    """Remove schema-v12 production-task and v13 reconciliation tables to simulate an older database."""
     for table in (
+        "broker_claim_acknowledgements", "production_reconciliation_audit", "production_reconciliation_decisions",
+        "production_reconciliation_evidence", "production_reconciliation_requests",
         "production_execution_slot", "production_task_operations", "production_task_events",
         "production_task_approvals", "production_tasks",
     ):

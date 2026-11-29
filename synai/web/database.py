@@ -123,11 +123,85 @@ _PRODUCTION_TASK_SCHEMA = (
     """,
 )
 
+_RECONCILIATION_SCHEMA = (
+    # Write-ahead record of every signed Broker reconciliation request; one generation per task.
+    """
+    CREATE TABLE production_reconciliation_requests (
+        request_id TEXT PRIMARY KEY CHECK(length(request_id) = 32),
+        task_id TEXT NOT NULL REFERENCES production_tasks(task_id),
+        allocation_id TEXT NOT NULL CHECK(length(allocation_id) = 32),
+        mode TEXT NOT NULL CHECK(mode IN ('inspect', 'remove')),
+        lease_generation INTEGER NOT NULL CHECK(lease_generation > 1),
+        request_json TEXT NOT NULL,
+        request_digest TEXT NOT NULL CHECK(length(request_digest) = 64),
+        requested_by TEXT NOT NULL CHECK(length(requested_by) = 64),
+        state TEXT NOT NULL CHECK(state IN ('sent', 'answered', 'failed')),
+        error_code TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(task_id, lease_generation)
+    )
+    """,
+    """
+    CREATE TABLE production_reconciliation_evidence (
+        evidence_id TEXT PRIMARY KEY CHECK(length(evidence_id) = 32),
+        request_id TEXT NOT NULL UNIQUE REFERENCES production_reconciliation_requests(request_id),
+        task_id TEXT NOT NULL REFERENCES production_tasks(task_id),
+        evidence_json TEXT NOT NULL,
+        evidence_digest TEXT NOT NULL CHECK(length(evidence_digest) = 64),
+        peer_identity TEXT NOT NULL CHECK(length(peer_identity) = 64),
+        observed_state TEXT NOT NULL,
+        releasable INTEGER NOT NULL CHECK(releasable IN (0, 1)),
+        refusal_code TEXT,
+        received_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE production_reconciliation_decisions (
+        idempotency_key TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES production_tasks(task_id),
+        evidence_id TEXT NOT NULL REFERENCES production_reconciliation_evidence(evidence_id),
+        decision TEXT NOT NULL CHECK(decision IN ('release', 'retain')),
+        decided_by TEXT NOT NULL CHECK(length(decided_by) = 64),
+        request_digest TEXT NOT NULL CHECK(length(request_digest) = 64),
+        outcome_json TEXT NOT NULL,
+        decided_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE production_reconciliation_audit (
+        audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL REFERENCES production_tasks(task_id),
+        actor TEXT NOT NULL CHECK(length(actor) = 64),
+        action TEXT NOT NULL,
+        detail_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX production_reconciliation_audit_task ON production_reconciliation_audit(task_id, audit_id)",
+    # Durable record that the Broker acknowledged (began) a claim; survives later revocation.
+    """
+    CREATE TABLE broker_claim_acknowledgements (
+        claim_id TEXT PRIMARY KEY CHECK(length(claim_id) = 32) REFERENCES broker_claims(claim_id),
+        acknowledged_at INTEGER NOT NULL
+    )
+    """,
+    # Conservative backfill: before v13 a revoked claim lost its running state, so any claim
+    # whose operation may have reached the Broker counts as acknowledged.
+    """
+    INSERT OR IGNORE INTO broker_claim_acknowledgements(claim_id, acknowledged_at)
+    SELECT c.claim_id, c.issued_at FROM broker_claims c
+    LEFT JOIN production_task_operations o ON o.claim_id = c.claim_id
+    WHERE c.state IN ('running', 'completed', 'uncertain')
+       OR o.state IN ('dispatched', 'completed', 'uncertain')
+    """,
+)
+
 
 class MetadataDatabase:
     """Private, versioned browser-service metadata, separate from conversation history."""
 
-    SCHEMA_VERSION = 12
+    SCHEMA_VERSION = 13
 
     def __init__(self, data_root: Path) -> None:
         self.storage = ConversationStorage(data_root)
@@ -144,7 +218,7 @@ class MetadataDatabase:
                 raise ValueError("Web metadata must be a private regular file owned by this user")
         with self.connect() as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, self.SCHEMA_VERSION}:
+            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, self.SCHEMA_VERSION}:
                 raise ValueError("Unsupported web metadata schema version")
             if version == 0:
                 connection.executescript(
@@ -248,6 +322,9 @@ class MetadataDatabase:
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version == 11:
                 self._migrate_to_production_tasks_v12(connection)
+                current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if current_version == 12:
+                self._migrate_to_reconciliation_v13(connection)
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version != self.SCHEMA_VERSION:
                 raise ValueError("Web metadata migration did not reach the current schema version")
@@ -733,6 +810,21 @@ class MetadataDatabase:
             for statement in _PRODUCTION_TASK_SCHEMA:
                 connection.execute(statement)
             connection.execute("PRAGMA user_version = 12")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
+    @staticmethod
+    def _migrate_to_reconciliation_v13(connection: sqlite3.Connection) -> None:
+        connection.execute("BEGIN EXCLUSIVE")
+        try:
+            if connection.execute("PRAGMA user_version").fetchone()[0] != 12:
+                connection.commit()
+                return
+            for statement in _RECONCILIATION_SCHEMA:
+                connection.execute(statement)
+            connection.execute("PRAGMA user_version = 13")
             connection.commit()
         except BaseException:
             connection.rollback()

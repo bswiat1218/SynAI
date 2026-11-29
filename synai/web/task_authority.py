@@ -1117,6 +1117,43 @@ class ProductionTaskAuthority:
             self._release_slot(connection, task_id)
         return {"task_id": task_id, "state": "failed", "reconciled": True}
 
+    def transaction(self):
+        """Exclusive write transaction for callers that must commit with a task transition."""
+        return self._transaction()
+
+    def release_after_verified_removal(
+        self, connection: sqlite3.Connection, task_id: str, detail: dict[str, Any], timestamp: int,
+    ) -> None:
+        """Phase 13F-D: settle an ``uncertain`` task after Broker-proven exact-allocation removal.
+
+        The caller must already hold ``transaction()`` and must have verified Broker evidence. No
+        unresolved work is replayed or adopted: it is recorded as failed and the slot is released.
+        """
+        row = self._task(connection, task_id)
+        if row["state"] != "uncertain":
+            raise DistributedError("task_not_uncertain", "Only an uncertain task can be reconciled.", 409)
+        if row["owner_expires_at"] is not None and row["owner_expires_at"] > timestamp:
+            raise DistributedError("task_owner_conflict", "Task still has a live owner.", 409)
+        connection.execute(
+            "UPDATE production_task_operations SET state = 'failed', "
+            "error_code = 'reconciled_after_verified_removal', updated_at = ? "
+            "WHERE task_id = ? AND state IN ('intent', 'claimed', 'dispatched', 'uncertain')",
+            (timestamp, task_id),
+        )
+        connection.execute(
+            "UPDATE broker_claims SET state = 'failed' WHERE task_id = ? AND state IN ('running', 'uncertain')",
+            (task_id,),
+        )
+        connection.execute(
+            "UPDATE broker_operation_provenance SET state = 'failed', updated_at = ? "
+            "WHERE task_id = ? AND state IN ('running', 'uncertain')",
+            (timestamp, task_id),
+        )
+        self._transition(connection, row, None, "failed", detail, timestamp)
+        self._close_broker_authority(connection, task_id, timestamp)
+        self._release_contract(connection, task_id, "failed", timestamp)
+        self._release_slot(connection, task_id)
+
     # -- queries -------------------------------------------------------------------------
 
     def task(self, task_id: str) -> dict[str, Any]:

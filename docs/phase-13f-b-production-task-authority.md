@@ -120,6 +120,11 @@ operator reconciliation only: uncertain → failed
   Broker results that Core recorded durably under the same completed claim with
   a valid digest. It releases the slot only when every operation is resolved and
   removal is proven. It never sends a Broker request.
+- **`release_after_verified_removal()`.** Used only by the Phase 13F-D
+  reconciliation service. It runs inside the same transaction that re-verifies
+  stored Broker exact-allocation removal evidence and an explicit operator
+  `release` decision, and it closes the authorization, contract and slot. See
+  [Phase 13F-D](phase-13f-d-reconciliation.md).
 
 ## Broker adapter
 
@@ -213,7 +218,7 @@ authorization and evidence, in order.
 | 1 | Read-only host inventory: kernel, identity, cgroup v2 delegation, LSM, Podman/crun versions, image digest, storage layout | **Host** (read-only, operator-approved) | Recorded facts; no host modification |
 | 2 | Accepted Broker isolation and resource/storage boundaries: rootless containers, no egress, CPU/memory/pids limits, physical storage quota or dedicated volume, power-loss recovery | **Host** (explicit approval for any configuration change) | Independent review of real-runtime evidence; Broker readiness stays false until accepted |
 | 3 | Production mTLS Broker transport replacing `DisabledBrokerTransport`, with pinned identities and the existing versioned protocol | **Offline code** first, then **host** acceptance | Offline portion done in [13F-C](phase-13f-c-broker-transport.md): real-HTTP mTLS tests against the Broker app with a deterministic execution double. Still required: real-host handshake evidence with operator-provisioned credentials, and tests against a real `BrokerService` on the accepted host |
-| 4 | Verified allocation cleanup and reconciliation: Broker-side exact-allocation absence evidence; operator-authenticated reconciliation API; proven lease-monitor cleanup after revocation; resolves R2 | **Offline code** (protocol, API, tests), then **host** (real cleanup proof) | Uncertain tasks resolve only on verified absence; slot release is proven |
+| 4 | Verified allocation cleanup and reconciliation: Broker-side exact-allocation absence evidence; operator-authenticated reconciliation API; proven lease-monitor cleanup after revocation; resolves R2 | **Offline code** (protocol, API, tests), then **host** (real cleanup proof) | Offline portion done in [13F-D](phase-13f-d-reconciliation.md): uncertain tasks release the slot only on verified exact removal, with deterministic fake-runtime and loopback-mTLS tests. Still required: real Podman removal proof on the accepted host, and wiring the reconciliation service into the deployed Core |
 | 5 | Task API/UI connection: authenticated, CSRF-protected create/approve/report routes and a separate Agent Task UI | **Offline code** | Web tests; execution control stays disabled while readiness is false; Chat stays tool-free |
 | 6 | Live disposable end-to-end acceptance on the accepted host with a disposable project | **Host** (explicit approval) | Exact commit, image, host identity, configuration and evidence, plus independent review |
 

@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from synai.broker.operations import validate_operation
 from synai.broker.protocol import BrokerError, TaskClaim, canonical_json, sign_claim
+from synai.broker.reconciliation import ReconciliationRequest, sign_reconciliation_request
 from synai.broker.snapshots import MAX_FILES, MAX_SNAPSHOT_BYTES, validate_relative_path
 from synai.storage import checked_path
 from synai.web.database import MetadataDatabase
@@ -73,6 +74,12 @@ class CoreBrokerAuthority:
             serialization.Encoding.Raw,
             serialization.PublicFormat.Raw,
         )
+
+    def sign_reconciliation_request(self, request: ReconciliationRequest) -> str:
+        """Sign a Phase 13F-D reconciliation request issued by this Core deployment only."""
+        if request.issuer != f"synai-core:{self.deployment_id}":
+            raise ValueError("Reconciliation request issuer is not this Core deployment")
+        return sign_reconciliation_request(request, self._signer)
 
     def authorize_integration_task(
         self,
@@ -402,6 +409,10 @@ class CoreBrokerAuthority:
                 connection.execute(
                     "UPDATE broker_claims SET state = 'running' WHERE claim_id = ? AND state = 'issued'",
                     (claim.claim_id,),
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO broker_claim_acknowledgements(claim_id, acknowledged_at) VALUES (?, ?)",
+                    (claim.claim_id, timestamp),
                 )
                 connection.execute(
                     "UPDATE broker_operation_provenance SET state = 'running', updated_at = ? "

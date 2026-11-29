@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import time
@@ -29,6 +30,11 @@ from synai.broker.protocol import (
     TaskClaim,
     canonical_json,
     verify_claim,
+)
+from synai.broker.reconciliation import (
+    ReconciliationRequest,
+    seal_evidence,
+    verify_reconciliation_request,
 )
 from synai.broker.registry import BrokerRegistry, RegistryTrust
 from synai.broker.filesystem import Directory, directory_access, remove_tree, write_new
@@ -71,6 +77,27 @@ class OperationRequest(BaseModel):
     snapshot_grant: str | None = Field(default=None, min_length=32, max_length=128)
 
 
+class ReconciliationPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1]
+    request: dict[str, Any] = Field(max_length=16)
+    signature: str = Field(min_length=128, max_length=128, pattern=r"^[a-f0-9]{128}$")
+
+
+# Runtime containment states mapped onto the reconciliation evidence vocabulary.
+_OBSERVED_FROM_CONTAINMENT = {
+    "verified_running": "verified_running",
+    "still_running": "verified_running",
+    "verified_stopped": "verified_stopped_allocated",
+    "verified_absent": "verified_absent",
+    "identity_mismatch": "ownership_mismatch",
+    "runtime_unavailable": "runtime_unavailable",
+    "inspection_inconclusive": "inspection_inconclusive",
+    "removal_unconfirmed": "cleanup_uncertain",
+}
+
+
 @dataclass(frozen=True)
 class TaskWorkspacePaths:
     slot_root: Path
@@ -111,6 +138,18 @@ class BrokerService:
         if config.readiness().checks.get("mtls_material") is True:
             from synai.broker.core_client import CoreBrokerClient
             self.core_client = CoreBrokerClient(config)
+        # Broker deployment identity bound into reconciliation evidence: SHA-256 of the DER
+        # leaf (first certificate) it serves, the same value Core observes on the mTLS connection.
+        self.broker_identity: str | None = None
+        if config.readiness().checks.get("mtls_material") is True:
+            try:
+                from cryptography import x509
+                from cryptography.hazmat.primitives.serialization import Encoding
+
+                leaf = x509.load_pem_x509_certificate(config.broker_cert_file.read_bytes())
+                self.broker_identity = hashlib.sha256(leaf.public_bytes(Encoding.DER)).hexdigest()
+            except (OSError, ValueError):
+                self.broker_identity = None
         self.snapshot_retriever = snapshot_retriever or self.core_client
         self.lease_validator = lease_validator or (
             None if self.core_client is None else self.core_client.validate_live_claim
@@ -476,6 +515,209 @@ class BrokerService:
                         "observed_at": int(time.time()),
                     }).decode(),
                 )
+
+    async def reconcile(self, payload: ReconciliationPayload) -> dict[str, Any]:
+        """Produce exact-allocation evidence for one Core-signed reconciliation request.
+
+        ``inspect`` never mutates runtime or storage state (beyond fencing old claims). ``remove``
+        stops and removes only the durably recorded owned container, cleans the exact task root
+        and returns the slot to the pool only after the runtime proves the container absent.
+        Every other outcome keeps the task uncertain and its slot quarantined.
+        """
+        if self._closed or not self._started:
+            raise BrokerError("broker_not_ready", "Broker startup verification has not completed.", 503)
+        if self.broker_identity is None:
+            raise BrokerError("broker_identity_unavailable", "Broker deployment identity is unavailable.", 503)
+        now = int(time.time())
+        request = ReconciliationRequest.from_dict(payload.request)
+        verify_reconciliation_request(request, payload.signature, self.config.claim_key, now)
+        task_id = request.task_id
+        containment = self._containment_tasks.get(task_id)
+        existing = self._task_locks.get(task_id)
+        if (containment is not None and not containment.done()) or (existing is not None and existing.locked()):
+            raise BrokerError("operation_active", "A Broker operation for this task is still active.", 409)
+        lock = self._task_locks.setdefault(task_id, asyncio.Lock())
+        async with lock:
+            view = self.registry.begin_reconciliation(request.to_dict(), payload.signature, int(time.time()))
+            binding = view["binding"]
+            if binding == "operation_active":
+                raise BrokerError("operation_active", "A Broker operation for this task is still active.", 409)
+            if binding == "stale_generation":
+                raise BrokerError("stale_fence", "Reconciliation generation is not newer than the task lease.", 409)
+            if binding != "ok":
+                evidence = self._reconciliation_evidence(
+                    request, view, observed="ownership_mismatch", outcome="refused",
+                    ownership=False, container_id=None,
+                    error="task_unknown" if binding == "task_unknown" else "allocation_binding_mismatch",
+                )
+            elif request.mode == "inspect":
+                evidence = await self._inspect_allocation(request, view)
+            else:
+                evidence = await self._remove_allocation(request, view)
+            sealed = seal_evidence(evidence)
+            self.registry.store_reconciliation_evidence(
+                request.request_id, canonical_json(sealed).decode("utf-8"),
+            )
+            return {"schema_version": 1, "evidence": sealed}
+
+    def _reconciliation_evidence(
+        self, request: ReconciliationRequest, view: dict[str, Any], *, observed: str, outcome: str,
+        ownership: bool, container_id: str | None, error: str | None,
+    ) -> dict[str, Any]:
+        task = view["task"]
+        return {
+            "schema_version": 1,
+            "evidence_id": secrets.token_hex(16),
+            "request_id": request.request_id,
+            "mode": request.mode,
+            "task_id": request.task_id,
+            "allocation_id": request.allocation_id,
+            "container_id": container_id,
+            "ownership_verified": ownership,
+            "snapshot_digest": request.snapshot_digest,
+            "image_digest": request.image_digest,
+            "resource_profile": request.resource_profile,
+            "broker_identity": self.broker_identity,
+            "lease_generation": request.lease_generation,
+            "fencing_token_hash": None if task is None else task["fencing_token_hash"],
+            "operations": [
+                {key: item[key] for key in ("operation_id", "claim_id", "kind", "state")}
+                for item in view["operations"]
+            ] if task is not None else [],
+            "task_state": None if task is None else task["state"],
+            "slot_state": view["slot_state"],
+            "observed_state": observed,
+            "cleanup_outcome": outcome,
+            "error_code": error,
+            "observed_at": int(time.time()),
+        }
+
+    def _recorded_container_id(self, view: dict[str, Any]) -> str | None:
+        container = view["container"]
+        value = None if container is None else container["container_id"]
+        return value if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) else None
+
+    @staticmethod
+    def _start_recorded(view: dict[str, Any]) -> bool:
+        return any(item["kind"] == "start" for item in view["operations"])
+
+    async def _verify_recorded_absence(self, container_id: str) -> tuple[str, str | None]:
+        if not self.runtime.reconciliation_runtime_trusted():
+            return "runtime_unavailable", "containment_authority_unavailable"
+        try:
+            exists = await self.runtime._container_exists(container_id)
+        except (BrokerError, OSError, TimeoutError):
+            return "runtime_unavailable", "container_state_unavailable"
+        if not self.runtime.reconciliation_runtime_trusted():
+            return "runtime_unavailable", "containment_authority_unavailable"
+        return ("cleanup_uncertain", "container_still_present") if exists else ("verified_absent", None)
+
+    async def _inspect_allocation(self, request: ReconciliationRequest, view: dict[str, Any]) -> dict[str, Any]:
+        container = view["container"]
+        container_id = self._recorded_container_id(view)
+        if container is None:
+            if self._start_recorded(view):
+                return self._reconciliation_evidence(
+                    request, view, observed="ownership_mismatch", outcome="not_requested",
+                    ownership=False, container_id=None, error="container_reservation_missing",
+                )
+            return self._reconciliation_evidence(
+                request, view, observed="verified_absent", outcome="not_requested",
+                ownership=True, container_id=None, error=None,
+            )
+        if container_id is None:
+            return self._reconciliation_evidence(
+                request, view, observed="inspection_inconclusive", outcome="not_requested",
+                ownership=False, container_id=None, error="container_identity_unrecorded",
+            )
+        if container["lifecycle_state"] == "removed":
+            observed, error = await self._verify_recorded_absence(container_id)
+        else:
+            result = await self.runtime.observe_recorded(request.task_id)
+            observed = _OBSERVED_FROM_CONTAINMENT.get(result.state, "inspection_inconclusive")
+            error = result.error_code
+        return self._reconciliation_evidence(
+            request, view, observed=observed, outcome="not_requested",
+            ownership=observed in {"verified_running", "verified_stopped_allocated", "verified_absent"},
+            container_id=container_id, error=error,
+        )
+
+    def _clean_reconciled_root(self, view: dict[str, Any]) -> None:
+        task = view["task"]
+        if task["slot_id"] is None or view["slot_state"] == "released":
+            return
+        self.quota_manager.clean_task_root(task["task_id"], allow_quarantined=True)
+        self.quota_manager.remove_empty_task_root(task["task_id"])
+        self.quota_manager.inspector.inspect(f"task-{task['slot_id']}")
+
+    async def _remove_allocation(self, request: ReconciliationRequest, view: dict[str, Any]) -> dict[str, Any]:
+        container = view["container"]
+        container_id = self._recorded_container_id(view)
+        outcome = "failed"
+        try:
+            if container is None:
+                if self._start_recorded(view):
+                    observed, outcome, error, ownership = (
+                        "ownership_mismatch", "refused", "container_reservation_missing", False,
+                    )
+                else:
+                    observed, outcome, error, ownership = "verified_absent", "never_created", None, True
+            elif container_id is None:
+                observed, outcome, error, ownership = (
+                    "inspection_inconclusive", "refused", "container_identity_unrecorded", False,
+                )
+            elif container["lifecycle_state"] == "removed":
+                observed, error = await self._verify_recorded_absence(container_id)
+                outcome = "removed" if observed == "verified_absent" else "failed"
+                ownership = observed == "verified_absent"
+            elif int(time.time()) >= request.deadline:
+                # Core stops waiting at the deadline; never begin destructive work after it.
+                observed, outcome, error, ownership = (
+                    "inspection_inconclusive", "refused", "reconciliation_request_expired", False,
+                )
+            else:
+                result = await self.runtime.remove_recorded(request.task_id)
+                observed = _OBSERVED_FROM_CONTAINMENT.get(result.state, "inspection_inconclusive")
+                if observed == "ownership_mismatch":
+                    outcome = "refused"
+                elif observed == "verified_absent":
+                    outcome = "removed"
+                error = result.error_code
+                ownership = observed in {"verified_running", "verified_stopped_allocated", "verified_absent"}
+            if observed == "verified_absent" and int(time.time()) >= request.deadline:
+                # Core stops waiting at the deadline; storage cleanup and slot release wait for a new request.
+                observed, outcome, error, ownership = (
+                    "inspection_inconclusive", "refused", "reconciliation_request_expired", False,
+                )
+            if observed == "verified_absent":
+                self._clean_reconciled_root(view)
+                proof = hashlib.sha256(
+                    f"{request.allocation_id}\n{container_id or '-'}\n{outcome}\n{request.request_id}".encode(),
+                ).hexdigest()
+                self.registry.finish_reconciliation(
+                    request.task_id, request.allocation_id, request.request_id, proof,
+                )
+            else:
+                self.registry.abandon_reconciliation(request.task_id, request.allocation_id)
+        except asyncio.CancelledError:
+            self._abandon_quietly(request)
+            raise
+        except Exception as exc:
+            self._abandon_quietly(request)
+            code = exc.code if isinstance(exc, BrokerError) else "cleanup_exception"
+            observed, outcome, error, ownership = "cleanup_uncertain", "failed", code[:64], False
+        final = self.registry.reconciliation_view(request.task_id)
+        return self._reconciliation_evidence(
+            request, final, observed=observed, outcome=outcome, ownership=ownership,
+            container_id=container_id, error=error,
+        )
+
+    def _abandon_quietly(self, request: ReconciliationRequest) -> None:
+        try:
+            self.registry.abandon_reconciliation(request.task_id, request.allocation_id)
+        except (BrokerError, OSError, sqlite3.Error):
+            # Startup recovery quarantines a cleaning_up task and its slot if this write is lost.
+            self._invalidate_storage_readiness("reconciliation_abandon_unpersisted")
 
     async def dispatch(self, payload: OperationRequest) -> dict[str, Any]:
         if self._closed:
@@ -1382,6 +1624,16 @@ def create_app(service: BrokerService, *, startup_callback: Callable[[], Callabl
         if task_id != claim.task_id:
             raise BrokerError("task_binding_mismatch", "URL task identity differs from the signed task claim.", 403)
         return await service.dispatch(payload)
+
+    @app.post("/v1/tasks/{task_id}/reconciliation")
+    async def reconciliation(
+        task_id: str,
+        payload: ReconciliationPayload,
+    ) -> dict[str, Any]:
+        request = ReconciliationRequest.from_dict(payload.request)
+        if task_id != request.task_id:
+            raise BrokerError("task_binding_mismatch", "URL task identity differs from the signed request.", 403)
+        return await service.reconcile(payload)
 
     return app
 

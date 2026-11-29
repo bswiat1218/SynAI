@@ -23,6 +23,12 @@ from synai.broker.protocol import (
     TOOL_KINDS,
     verify_claim,
 )
+from synai.broker.reconciliation import (
+    RECONCILIATION_FENCE_PREFIX,
+    ReconciliationRequest,
+    reconciliation_fence,
+    verify_reconciliation_request,
+)
 
 
 TASK_STATES = frozenset({
@@ -377,6 +383,16 @@ class BrokerRegistry:
                     owner_token_hash TEXT,
                     release_evidence TEXT,
                     updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS broker_reconciliation_requests (
+                    request_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    allocation_id TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    lease_generation INTEGER NOT NULL,
+                    request_digest TEXT NOT NULL,
+                    evidence_json TEXT,
+                    created_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS broker_storage_roles (
                     role_id TEXT PRIMARY KEY,
@@ -836,6 +852,8 @@ class BrokerRegistry:
             raise BrokerError("stale_fence", "Task claim lease generation is stale.", 409)
         if claim.lease_generation > task["lease_generation"]:
             raise BrokerError("fence_update_required", "A new fencing generation requires an explicit registered transfer.", 409)
+        if claim.fencing_token.startswith(RECONCILIATION_FENCE_PREFIX):
+            raise BrokerError("stale_fence", "Task fencing identity is invalid.", 409)
         actual = hashlib.sha256(claim.fencing_token.encode()).hexdigest()
         if not hmac.compare_digest(actual, task["fencing_token_hash"]):
             raise BrokerError("stale_fence", "Task fencing identity is invalid.", 409)
@@ -1291,3 +1309,253 @@ class BrokerRegistry:
             )
             if cursor.rowcount != 1:
                 raise BrokerError("container_not_owned", "No private container ownership record exists.", 404)
+
+    # -- Phase 13F-D exact-allocation reconciliation ---------------------------------------
+
+    def _require_ownership_authority(self) -> None:
+        # Reconciliation is the operator path out of ``recovery_incomplete``; every other latched
+        # failure (corruption, identity mismatch, storage loss) keeps ownership untrusted.
+        if self.failure_code not in {None, "recovery_incomplete"} or self.trust not in {
+            RegistryTrust.RECOVERABLE, RegistryTrust.RECOVERY_INCOMPLETE, RegistryTrust.COMPLETE,
+        }:
+            raise BrokerError(
+                "registry_unavailable",
+                "Registry ownership authority is not trusted for reconciliation.",
+                503,
+            )
+
+    @staticmethod
+    def _reconciliation_view(connection: sqlite3.Connection, task_id: str) -> dict[str, object]:
+        task = connection.execute("SELECT * FROM broker_tasks WHERE task_id = ?", (task_id,)).fetchone()
+        container = connection.execute(
+            "SELECT * FROM broker_containers WHERE task_id = ?", (task_id,),
+        ).fetchone()
+        slot = None
+        if task is not None and task["slot_id"]:
+            slot = connection.execute(
+                "SELECT state, task_id, allocation_id, owner_token_hash FROM broker_slots WHERE slot_id = ?",
+                (task["slot_id"],),
+            ).fetchone()
+        operations = connection.execute(
+            "SELECT operation_id, claim_id, kind, state FROM broker_operations WHERE task_id = ? "
+            "ORDER BY created_at, operation_id",
+            (task_id,),
+        ).fetchall()
+        slot_state = None
+        if task is not None and slot is not None:
+            if slot["task_id"] == task_id:
+                owned_slot = (
+                    slot["allocation_id"] == task["allocation_id"]
+                    and slot["owner_token_hash"] is not None
+                    and hmac.compare_digest(slot["owner_token_hash"], task["slot_owner_token_hash"] or "")
+                )
+                # A slot row naming this task with a different allocation or owner is never "released".
+                slot_state = slot["state"] if owned_slot else None
+            else:
+                slot_state = "released"
+        return {
+            "task": None if task is None else dict(task),
+            "container": None if container is None else dict(container),
+            "slot_state": slot_state,
+            "operations": [dict(row) for row in operations],
+        }
+
+    def reconciliation_view(self, task_id: str) -> dict[str, object]:
+        with self.connect() as connection:
+            return self._reconciliation_view(connection, task_id)
+
+    def begin_reconciliation(
+        self, request: dict[str, object], signature: str, now: int,
+    ) -> dict[str, object]:
+        """Consume a verified request once and fence the exact allocation before any inspection.
+
+        The new generation and fencing hash make every previously issued claim stale. In ``remove``
+        mode the task moves to ``cleaning_up`` and its slot is quarantined in the same transaction.
+        """
+        self._require_ownership_authority()
+        # The caller's clock may be stale (lock waits, RPC); never accept a request past its deadline.
+        now = max(int(now), int(time.time()))
+        parsed = ReconciliationRequest.from_dict(request)
+        verify_reconciliation_request(parsed, signature, self.config.claim_key, now)
+        request = parsed.to_dict()
+        request_digest = parsed.digest()
+        task_id = request["task_id"]
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                try:
+                    connection.execute(
+                        "INSERT INTO broker_reconciliation_requests(request_id, task_id, allocation_id, "
+                        "mode, lease_generation, request_digest, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            request["request_id"], task_id, request["allocation_id"], request["mode"],
+                            request["lease_generation"], request_digest, now,
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise BrokerError("request_replayed", "Reconciliation request was already used.", 409) from exc
+                task = connection.execute(
+                    "SELECT * FROM broker_tasks WHERE task_id = ?", (task_id,),
+                ).fetchone()
+                binding = "ok"
+                if task is None:
+                    binding = "task_unknown"
+                elif any(task[column] != request[field] for column, field in (
+                    ("allocation_id", "allocation_id"), ("snapshot_digest", "snapshot_digest"),
+                    ("image_digest", "image_digest"), ("profile", "resource_profile"),
+                )):
+                    binding = "mismatch"
+                else:
+                    container = connection.execute(
+                        "SELECT allocation_id, image_digest, snapshot_digest, resource_profile "
+                        "FROM broker_containers WHERE task_id = ?",
+                        (task_id,),
+                    ).fetchone()
+                    if container is not None and (
+                        container["allocation_id"] != task["allocation_id"]
+                        or container["image_digest"] != task["image_digest"]
+                        or container["snapshot_digest"] != task["snapshot_digest"]
+                        or container["resource_profile"] != task["profile"]
+                    ):
+                        binding = "mismatch"
+                if binding == "ok" and connection.execute(
+                    "SELECT 1 FROM broker_operations WHERE task_id = ? AND state IN ('claimed', 'running') LIMIT 1",
+                    (task_id,),
+                ).fetchone() is not None:
+                    binding = "operation_active"
+                if binding == "ok" and request["lease_generation"] <= task["lease_generation"]:
+                    binding = "stale_generation"
+                if binding == "ok":
+                    connection.execute(
+                        "UPDATE broker_tasks SET lease_generation = ?, fencing_token_hash = ?, updated_at = ? "
+                        "WHERE task_id = ?",
+                        (
+                            request["lease_generation"], reconciliation_fence(request["request_id"]),
+                            now, task_id,
+                        ),
+                    )
+                    if request["mode"] == "remove" and task["state"] != "removed":
+                        connection.execute(
+                            "UPDATE broker_tasks SET state = 'cleaning_up', updated_at = ? WHERE task_id = ?",
+                            (now, task_id),
+                        )
+                        connection.execute(
+                            "UPDATE broker_slots SET state = 'quarantined', updated_at = ? "
+                            "WHERE task_id = ? AND allocation_id = ? AND state != 'free'",
+                            (now, task_id, task["allocation_id"]),
+                        )
+                view = self._reconciliation_view(connection, task_id)
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+        view["binding"] = binding
+        return view
+
+    def finish_reconciliation(
+        self, task_id: str, allocation_id: str, request_id: str, evidence: str,
+    ) -> None:
+        """Atomically record proven absence and return the exact quarantined slot to the pool."""
+        self._require_ownership_authority()
+        if not evidence or len(evidence) > 4096:
+            raise BrokerError("slot_release_evidence_invalid", "Reconciliation evidence is invalid.", 500)
+        now = int(time.time())
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                task = connection.execute(
+                    "SELECT * FROM broker_tasks WHERE task_id = ?", (task_id,),
+                ).fetchone()
+                if (
+                    task is None or task["allocation_id"] != allocation_id
+                    or task["state"] not in {"cleaning_up", "removed"}
+                    or not hmac.compare_digest(task["fencing_token_hash"], reconciliation_fence(request_id))
+                ):
+                    raise BrokerError("reconciliation_fenced", "Reconciliation authority was superseded.", 409)
+                if connection.execute(
+                    "SELECT 1 FROM broker_operations WHERE task_id = ? AND state IN ('claimed', 'running') LIMIT 1",
+                    (task_id,),
+                ).fetchone() is not None:
+                    raise BrokerError("operation_active", "A Broker operation is still active.", 409)
+                container = connection.execute(
+                    "SELECT container_id FROM broker_containers WHERE task_id = ?", (task_id,),
+                ).fetchone()
+                if container is not None and not container["container_id"]:
+                    raise BrokerError(
+                        "container_identity_unrecorded",
+                        "A reserved allocation without a recorded container identity cannot be proven absent.",
+                        409,
+                    )
+                if container is None and connection.execute(
+                    "SELECT 1 FROM broker_operations WHERE task_id = ? AND kind = 'start' LIMIT 1",
+                    (task_id,),
+                ).fetchone() is not None:
+                    raise BrokerError(
+                        "container_reservation_missing",
+                        "A start operation exists without a write-ahead container reservation.",
+                        409,
+                    )
+                connection.execute(
+                    "UPDATE broker_containers SET lifecycle_state = 'removed', "
+                    "cleanup_evidence = coalesce(cleanup_evidence, ?), reconciliation_evidence = ? "
+                    "WHERE task_id = ? AND allocation_id = ?",
+                    (evidence, f"verified_absent:{evidence}", task_id, allocation_id),
+                )
+                connection.execute(
+                    "UPDATE broker_operations SET state = 'reconciled', updated_at = ? "
+                    "WHERE task_id = ? AND state = 'uncertain'",
+                    (now, task_id),
+                )
+                connection.execute(
+                    "UPDATE broker_tasks SET state = 'removed', updated_at = ? WHERE task_id = ?",
+                    (now, task_id),
+                )
+                if task["slot_id"]:
+                    connection.execute(
+                        "UPDATE broker_slots SET state = 'free', task_id = NULL, allocation_id = NULL, "
+                        "owner_token_hash = NULL, release_evidence = ?, updated_at = ? "
+                        "WHERE slot_id = ? AND task_id = ? AND allocation_id = ? AND state != 'free'",
+                        (evidence, now, task["slot_id"], task_id, allocation_id),
+                    )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+    def abandon_reconciliation(self, task_id: str, allocation_id: str) -> None:
+        """Keep an unproven allocation fenced: task uncertain, container and slot quarantined."""
+        now = int(time.time())
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    "UPDATE broker_tasks SET state = 'uncertain', updated_at = ? "
+                    "WHERE task_id = ? AND allocation_id = ? AND state = 'cleaning_up'",
+                    (now, task_id, allocation_id),
+                )
+                connection.execute(
+                    "UPDATE broker_containers SET lifecycle_state = 'quarantined' "
+                    "WHERE task_id = ? AND allocation_id = ? AND lifecycle_state != 'removed'",
+                    (task_id, allocation_id),
+                )
+                connection.execute(
+                    "UPDATE broker_slots SET state = 'quarantined', updated_at = ? "
+                    "WHERE task_id = ? AND allocation_id = ? AND state != 'free'",
+                    (now, task_id, allocation_id),
+                )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+    def store_reconciliation_evidence(self, request_id: str, evidence_json: str) -> None:
+        if not evidence_json or len(evidence_json) > 256 * 1024:
+            raise BrokerError("reconciliation_evidence_invalid", "Reconciliation evidence is invalid.", 500)
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE broker_reconciliation_requests SET evidence_json = ? "
+                "WHERE request_id = ? AND evidence_json IS NULL",
+                (evidence_json, request_id),
+            )
+            if cursor.rowcount != 1:
+                raise BrokerError("reconciliation_evidence_conflict", "Reconciliation evidence already exists.", 409)

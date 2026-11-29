@@ -25,6 +25,7 @@ from synai.broker.processes import ChildProcesses
 ContainmentState = Literal[
     "verified_stopped", "verified_absent", "still_running",
     "runtime_unavailable", "identity_mismatch", "inspection_inconclusive",
+    "verified_running", "removal_unconfirmed",
 ]
 
 
@@ -661,6 +662,103 @@ class RootlessPodmanRuntime:
         self.registry.record_reconciliation(
             task_id, "removed", f"verified_absent:{evidence}",
         )
+
+    def reconciliation_runtime_trusted(self) -> bool:
+        """Whether runtime answers may support reconciliation evidence, including absence.
+
+        Stricter than emergency containment: a "missing" answer from Podman is only meaningful
+        when its storage and configuration roles are currently verified and no child process
+        from an earlier runtime call is unresolved.
+        """
+        return (
+            self.storage_containment_check is not None
+            and self.storage_containment_check() is True
+            and not self.processes_unresolved
+            and self.emergency_containment_available()
+        )
+
+    async def observe_recorded(self, task_id: str) -> ContainmentResult:
+        """Read-only exact-identity observation; never stops, kills or removes anything."""
+        lock = self._containment_locks.setdefault(task_id, asyncio.Lock())
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=2)
+        except TimeoutError:
+            return ContainmentResult("inspection_inconclusive", error_code="containment_busy")
+        try:
+            if not self.reconciliation_runtime_trusted():
+                return ContainmentResult(
+                    "runtime_unavailable", error_code="containment_authority_unavailable",
+                )
+            try:
+                owned = self.registry.container_record(task_id)
+                self._validate_containment_record(task_id, owned)
+            except (BrokerError, OSError, sqlite3.Error, TypeError, ValueError) as exc:
+                return ContainmentResult(
+                    "identity_mismatch",
+                    error_code=exc.code if isinstance(exc, BrokerError) else "ownership_record_unavailable",
+                )
+            info = await self._containment_inspect(task_id, owned)
+            if isinstance(info, ContainmentResult):
+                return self._trusted_absence(info)
+            if info["State"]["Running"] is True:
+                return ContainmentResult("verified_running")
+            return self._verified_stopped(info)
+        finally:
+            lock.release()
+
+    def _trusted_absence(self, result: ContainmentResult) -> ContainmentResult:
+        # Re-check after the runtime answered: trust may have been lost while the probe ran.
+        if result.state == "verified_absent" and not self.reconciliation_runtime_trusted():
+            return ContainmentResult("runtime_unavailable", error_code="containment_authority_unavailable")
+        return result
+
+    async def remove_recorded(self, task_id: str) -> ContainmentResult:
+        """Contain and remove exactly the recorded owned container, confirming absence afterwards.
+
+        Only the 64-hex container ID from the durable owner record is passed to the runtime, and
+        only after its labels, image and allocation matched that record. Any doubt returns a
+        non-absent state; the caller must keep the allocation quarantined.
+        """
+        lock = self._containment_locks.setdefault(task_id, asyncio.Lock())
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=2)
+        except TimeoutError:
+            return ContainmentResult("inspection_inconclusive", error_code="containment_busy")
+        try:
+            if not self.reconciliation_runtime_trusted():
+                return ContainmentResult(
+                    "runtime_unavailable", error_code="containment_authority_unavailable",
+                )
+            contained = await self._contain_recorded_locked(task_id)
+            if contained.state != "verified_stopped":
+                return self._trusted_absence(contained)
+            owned = self.registry.container_record(task_id)
+            self._validate_containment_record(task_id, owned)
+            container_id = owned["container_id"]
+            if not self.reconciliation_runtime_trusted():
+                return ContainmentResult(
+                    "inspection_inconclusive", error_code="containment_authority_unavailable",
+                )
+            try:
+                await self._run("rm", container_id, timeout=10, maximum=4096)
+            except (BrokerError, OSError, TimeoutError):
+                pass
+            try:
+                exists = await self._container_exists(container_id)
+            except (BrokerError, OSError, TimeoutError):
+                return ContainmentResult("runtime_unavailable", error_code="container_state_unavailable")
+            if not self.reconciliation_runtime_trusted():
+                return ContainmentResult("runtime_unavailable", error_code="containment_authority_unavailable")
+            if exists:
+                return ContainmentResult("removal_unconfirmed", error_code="container_removal_unconfirmed")
+            evidence = hashlib.sha256(
+                f"{container_id}\n{owned['allocation_id']}\nremoved".encode(),
+            ).hexdigest()
+            return ContainmentResult("verified_absent", evidence=evidence)
+        except (BrokerError, sqlite3.Error, TypeError, ValueError):
+            return ContainmentResult("identity_mismatch", error_code="container_ownership_invalid")
+        finally:
+            lock.release()
 
     async def _container_exists(self, container_id: str) -> bool:
         self._require_storage_launch_acceptance()

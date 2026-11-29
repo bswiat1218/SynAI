@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import hashlib
 import ipaddress
 import json
 import os
@@ -46,6 +47,7 @@ from synai.web.broker_adapter import (
     BrokerTransportRejected,
     BrokerTransportUnavailable,
     BrokerUnavailable,
+    DisabledBrokerTransport,
 )
 from synai.web.broker_control import (
     BrokerControlConfig,
@@ -60,6 +62,7 @@ from synai.web.broker_transport import (
 )
 from synai.web.distributed import DistributedError
 from synai.web.task_lifecycle import ProductionTaskRunner
+from synai.web.task_reconciliation import TaskReconciliationService
 from tests.broker_double import FakeBroker
 from tests.test_production_tasks import TARGET_ID, ProductionTaskHarness, unittest_verifier
 
@@ -339,6 +342,13 @@ class DisposableBrokerService:
     async def close(self) -> None:
         if self.client is not None:
             await self.client.close()
+
+    async def reconcile(self, payload: Any) -> dict[str, Any]:
+        try:
+            reply, _ = await self.fake.reconcile(payload.request, payload.signature)
+        except BrokerTransportRejected as exc:
+            raise BrokerError(exc.code, "Broker refused reconciliation.", exc.status or 409) from exc
+        return reply
 
     async def dispatch(self, payload: Any) -> dict[str, Any]:
         request = payload.model_dump(exclude_none=True)
@@ -789,6 +799,40 @@ class MutualTLSIntegrationTests(MutualTLSBrokerFixture):
         huge = self.run_async(raw(f"/v1/tasks/{task_id}/operations", b"x" * (2 * 1024 * 1024 + 1)))
         self.assertEqual((huge.status_code, huge.json()["error"]["code"]), (413, "request_too_large"))
         self.assertEqual(len(self.service.fake.log), len(kinds))
+
+    def test_reconciliation_evidence_is_bound_to_the_observed_broker_leaf(self):
+        leaf = x509.load_pem_x509_certificate(self.pki.broker[0].read_bytes())
+        served = hashlib.sha256(leaf.public_bytes(serialization.Encoding.DER)).hexdigest()
+        fake = self.service.fake
+        fake.identity = served
+        fake.faults = {"verify": "drop_reply"}
+        task_id, _ = self.approved()
+        report = self.execute(task_id, self.config())
+        self.assertEqual(report["state"], "uncertain", report)
+        fake.faults = {}
+
+        async def reconcile(identity: str) -> dict[str, Any]:
+            async with MutualTLSBrokerTransport(self.config()) as transport:
+                service = TaskReconciliationService(self.tasks, self.authority, transport, broker_identity=identity)
+                return await service.request_evidence(
+                    task_id, mode="remove", principal_token_hash=self.web_principal, confirm_task_id=task_id,
+                )
+
+        # A trusted chain is not enough: evidence must come from the configured Broker deployment.
+        pinned_elsewhere = self.run_async(reconcile("0" * 64))
+        self.assertEqual(
+            (pinned_elsewhere["releasable"], pinned_elsewhere["error_code"]), (False, "broker_identity_mismatch"),
+        )
+        self.assertEqual(self.slot_holder(), task_id)
+        evidence = self.run_async(reconcile(served))
+        self.assertTrue(evidence["releasable"], evidence)
+        service = TaskReconciliationService(self.tasks, self.authority, DisabledBrokerTransport(), broker_identity=served)
+        outcome = service.decide(
+            task_id, evidence_id=evidence["evidence_id"], decision="release",
+            idempotency_key="mtls-release-0001", principal_token_hash=self.web_principal, confirm_task_id=task_id,
+        )
+        self.assertTrue(outcome["released"])
+        self.assertIsNone(self.slot_holder())
 
     def test_production_claims_fail_closed_without_production_authority(self):
         self.servers.run(self.core_listener.stop())

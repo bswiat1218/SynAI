@@ -182,8 +182,8 @@ class FakeQuotaManager:
                     raise BrokerError("workspace_cleanup_incomplete", "Task root is not empty.", 409)
             root.rmdir()
 
-    def clean_task_root(self, task_id: str) -> None:
-        root = self.task_path_for_inspection(task_id)
+    def clean_task_root(self, task_id: str, *, allow_quarantined: bool = False) -> None:
+        root = self.task_path_for_inspection(task_id, allow_quarantined=allow_quarantined)
         if root.exists():
             with Directory(root) as directory:
                 remove_tree(directory)

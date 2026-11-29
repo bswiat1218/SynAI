@@ -91,6 +91,9 @@ class DisabledBrokerTransport:
     async def submit(self, request: dict[str, Any]) -> dict[str, Any]:
         raise BrokerTransportUnavailable("production_broker_not_qualified")
 
+    async def reconcile(self, request: dict[str, Any], signature: str) -> tuple[dict[str, Any], str]:
+        raise BrokerTransportUnavailable("production_broker_not_qualified")
+
 
 class BrokerExecutionAdapter:
     """Translate journaled, approved operations into restricted versioned Broker requests."""

@@ -138,8 +138,10 @@ def _crash_expiry_in_process(data_root, target_name) -> None:
 
 
 def _drop_v12_schema(connection) -> None:
-    """Remove schema-v12 production-task tables so a test can simulate an older database."""
+    """Remove schema-v12 production-task and v13 reconciliation tables to simulate an older database."""
     for table in (
+        "broker_claim_acknowledgements", "production_reconciliation_audit", "production_reconciliation_decisions",
+        "production_reconciliation_evidence", "production_reconciliation_requests",
         "production_execution_slot", "production_task_operations", "production_task_events",
         "production_task_approvals", "production_tasks",
     ):
@@ -2677,6 +2679,27 @@ class DistributedFoundationTests(unittest.TestCase):
             self.assertEqual(migrated.execute("SELECT project_id FROM projects").fetchone()[0], "legacy-project")
             self.assertEqual(migrated.execute("SELECT token_hash FROM sessions").fetchone()[0], "session-hash")
             self.assertEqual(migrated.execute("SELECT count(*) FROM logical_projects").fetchone()[0], 0)
+
+    def test_v12_database_gains_reconciliation_tables_without_touching_tasks(self) -> None:
+        reconciliation = {
+            "broker_claim_acknowledgements", "production_reconciliation_requests", "production_reconciliation_evidence",
+            "production_reconciliation_decisions", "production_reconciliation_audit",
+        }
+        with self.database.connect() as connection:
+            for table in (
+                "broker_claim_acknowledgements", "production_reconciliation_audit",
+                "production_reconciliation_decisions", "production_reconciliation_evidence",
+                "production_reconciliation_requests",
+            ):
+                connection.execute(f"DROP TABLE {table}")
+            connection.execute("PRAGMA user_version = 12")
+        self.database.initialize()
+        with self.database.connect() as connection:
+            tables = {
+                row["name"] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 13)
+        self.assertLessEqual(reconciliation | {"production_tasks", "production_execution_slot"}, tables)
 
     def test_snapshot_staging_schema_upgrade_preserves_existing_snapshots(self) -> None:
         adapter = self.open_test_snapshot(b"pass")

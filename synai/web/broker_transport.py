@@ -23,6 +23,7 @@ application factory constructs it, and the Broker keeps its readiness refusals.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
@@ -266,6 +267,44 @@ class MutualTLSBrokerTransport:
         finally:
             self._inflight.discard(exchange)
 
+    async def reconcile(self, request: dict[str, Any], signature: str) -> tuple[dict[str, Any], str]:
+        """Send one Core-signed reconciliation request; return the reply and the Broker leaf identity.
+
+        The identity is the SHA-256 of the DER leaf certificate observed on the exact TLS stream
+        that carried the reply, so evidence can be bound to a specific Broker deployment.
+        """
+        if self._closed:
+            raise BrokerTransportUnavailable("broker_transport_closed")
+        task_id = request.get("task_id") if isinstance(request, dict) else None
+        if not isinstance(task_id, str) or not _ID.fullmatch(task_id) or not isinstance(signature, str):
+            raise BrokerTransportUnavailable("broker_request_invalid")
+        try:
+            body = canonical_json({"schema_version": 1, "request": request, "signature": signature})
+        except (BrokerError, TypeError, ValueError) as exc:
+            raise BrokerTransportUnavailable("broker_request_invalid") from exc
+        if len(body) > MAX_REQUEST_BYTES:
+            raise BrokerTransportUnavailable("broker_request_too_large")
+        peer: list[str] = []
+        dispatch = _Dispatch()
+        exchange = asyncio.ensure_future(
+            self._exchange(f"/v1/tasks/{task_id}/reconciliation", body, dispatch, peer),
+        )
+        self._inflight.add(exchange)
+        try:
+            reply = await exchange
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+            if dispatch.sent:
+                raise BrokerTransportInterrupted("broker_transport_shutdown") from None
+            raise BrokerTransportUnavailable("broker_transport_closed") from None
+        finally:
+            self._inflight.discard(exchange)
+        if len(peer) != 1:
+            raise BrokerTransportInterrupted("broker_identity_unobserved")
+        return reply, peer[0]
+
     async def aclose(self) -> None:
         """Refuse new requests, abort in-flight exchanges and close every connection."""
         self._closed = True
@@ -298,7 +337,9 @@ class MutualTLSBrokerTransport:
             raise BrokerTransportUnavailable("broker_request_too_large")
         return f"/v1/tasks/{task_id}/operations", body
 
-    async def _exchange(self, path: str, body: bytes, dispatch: _Dispatch) -> dict[str, Any]:
+    async def _exchange(
+        self, path: str, body: bytes, dispatch: _Dispatch, peer: list[str] | None = None,
+    ) -> dict[str, Any]:
         acquired = False
         try:
             try:
@@ -313,7 +354,7 @@ class MutualTLSBrokerTransport:
                 raise BrokerTransportUnavailable("broker_transport_closed")
             dispatch.sent = True
             async with asyncio.timeout(self.config.operation_timeout):
-                return await self._post(path, body)
+                return await self._post(path, body, peer)
         finally:
             if acquired:
                 self._lock.release()
@@ -336,7 +377,7 @@ class MutualTLSBrokerTransport:
         if not alive:
             raise BrokerTransportUnavailable("broker_probe_invalid")
 
-    async def _post(self, path: str, body: bytes) -> dict[str, Any]:
+    async def _post(self, path: str, body: bytes, peer: list[str] | None = None) -> dict[str, Any]:
         headers_received = False
         try:
             async with self._client.stream(
@@ -344,6 +385,10 @@ class MutualTLSBrokerTransport:
                 headers={"content-type": "application/json"}, extensions=self._extensions,
             ) as response:
                 headers_received = True
+                if peer is not None:
+                    identity = _peer_identity(response)
+                    if identity is not None:
+                        peer.append(identity)
                 if response.status_code != 200:
                     raise BrokerTransportRejected(
                         await _error_code(response), response.status_code,
@@ -367,6 +412,15 @@ class MutualTLSBrokerTransport:
         if not isinstance(reply, dict):
             raise BrokerTransportInterrupted("broker_reply_malformed")
         return reply
+
+
+def _peer_identity(response: httpx.Response) -> str | None:
+    stream = response.extensions.get("network_stream")
+    ssl_object = stream.get_extra_info("ssl_object") if stream is not None else None
+    if ssl_object is None:
+        return None
+    certificate = ssl_object.getpeercert(binary_form=True)
+    return hashlib.sha256(certificate).hexdigest() if certificate else None
 
 
 class _Oversized(Exception):

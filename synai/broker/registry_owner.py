@@ -192,6 +192,12 @@ def _claim(value: object) -> TaskClaim:
     return TaskClaim.from_dict(value)
 
 
+def _reconciliation_request(value: object) -> dict[str, Any]:
+    from synai.broker.reconciliation import ReconciliationRequest
+
+    return ReconciliationRequest.from_dict(value).to_dict()
+
+
 def _slot_ids(value: object) -> frozenset[str] | None:
     if value is None:
         return None
@@ -330,6 +336,23 @@ _OPERATIONS: dict[str, tuple[dict[str, Callable[[object], Any]], str,
         lambda r, a: r.mark_container(a["task_id"], a["state"],
                                       termination=a["termination"], cleanup=a["cleanup"]),
     ),
+    "reconciliation_view": ({"task_id": _ID}, "dict", lambda r, a: r.reconciliation_view(a["task_id"])),
+    "begin_reconciliation": (
+        {"request": _reconciliation_request, "signature": _ID, "now": _integer}, "dict",
+        lambda r, a: r.begin_reconciliation(a["request"], a["signature"], a["now"]),
+    ),
+    "finish_reconciliation": (
+        {"task_id": _ID, "allocation_id": _ID, "request_id": _ID, "evidence": _text}, "none",
+        lambda r, a: r.finish_reconciliation(a["task_id"], a["allocation_id"], a["request_id"], a["evidence"]),
+    ),
+    "abandon_reconciliation": (
+        {"task_id": _ID, "allocation_id": _ID}, "none",
+        lambda r, a: r.abandon_reconciliation(a["task_id"], a["allocation_id"]),
+    ),
+    "store_reconciliation_evidence": (
+        {"request_id": _ID, "evidence_json": _text}, "none",
+        lambda r, a: r.store_reconciliation_evidence(a["request_id"], a["evidence_json"]),
+    ),
 }
 OPERATIONS = frozenset(_OPERATIONS)
 # Everything else may commit; such a result must never be reported as a failure.
@@ -338,7 +361,7 @@ _READ_ONLY = frozenset({
     "container_records", "uncertain_operations", "task", "slot_inventory_matches",
     "storage_role_inventory_matches", "storage_role_configurations", "unassigned_legacy_tasks",
     "task_slot", "has_quarantined_slots", "has_pending_slot_releases", "slot_configurations",
-    "pending_slot_releases", "task_has_unresolved_operations",
+    "pending_slot_releases", "task_has_unresolved_operations", "reconciliation_view",
 })
 
 
@@ -889,3 +912,19 @@ class RegistryOwnerClient:
                        cleanup: str | None = None) -> None:
         self._call("mark_container", task_id=task_id, state=state, termination=termination,
                    cleanup=cleanup)
+
+    def reconciliation_view(self, task_id: str) -> dict[str, object]:
+        return self._call("reconciliation_view", task_id=task_id)
+
+    def begin_reconciliation(self, request: dict[str, object], signature: str, now: int) -> dict[str, object]:
+        return self._call("begin_reconciliation", request=request, signature=signature, now=now)
+
+    def finish_reconciliation(self, task_id: str, allocation_id: str, request_id: str, evidence: str) -> None:
+        self._call("finish_reconciliation", task_id=task_id, allocation_id=allocation_id,
+                   request_id=request_id, evidence=evidence)
+
+    def abandon_reconciliation(self, task_id: str, allocation_id: str) -> None:
+        self._call("abandon_reconciliation", task_id=task_id, allocation_id=allocation_id)
+
+    def store_reconciliation_evidence(self, request_id: str, evidence_json: str) -> None:
+        self._call("store_reconciliation_evidence", request_id=request_id, evidence_json=evidence_json)

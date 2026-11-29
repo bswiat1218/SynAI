@@ -698,9 +698,9 @@ class QuotaSlotManager:
     def create_task_root(self, task_id: str) -> Directory:
         return self.open_task_root(task_id, create=True)
 
-    def clean_task_root(self, task_id: str) -> None:
+    def clean_task_root(self, task_id: str, *, allow_quarantined: bool = False) -> None:
         self._require_file_authority()
-        assignment = self.registry.task_slot(task_id)
+        assignment = self.registry.task_slot(task_id, allow_quarantined=allow_quarantined)
         try:
             with self.open_storage_role(f"task-{assignment['slot_id']}") as slot:
                 try:
@@ -708,7 +708,9 @@ class QuotaSlotManager:
                 except FileNotFoundError:
                     return
                 with root:
-                    if self.registry.task_slot(task_id)["allocation_id"] != assignment["allocation_id"]:
+                    if self.registry.task_slot(
+                        task_id, allow_quarantined=allow_quarantined,
+                    )["allocation_id"] != assignment["allocation_id"]:
                         raise BrokerError("workspace_slot_mismatch", "Task allocation changed during cleanup.", 409)
                     project_id, flags = _project_attributes(root.fd)
                     if project_id != assignment["project_id"] or not flags & _FS_XFLAG_PROJINHERIT:
