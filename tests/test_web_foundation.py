@@ -302,7 +302,11 @@ class WebFoundationTests(unittest.TestCase):
         )
         paths = self.app.openapi()["paths"]
         self.assertIn("/api/v1/chat/sessions", paths)
-        self.assertFalse(any("/tools" in path or "/execute" in path for path in paths))
+        self.assertFalse(any("/tools" in path for path in paths))
+        self.assertEqual(
+            {path for path in paths if "/execute" in path},
+            {"/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute"},
+        )
         project_methods = {
             method
             for path, methods in self.app.openapi()["paths"].items()

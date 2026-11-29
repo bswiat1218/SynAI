@@ -997,35 +997,484 @@
         "title": "PasswordChangeRequest",
         "type": "object"
       },
+      "ProductionTaskApprovalResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "approval_id": {
+            "title": "Approval Id",
+            "type": "string"
+          },
+          "authority_digest": {
+            "title": "Authority Digest",
+            "type": "string"
+          },
+          "decision": {
+            "title": "Decision",
+            "type": "string"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "integer"
+          },
+          "image_profile_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Profile Id"
+          },
+          "plan_digest": {
+            "title": "Plan Digest",
+            "type": "string"
+          },
+          "scope": {
+            "additionalProperties": true,
+            "title": "Scope",
+            "type": "object"
+          },
+          "scope_digest": {
+            "title": "Scope Digest",
+            "type": "string"
+          }
+        },
+        "required": [
+          "approval_id",
+          "decision",
+          "plan_digest",
+          "scope",
+          "scope_digest",
+          "authority_digest",
+          "expires_at",
+          "image_profile_id"
+        ],
+        "title": "ProductionTaskApprovalResponse",
+        "type": "object"
+      },
       "ProductionTaskCapabilityResponse": {
         "additionalProperties": false,
         "properties": {
           "admission_available": {
-            "const": false,
             "default": false,
             "title": "Admission Available",
             "type": "boolean"
           },
           "execution_available": {
-            "const": false,
             "default": false,
             "title": "Execution Available",
             "type": "boolean"
           },
           "reason": {
-            "const": "production_broker_not_qualified",
+            "anyOf": [
+              {
+                "const": "production_broker_not_qualified",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": "production_broker_not_qualified",
-            "title": "Reason",
-            "type": "string"
+            "title": "Reason"
           },
           "schema_version": {
             "const": 1,
             "default": 1,
             "title": "Schema Version",
             "type": "integer"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/ProductionTaskTargetResponse"
+            },
+            "maxItems": 8,
+            "title": "Targets",
+            "type": "array"
           }
         },
         "title": "ProductionTaskCapabilityResponse",
+        "type": "object"
+      },
+      "ProductionTaskCommandRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "idempotency_key": {
+            "maxLength": 128,
+            "minLength": 8,
+            "pattern": "^[A-Za-z0-9_.:-]+$",
+            "title": "Idempotency Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "idempotency_key"
+        ],
+        "title": "ProductionTaskCommandRequest",
+        "type": "object"
+      },
+      "ProductionTaskCommandResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "new_request": {
+            "title": "New Request",
+            "type": "boolean"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 1.0,
+            "title": "State Version",
+            "type": "integer"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "state",
+          "state_version",
+          "new_request"
+        ],
+        "title": "ProductionTaskCommandResponse",
+        "type": "object"
+      },
+      "ProductionTaskCreateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "goal": {
+            "maxLength": 16384,
+            "minLength": 1,
+            "title": "Goal",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "maxLength": 128,
+            "minLength": 8,
+            "pattern": "^[A-Za-z0-9_.:-]+$",
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "snapshot_id": {
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Snapshot Id",
+            "type": "string"
+          },
+          "target_id": {
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Target Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "snapshot_id",
+          "target_id",
+          "goal",
+          "idempotency_key"
+        ],
+        "title": "ProductionTaskCreateRequest",
+        "type": "object"
+      },
+      "ProductionTaskDecisionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "approval_id": {
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Approval Id",
+            "type": "string"
+          },
+          "approve": {
+            "title": "Approve",
+            "type": "boolean"
+          },
+          "expected_plan_digest": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Expected Plan Digest",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "maxLength": 128,
+            "minLength": 8,
+            "pattern": "^[A-Za-z0-9_.:-]+$",
+            "title": "Idempotency Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "approval_id",
+          "expected_plan_digest",
+          "approve"
+        ],
+        "title": "ProductionTaskDecisionRequest",
+        "type": "object"
+      },
+      "ProductionTaskDecisionResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "title": "Decision",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 1.0,
+            "title": "State Version",
+            "type": "integer"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "state",
+          "state_version",
+          "decision"
+        ],
+        "title": "ProductionTaskDecisionResponse",
+        "type": "object"
+      },
+      "ProductionTaskDetailResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "approval": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProductionTaskApprovalResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "binding_id": {
+            "title": "Binding Id",
+            "type": "string"
+          },
+          "cancellation_requested": {
+            "title": "Cancellation Requested",
+            "type": "boolean"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "integer"
+          },
+          "device_id": {
+            "title": "Device Id",
+            "type": "string"
+          },
+          "failure_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Code"
+          },
+          "goal": {
+            "maxLength": 16384,
+            "title": "Goal",
+            "type": "string"
+          },
+          "image_digest": {
+            "title": "Image Digest",
+            "type": "string"
+          },
+          "manifest_digest": {
+            "title": "Manifest Digest",
+            "type": "string"
+          },
+          "plan": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/ProductionTaskProgressResponse"
+          },
+          "project_id": {
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "resource_profile": {
+            "title": "Resource Profile",
+            "type": "string"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result"
+          },
+          "route_models": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "maxProperties": 8,
+            "title": "Route Models",
+            "type": "object"
+          },
+          "snapshot_id": {
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Snapshot Id",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 1.0,
+            "title": "State Version",
+            "type": "integer"
+          },
+          "target_id": {
+            "title": "Target Id",
+            "type": "string"
+          },
+          "task_id": {
+            "pattern": "^[a-f0-9]{32}$",
+            "title": "Task Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_id",
+          "project_id",
+          "snapshot_id",
+          "state",
+          "state_version",
+          "failure_code",
+          "created_at",
+          "updated_at",
+          "device_id",
+          "binding_id",
+          "manifest_digest",
+          "goal",
+          "target_id",
+          "image_digest",
+          "resource_profile",
+          "cancellation_requested",
+          "plan",
+          "route_models",
+          "approval",
+          "progress",
+          "result"
+        ],
+        "title": "ProductionTaskDetailResponse",
+        "type": "object"
+      },
+      "ProductionTaskEventResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "integer"
+          },
+          "from_state": {
+            "title": "From State",
+            "type": "string"
+          },
+          "repair_attempt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repair Attempt"
+          },
+          "state_version": {
+            "minimum": 1.0,
+            "title": "State Version",
+            "type": "integer"
+          },
+          "to_state": {
+            "title": "To State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state_version",
+          "from_state",
+          "to_state",
+          "created_at",
+          "repair_attempt"
+        ],
+        "title": "ProductionTaskEventResponse",
+        "type": "object"
+      },
+      "ProductionTaskEventsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/ProductionTaskEventResponse"
+            },
+            "maxItems": 200,
+            "title": "Events",
+            "type": "array"
+          },
+          "has_more": {
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 1.0,
+            "title": "State Version",
+            "type": "integer"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "project_id",
+          "state_version",
+          "events",
+          "has_more"
+        ],
+        "title": "ProductionTaskEventsResponse",
         "type": "object"
       },
       "ProductionTaskListResponse": {
@@ -1044,6 +1493,54 @@
           "tasks"
         ],
         "title": "ProductionTaskListResponse",
+        "type": "object"
+      },
+      "ProductionTaskProgressResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "completed_steps": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 256,
+            "title": "Completed Steps",
+            "type": "array"
+          },
+          "repair_attempts": {
+            "maximum": 2.0,
+            "minimum": 0.0,
+            "title": "Repair Attempts",
+            "type": "integer"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review"
+          },
+          "verification_history": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "maxItems": 3,
+            "title": "Verification History",
+            "type": "array"
+          }
+        },
+        "required": [
+          "completed_steps",
+          "repair_attempts",
+          "verification_history",
+          "review"
+        ],
+        "title": "ProductionTaskProgressResponse",
         "type": "object"
       },
       "ProductionTaskSummaryResponse": {
@@ -1104,6 +1601,35 @@
           "updated_at"
         ],
         "title": "ProductionTaskSummaryResponse",
+        "type": "object"
+      },
+      "ProductionTaskTargetResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "image_digest": {
+            "title": "Image Digest",
+            "type": "string"
+          },
+          "image_profile_id": {
+            "title": "Image Profile Id",
+            "type": "string"
+          },
+          "resource_profile": {
+            "title": "Resource Profile",
+            "type": "string"
+          },
+          "target_id": {
+            "title": "Target Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_id",
+          "image_digest",
+          "image_profile_id",
+          "resource_profile"
+        ],
+        "title": "ProductionTaskTargetResponse",
         "type": "object"
       },
       "ProjectActivityEventResponse": {
@@ -4176,6 +4702,504 @@
           }
         ],
         "summary": "List Production Tasks"
+      },
+      "post": {
+        "operationId": "create_production_task_api_v1_logical_projects__project_id__production_tasks_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProductionTaskCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductionTaskSummaryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SessionCookie": []
+          },
+          {
+            "CsrfToken": []
+          }
+        ],
+        "summary": "Create Production Task"
+      }
+    },
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}": {
+      "get": {
+        "operationId": "get_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductionTaskDetailResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "SessionCookie": []
+          }
+        ],
+        "summary": "Get Production Task"
+      }
+    },
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/cancel": {
+      "post": {
+        "operationId": "cancel_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProductionTaskCommandRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductionTaskCommandResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "SessionCookie": []
+          },
+          {
+            "CsrfToken": []
+          }
+        ],
+        "summary": "Cancel Production Task"
+      }
+    },
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/decision": {
+      "post": {
+        "operationId": "decide_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__decision_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProductionTaskDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductionTaskDecisionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "SessionCookie": []
+          },
+          {
+            "CsrfToken": []
+          }
+        ],
+        "summary": "Decide Production Task"
+      }
+    },
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/events": {
+      "get": {
+        "operationId": "get_production_task_events_api_v1_logical_projects__project_id__production_tasks__task_id__events_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after_version",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "After Version",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductionTaskEventsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "SessionCookie": []
+          }
+        ],
+        "summary": "Get Production Task Events"
+      }
+    },
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute": {
+      "post": {
+        "operationId": "execute_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__execute_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProductionTaskCommandRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductionTaskCommandResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "SessionCookie": []
+          },
+          {
+            "CsrfToken": []
+          }
+        ],
+        "summary": "Execute Production Task"
+      }
+    },
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/prepare": {
+      "post": {
+        "operationId": "prepare_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__prepare_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProductionTaskCommandRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductionTaskCommandResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "SessionCookie": []
+          },
+          {
+            "CsrfToken": []
+          }
+        ],
+        "summary": "Prepare Production Task"
       }
     },
     "/api/v1/logical-projects/{project_id}/snapshots": {

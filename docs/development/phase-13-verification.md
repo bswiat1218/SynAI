@@ -6,6 +6,51 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Phase 13F-E lifecycle API and workbench increment — 2026-11-29
+
+**PARTIALLY COMPLETE — EXTERNAL ACCEPTANCE BLOCKED.** The offline milestone
+is also unfinished: snapshot-worker custody and settlement after an expired
+owner have no independently enforced proof, creation-time image-profile
+pinning and cross-login operator discovery remain open, and broader
+adversarial UI/API coverage and independently verified review are outstanding.
+Production Broker and real task execution remain **NO-GO**.
+
+The [API/design notes](../phase-13f-e-agent-tasks.md) describe the
+session-scoped lifecycle endpoints, approval, events and bounded workbench.
+Tests inject the existing runner and a fake Broker; ordinary Core composition
+returns a fixed unavailable capability and never creates that controller or
+a transport. Unresolved worker custody leaves pre-admission work nonterminal
+and blocks automatic reconciliation of recovered execution. No host changes,
+Podman execution or client patch application were performed.
+
+Python 3.12.3 commands executed:
+
+- `python -m unittest tests.test_web_production_tasks tests.test_production_tasks
+  tests.test_task_reconciliation tests.test_web_openapi`: 102 passed.
+- `python -m unittest tests.test_broker_transport`: 23 passed on retry.
+  An earlier broader batch encountered a transient loopback port collision
+  and timed out in one transport fixture.
+- `python -m unittest tests.test_index_worker`: 29 passed. This exercises the
+  supervised worker locally, not production Broker isolation.
+- The two affected distributed/foundation route-boundary tests passed.
+- `python -m unittest discover -s tests` during development ran 1,142 tests:
+  39 failures, 288 errors, four skips. Broker/quota fixture failures include
+  `/tmp` ancestry rejected as untrusted. Two old route assertions were
+  subsequently updated for the explicitly scoped task-execute route and pass
+  individually. The OpenAPI check raced regeneration during that run and
+  passes in the focused batch. The full suite was not rerun after these edits.
+
+The actual interpreter was `.venv-3.12-ubuntu/bin/python` in every command
+above. `cd web && npm run typecheck && npm test -- --reporter=dot && npm run
+build` passed: 19 tests. The checked-in OpenAPI and TypeScript contracts were
+regenerated. Deterministic-native CI and browser automation were not run.
+
+A read-only `SynAI Security Reviewer` identified cancellation races, worker
+cleanup, recovery, provenance and output-labeling defects. Several were
+repaired with focused tests; the worker-custody/settlement problem remains
+intentionally fail-closed and unresolved. Review was static; an independent
+model and real host isolation were not verified.
+
 ## Phase 13F-E read-only increment — 2026-11-29
 
 **PARTIALLY COMPLETE — offline control plane unfinished; production NO-GO.**

@@ -527,7 +527,110 @@ export interface paths {
         /** List Production Tasks */
         get: operations["list_production_tasks_api_v1_logical_projects__project_id__production_tasks_get"];
         put?: never;
+        /** Create Production Task */
+        post: operations["create_production_task_api_v1_logical_projects__project_id__production_tasks_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Production Task */
+        get: operations["get_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__get"];
+        put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Production Task */
+        post: operations["cancel_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Decide Production Task */
+        post: operations["decide_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__decision_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Production Task Events */
+        get: operations["get_production_task_events_api_v1_logical_projects__project_id__production_tasks__task_id__events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Execute Production Task */
+        post: operations["execute_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__execute_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/prepare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Prepare Production Task */
+        post: operations["prepare_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__prepare_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1065,37 +1168,196 @@ export interface components {
             /** New Password */
             new_password: string;
         };
+        /** ProductionTaskApprovalResponse */
+        ProductionTaskApprovalResponse: {
+            /** Approval Id */
+            approval_id: string;
+            /** Authority Digest */
+            authority_digest: string;
+            /** Decision */
+            decision: string;
+            /** Expires At */
+            expires_at: number;
+            /** Image Profile Id */
+            image_profile_id: string | null;
+            /** Plan Digest */
+            plan_digest: string;
+            /** Scope */
+            scope: {
+                [key: string]: unknown;
+            };
+            /** Scope Digest */
+            scope_digest: string;
+        };
         /** ProductionTaskCapabilityResponse */
         ProductionTaskCapabilityResponse: {
             /**
              * Admission Available
              * @default false
-             * @constant
              */
-            admission_available: false;
+            admission_available: boolean;
             /**
              * Execution Available
              * @default false
-             * @constant
              */
-            execution_available: false;
+            execution_available: boolean;
             /**
              * Reason
              * @default production_broker_not_qualified
-             * @constant
              */
-            reason: "production_broker_not_qualified";
+            reason: "production_broker_not_qualified" | null;
             /**
              * Schema Version
              * @default 1
              * @constant
              */
             schema_version: 1;
+            /** Targets */
+            targets?: components["schemas"]["ProductionTaskTargetResponse"][];
+        };
+        /** ProductionTaskCommandRequest */
+        ProductionTaskCommandRequest: {
+            /** Idempotency Key */
+            idempotency_key: string;
+        };
+        /** ProductionTaskCommandResponse */
+        ProductionTaskCommandResponse: {
+            /** New Request */
+            new_request: boolean;
+            /** State */
+            state: string;
+            /** State Version */
+            state_version: number;
+            /** Task Id */
+            task_id: string;
+        };
+        /** ProductionTaskCreateRequest */
+        ProductionTaskCreateRequest: {
+            /** Goal */
+            goal: string;
+            /** Idempotency Key */
+            idempotency_key: string;
+            /** Snapshot Id */
+            snapshot_id: string;
+            /** Target Id */
+            target_id: string;
+        };
+        /** ProductionTaskDecisionRequest */
+        ProductionTaskDecisionRequest: {
+            /** Approval Id */
+            approval_id: string;
+            /** Approve */
+            approve: boolean;
+            /** Expected Plan Digest */
+            expected_plan_digest: string;
+            /** Idempotency Key */
+            idempotency_key: string;
+        };
+        /** ProductionTaskDecisionResponse */
+        ProductionTaskDecisionResponse: {
+            /** Decision */
+            decision: string;
+            /** State */
+            state: string;
+            /** State Version */
+            state_version: number;
+            /** Task Id */
+            task_id: string;
+        };
+        /** ProductionTaskDetailResponse */
+        ProductionTaskDetailResponse: {
+            approval: components["schemas"]["ProductionTaskApprovalResponse"] | null;
+            /** Binding Id */
+            binding_id: string;
+            /** Cancellation Requested */
+            cancellation_requested: boolean;
+            /** Created At */
+            created_at: number;
+            /** Device Id */
+            device_id: string;
+            /** Failure Code */
+            failure_code: string | null;
+            /** Goal */
+            goal: string;
+            /** Image Digest */
+            image_digest: string;
+            /** Manifest Digest */
+            manifest_digest: string;
+            /** Plan */
+            plan: {
+                [key: string]: unknown;
+            } | null;
+            progress: components["schemas"]["ProductionTaskProgressResponse"];
+            /** Project Id */
+            project_id: string;
+            /** Resource Profile */
+            resource_profile: string;
+            /** Result */
+            result: {
+                [key: string]: unknown;
+            } | null;
+            /** Route Models */
+            route_models: {
+                [key: string]: string;
+            };
+            /** Snapshot Id */
+            snapshot_id: string;
+            /** State */
+            state: string;
+            /** State Version */
+            state_version: number;
+            /** Target Id */
+            target_id: string;
+            /** Task Id */
+            task_id: string;
+            /** Updated At */
+            updated_at: number;
+        };
+        /** ProductionTaskEventResponse */
+        ProductionTaskEventResponse: {
+            /** Created At */
+            created_at: number;
+            /** From State */
+            from_state: string;
+            /** Repair Attempt */
+            repair_attempt: number | null;
+            /** State Version */
+            state_version: number;
+            /** To State */
+            to_state: string;
+        };
+        /** ProductionTaskEventsResponse */
+        ProductionTaskEventsResponse: {
+            /** Events */
+            events: components["schemas"]["ProductionTaskEventResponse"][];
+            /** Has More */
+            has_more: boolean;
+            /** Project Id */
+            project_id: string;
+            /** State Version */
+            state_version: number;
+            /** Task Id */
+            task_id: string;
         };
         /** ProductionTaskListResponse */
         ProductionTaskListResponse: {
             /** Tasks */
             tasks: components["schemas"]["ProductionTaskSummaryResponse"][];
+        };
+        /** ProductionTaskProgressResponse */
+        ProductionTaskProgressResponse: {
+            /** Completed Steps */
+            completed_steps: string[];
+            /** Repair Attempts */
+            repair_attempts: number;
+            /** Review */
+            review: {
+                [key: string]: unknown;
+            } | null;
+            /** Verification History */
+            verification_history: {
+                [key: string]: unknown;
+            }[];
         };
         /** ProductionTaskSummaryResponse */
         ProductionTaskSummaryResponse: {
@@ -1115,6 +1377,17 @@ export interface components {
             task_id: string;
             /** Updated At */
             updated_at: number;
+        };
+        /** ProductionTaskTargetResponse */
+        ProductionTaskTargetResponse: {
+            /** Image Digest */
+            image_digest: string;
+            /** Image Profile Id */
+            image_profile_id: string;
+            /** Resource Profile */
+            resource_profile: string;
+            /** Target Id */
+            target_id: string;
         };
         /** ProjectActivityEventResponse */
         ProjectActivityEventResponse: {
@@ -2922,6 +3195,297 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_production_task_api_v1_logical_projects__project_id__production_tasks_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProductionTaskCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductionTaskSummaryResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductionTaskDetailResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProductionTaskCommandRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductionTaskCommandResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decide_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__decision_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProductionTaskDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductionTaskDecisionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_production_task_events_api_v1_logical_projects__project_id__production_tasks__task_id__events_get: {
+        parameters: {
+            query?: {
+                after_version?: number;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductionTaskEventsResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    execute_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__execute_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProductionTaskCommandRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductionTaskCommandResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    prepare_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__prepare_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProductionTaskCommandRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductionTaskCommandResponse"];
                 };
             };
             /** @description Validation Error */

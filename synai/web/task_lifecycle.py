@@ -43,8 +43,10 @@ from synai.coding_agent.state import (
     VerificationStatus,
 )
 from synai.coding_agent.verifier import VerificationEngine, _failure_excerpt, _repairability
+from synai.intelligence.worker_async import run_worker_call
 from synai.intelligence.worker_protocol import WorkerError, authority as worker_authority
 from synai.models import ChatEvent, Message
+from synai.providers.base import ProviderError
 from synai.tools import INTELLIGENCE_ARGUMENTS, INTELLIGENCE_TOOLS, schemas
 from synai.web.broker_adapter import (
     SUPPORTED_AGENT_TOOLS,
@@ -207,12 +209,14 @@ class ProductionTaskRunner:
             if task["state"] == "awaiting_approval":
                 return self._pending(task_id)
             if task["state"] == "created":
-                verified = self._worker(task, "verify", {}, cancellation)
+                verified = await run_worker_call(lambda: self._worker(task, "verify", {}, cancellation), cancellation)
                 if verified.get("verified_files") != len(manifest):
                     raise _Stop("failed", "snapshot_verification_failed", "Snapshot verification was incomplete.")
                 self.tasks.bind_snapshot(owner, {"verified_files": verified.get("verified_files")})
                 task = self.tasks.task(task_id)
-            context = self._context(task, cancellation)
+            context = await run_worker_call(lambda: self._context(task, cancellation), cancellation)
+            if task["context_digest"] and digest_json(context.to_dict()) != task["context_digest"]:
+                raise _Stop("failed", "context_changed", "Snapshot context changed after it was recorded.")
             if task["state"] == "snapshot_bound":
                 self.tasks.record_context(owner, digest_json(context.to_dict()))
                 task = self.tasks.task(task_id)
@@ -231,7 +235,10 @@ class ProductionTaskRunner:
             self._fail_pre_admission(owner, stop.outcome, stop.code, stop.message)
             return self.report(task_id)
         except WorkerError as exc:
-            outcome = "cancelled" if exc.code == "cancelled" else "failed"
+            if exc.code in {"worker_cleanup_unresolved", "worker_shutdown_unresolved"}:
+                self.tasks.mark_pre_admission_worker_unresolved(owner)
+                return self.report(task_id)
+            outcome = "cancelled" if exc.code in {"cancelled", "worker_cancelled"} else "failed"
             self._fail_pre_admission(owner, outcome, "context_worker_failed", f"Snapshot worker failed: {exc.code}")
             return self.report(task_id)
         except DistributedError as exc:
@@ -258,12 +265,23 @@ class ProductionTaskRunner:
         try:
             current = await self._routes(task, cancellation)
             self.tasks.confirm_route(owner, current)
+            self.tasks.live_check(task_id)
+            context = await run_worker_call(lambda: self._context(task, cancellation), cancellation)
+            if digest_json(context.to_dict()) != task["context_digest"]:
+                raise _Stop("failed", "context_changed", "Snapshot context changed after approval.")
             self.tasks.admit(owner)
         except _Stop as stop:
             self._fail_pre_admission(owner, stop.outcome, stop.code, stop.message)
             return self.report(task_id)
         except DistributedError as exc:
             self._fail_pre_admission(owner, "failed", exc.code, exc.public_message)
+            return self.report(task_id)
+        except WorkerError as exc:
+            if exc.code in {"worker_cleanup_unresolved", "worker_shutdown_unresolved"}:
+                self.tasks.mark_pre_admission_worker_unresolved(owner)
+                return self.report(task_id)
+            outcome = "cancelled" if exc.code in {"cancelled", "worker_cancelled"} else "failed"
+            self._fail_pre_admission(owner, outcome, "context_worker_failed", f"Snapshot worker failed: {exc.code}")
             return self.report(task_id)
         return await self._run_admitted(owner, cancellation)
 
@@ -312,7 +330,9 @@ class ProductionTaskRunner:
             self.tasks.advance(owner, "executing")
             plan = AgentPlan.from_dict(json.loads(task["plan_json"]))
             route = json.loads(task["route_json"])
-            context = self._context(task, cancellation)
+            context = await run_worker_call(lambda: self._context(task, cancellation), cancellation)
+            if digest_json(context.to_dict()) != task["context_digest"]:
+                raise _Stop("failed", "context_changed", "Snapshot context changed after approval.")
             for step in plan.steps:
                 self._check(cancellation, state)
                 summary = await self._tool_loop(
@@ -324,7 +344,10 @@ class ProductionTaskRunner:
                 state.step_summaries[step.step_id] = summary[:2048]
             self.tasks.advance(owner, "verifying", checkpoint=state.checkpoint(tools))
             scope = self.tasks.scope(owner.task_id)
-            vplan, results, outcome = await self._verify(owner, scope["checks"], state)
+            vplan, results, outcome = await self._verify(owner, scope["checks"], state, cancellation)
+            state.record_verification(vplan, results, outcome)
+            self.tasks.save_checkpoint(owner, state.checkpoint(tools))
+            self._check(cancellation, state)
             while outcome == VerificationOutcome.CODE_FAILURE and state.repairs < MAX_REPAIR_ATTEMPTS:
                 state.repairs += 1
                 self.tasks.advance(owner, "repairing", detail={"attempt": state.repairs})
@@ -333,30 +356,34 @@ class ProductionTaskRunner:
                     self._repair_messages(task, results, vplan, tools), f"repair-{state.repairs}", cancellation, state,
                 )
                 self.tasks.advance(owner, "verifying", checkpoint=state.checkpoint(tools))
-                vplan, results, outcome = await self._verify(owner, scope["checks"], state)
-            state.verification = {
-                "outcome": outcome.value, "run_id": vplan.run_id,
-                "results": [
-                    {"check_id": item.check_id, "status": item.status.value, "exit_code": item.exit_code,
-                     "failure_summary": (item.failure_summary or "")[:1024]}
-                    for item in results
-                ],
-            }
+                vplan, results, outcome = await self._verify(owner, scope["checks"], state, cancellation)
+                state.record_verification(vplan, results, outcome)
+                self.tasks.save_checkpoint(owner, state.checkpoint(tools))
+                self._check(cancellation, state)
             if outcome != VerificationOutcome.PASSED:
                 code = "repair_attempts_exhausted" if outcome == VerificationOutcome.CODE_FAILURE else "verification_not_passed"
                 raise _Stop("failed", code, f"Verification outcome was {outcome.value}.")
             self.tasks.advance(owner, "reviewing", checkpoint=state.checkpoint(tools))
             review = await self._review(owner, task, plan, context, tools, vplan, results, route, state, cancellation)
             state.review = review
+            self.tasks.save_checkpoint(owner, state.checkpoint(tools))
+            self._check(cancellation, state)
             if review["outcome"] not in {ReviewOutcome.PASSED.value, ReviewOutcome.PASSED_WITH_WARNINGS.value}:
                 raise _Stop("failed", "review_not_passed", f"Review outcome was {review['outcome']}.")
             self.tasks.advance(owner, "collecting", checkpoint=state.checkpoint(tools))
             await self.adapter.execute(owner, "complete", {})
+            self._check(cancellation, state)
             collected = await self.adapter.execute(owner, "collect", {})
+            self._check(cancellation, state)
             result = self._result(task, scope, collected, tools, state)
             return await self._cleanup(owner, state, "completed", None, None, result=result)
         except _Stop as stop:
             return await self._cleanup(owner, state, stop.outcome, stop.code, stop.message)
+        except WorkerError as exc:
+            if exc.code in {"worker_cleanup_unresolved", "worker_shutdown_unresolved"}:
+                return self._uncertain(owner, "worker_cleanup_unresolved", "Snapshot worker cleanup was not proven.")
+            outcome = "cancelled" if exc.code in {"cancelled", "worker_cancelled"} else "failed"
+            return await self._cleanup(owner, state, outcome, "context_worker_failed", f"Snapshot worker failed: {exc.code}")
         except BrokerOutcomeUnknown as exc:
             return self._uncertain(owner, exc.code, exc.message)
         except BrokerAdapterError as exc:
@@ -371,6 +398,7 @@ class ProductionTaskRunner:
 
     async def _verify(
         self, owner: TaskOwner, checks: list[dict[str, Any]], state: _RunState,
+        cancellation: threading.Event | None,
     ) -> tuple[VerificationPlan, list[VerificationResult], VerificationOutcome]:
         verification_checks = [
             VerificationCheck(
@@ -389,7 +417,7 @@ class ProductionTaskRunner:
         )
         results: list[VerificationResult] = []
         for check in verification_checks:
-            self._check(None, state)
+            self._check(cancellation, state)
             command = shlex.join(check.argv)
             try:
                 output = await self.adapter.execute(
@@ -474,13 +502,30 @@ class ProductionTaskRunner:
                 time.monotonic() + self.review_limits.max_review_seconds,
             )
         except _ReviewStop as stop:
-            return {"outcome": stop.outcome.value, "summary": str(stop)[:1024], "findings": 0, "blocking": 0}
+            return {"outcome": stop.outcome.value, "summary": str(stop)[:1024], "findings": 0, "blocking": 0, "details": []}
         blocking = sum(1 for item in findings if item.blocking)
         outcome = (
             ReviewOutcome.CHANGES_REQUESTED if blocking
             else ReviewOutcome.PASSED_WITH_WARNINGS if findings else ReviewOutcome.PASSED
         )
-        return {"outcome": outcome.value, "summary": summary[:2048], "findings": len(findings), "blocking": blocking}
+        details = []
+        for item in findings:
+            texts = {
+                "description": item.description, "evidence": item.evidence,
+                "impact": item.impact, "recommendation": item.recommendation,
+            }
+            limits = {"description": 1024, "evidence": 1024, "impact": 512, "recommendation": 512}
+            details.append({
+                "finding_id": item.finding_id, "category": item.category.value,
+                "severity": item.severity.value, "confidence": item.confidence.value,
+                "path": item.path, "blocking": item.blocking,
+                **{key: text[:limits[key]] for key, text in texts.items()},
+                "truncated": any(len(text) > limits[key] for key, text in texts.items()),
+            })
+        return {
+            "outcome": outcome.value, "summary": summary[:2048], "findings": len(findings),
+            "blocking": blocking, "details": details,
+        }
 
     def _result(
         self, task: dict[str, Any], scope: dict[str, Any], collected: dict[str, Any],
@@ -492,6 +537,7 @@ class ProductionTaskRunner:
         if changed_paths != set(tools.touched):
             raise _Stop("failed", "change_scope_violation", "Collected changes differ from task-recorded changes.")
         diff_parts: list[str] = []
+        diff_incomplete = False
         for change in changes:
             path = change["path"]
             allowed = set(paths.get(path, ()))
@@ -511,7 +557,12 @@ class ProductionTaskRunner:
                     raise _Stop("failed", "change_provenance_invalid", "Collected artifact does not match its digest.")
                 after = data.decode("utf-8", errors="replace")
             if change["preimage_sha256"] is not None and path not in tools.originals:
+                diff_incomplete = True
                 diff_parts.append(f"--- a/{path}\n+++ b/{path}\n@@ preimage {change['preimage_sha256']} not captured @@\n")
+                if postimage is not None:
+                    diff_parts.append(f"@@ bounded postimage preview for {path} (not a patch) @@\n")
+                    diff_parts.append(after[:MAX_DIFF_CHARACTERS])
+                    diff_parts.append("\n")
             else:
                 diff_parts.append("".join(difflib.unified_diff(
                     before.splitlines(keepends=True), after.splitlines(keepends=True),
@@ -532,7 +583,9 @@ class ProductionTaskRunner:
                 {key: change[key] for key in ("path", "preimage_sha256", "postimage_sha256", "size_bytes")}
                 for change in changes
             ],
-            "diff": diff[:MAX_DIFF_CHARACTERS], "diff_truncated": len(diff) > MAX_DIFF_CHARACTERS,
+            "diff": diff[:MAX_DIFF_CHARACTERS],
+            "diff_truncated": diff_incomplete or len(diff) > MAX_DIFF_CHARACTERS,
+            "diff_incomplete": diff_incomplete,
             "completed_steps": list(state.completed_steps),
             "verification": state.verification, "repair_attempts": state.repairs, "review": state.review,
             "client_workspace_modified": False,
@@ -571,8 +624,15 @@ class ProductionTaskRunner:
             key = next(iter(INTELLIGENCE_ARGUMENTS[name][1]), None)
             payload = {key: arguments.get(key)} if key else {}
             try:
-                result = self._worker(self.tasks.task(owner.task_id), "query", {"operation": name, "arguments": payload}, cancellation)
+                result = await run_worker_call(
+                    lambda: self._worker(
+                        self.tasks.task(owner.task_id), "query", {"operation": name, "arguments": payload}, cancellation,
+                    ),
+                    cancellation,
+                )
             except WorkerError as exc:
+                if exc.code in {"worker_cancelled", "worker_cleanup_unresolved", "worker_shutdown_unresolved"}:
+                    raise
                 return json.dumps({"error": f"worker_{exc.code}"})
             return json.dumps(result, sort_keys=True)[:MAX_TOOL_OUTPUT_CHARACTERS]
         if name in UNSUPPORTED_AGENT_TOOLS or name not in SUPPORTED_AGENT_TOOLS:
@@ -606,16 +666,19 @@ class ProductionTaskRunner:
         chunks: list[str] = []
         calls: list[dict[str, Any]] = []
         total = 0
-        async for event in self.provider.chat(model, messages, self.tool_schemas):
-            if not isinstance(event, ChatEvent):
-                raise _Stop("failed", "model_output_invalid", "Model returned an invalid event.")
-            total += len(event.content or "")
-            if total > 64_000 or len(calls) > MAX_CALLS_PER_ROUND * 2:
-                raise _Stop("failed", "model_output_limit", "Model output exceeded its bound.")
-            chunks.append(event.content or "")
-            calls.extend(event.tool_calls or [])
-            if event.done:
-                return "".join(chunks), calls
+        try:
+            async for event in self.provider.chat(model, messages, self.tool_schemas):
+                if not isinstance(event, ChatEvent):
+                    raise _Stop("failed", "model_output_invalid", "Model returned an invalid event.")
+                total += len(event.content or "")
+                if total > 64_000 or len(calls) > MAX_CALLS_PER_ROUND * 2:
+                    raise _Stop("failed", "model_output_limit", "Model output exceeded its bound.")
+                chunks.append(event.content or "")
+                calls.extend(event.tool_calls or [])
+                if event.done:
+                    return "".join(chunks), calls
+        except ProviderError as exc:
+            raise _Stop("failed", "model_provider_failed", "Model provider failed during task execution.") from exc
         raise _Stop("failed", "model_output_invalid", "Model ended without completion.")
 
     def _step_messages(self, task: dict[str, Any], step: Any, context: ContextPackage) -> list[Message]:
@@ -793,17 +856,33 @@ class _RunState:
     completed_steps: list[str] = None  # type: ignore[assignment]
     step_summaries: dict[str, str] = None  # type: ignore[assignment]
     verification: dict[str, Any] | None = None
+    verification_history: list[dict[str, Any]] = None  # type: ignore[assignment]
     review: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         self.completed_steps = []
         self.step_summaries = {}
+        self.verification_history = []
+
+    def record_verification(
+        self, plan: VerificationPlan, results: list[VerificationResult], outcome: VerificationOutcome,
+    ) -> None:
+        self.verification = {
+            "outcome": outcome.value, "run_id": plan.run_id,
+            "results": [
+                {"check_id": item.check_id, "status": item.status.value, "exit_code": item.exit_code,
+                 "failure_summary": (item.failure_summary or "")[:1024]}
+                for item in results
+            ],
+        }
+        self.verification_history.append(self.verification)
 
     def checkpoint(self, tools: BrokerToolAdapter) -> dict[str, Any]:
         return {
             "completed_steps": list(self.completed_steps), "repairs": self.repairs,
             "touched": dict(sorted(tools.touched.items())),
             "known_postimages": {path: tools.known[path] for path in sorted(tools.touched)},
+            "verification_history": list(self.verification_history), "review": self.review,
         }
 
 

@@ -360,6 +360,8 @@ class ProductionTaskAuthority:
             row = self._task(connection, task_id)
             if row["state"] in TERMINAL_STATES:
                 raise DistributedError("task_terminal", "Task has reached a terminal state.", 409)
+            if row["failure_code"] == "worker_cleanup_unresolved":
+                raise DistributedError("worker_cleanup_unresolved", "Snapshot worker cleanup is not proven.", 409)
             if (
                 row["owner_id"] is not None
                 and row["owner_expires_at"] is not None and row["owner_expires_at"] > timestamp
@@ -513,17 +515,23 @@ class ProductionTaskAuthority:
             raise DistributedError("approval_request_invalid", "Approval decision request is invalid.", 422)
         decision = "approved" if approve else "denied"
         with self._transaction() as connection:
+            row = self._task(connection, task_id)
+            if not hmac.compare_digest(row["principal_digest"], principal):
+                raise DistributedError("approval_principal_mismatch", "Approval principal does not own this task.", 403)
+            if row["failure_code"] == "worker_cleanup_unresolved":
+                raise DistributedError("worker_cleanup_unresolved", "Snapshot worker cleanup is not proven.", 409)
             prior = connection.execute(
-                "SELECT approval_id, task_id, decision FROM production_task_approvals WHERE decision_key = ?",
+                "SELECT approval_id, task_id, decision, plan_digest FROM production_task_approvals WHERE decision_key = ?",
                 (decision_key,),
             ).fetchone()
             if prior is not None:
                 if (prior["approval_id"], prior["task_id"], prior["decision"]) != (approval_id, task_id, decision):
                     raise DistributedError("idempotency_conflict", "Decision key was used for another decision.", 409)
+                if not hmac.compare_digest(prior["plan_digest"], expected_plan_digest or ""):
+                    raise DistributedError("approval_plan_mismatch", "The presented plan differs from the decided plan.", 409)
                 return decision
-            row = self._task(connection, task_id)
-            if not hmac.compare_digest(row["principal_digest"], principal):
-                raise DistributedError("approval_principal_mismatch", "Approval principal does not own this task.", 403)
+            if self._cancel_requested(connection, task_id):
+                raise DistributedError("task_cancelled", "Task cancellation was requested.", 409)
             approval = connection.execute(
                 "SELECT * FROM production_task_approvals WHERE approval_id = ? AND task_id = ?",
                 (approval_id, task_id),
@@ -586,6 +594,8 @@ class ProductionTaskAuthority:
         timestamp = _now(now)
         with self._transaction() as connection:
             row = self._owned(connection, owner, timestamp, ("approved",))
+            if self._cancel_requested(connection, row["task_id"]):
+                raise DistributedError("task_cancelled", "Task cancellation was requested.", 409)
             approval = self._live_authority(connection, row, timestamp, pre_admission=True)
             slot = connection.execute(
                 "SELECT s.task_id, t.state FROM production_execution_slot s "
@@ -672,11 +682,16 @@ class ProductionTaskAuthority:
         timestamp = _now(now)
         serialized = _bounded_json(checkpoint, MAX_CHECKPOINT_BYTES, "checkpoint")
         with self._transaction() as connection:
-            self._owned(connection, owner, timestamp, tuple(PRE_ADMISSION_STATES | EXECUTION_STATES))
-            connection.execute(
-                "UPDATE production_tasks SET checkpoint_json = ?, updated_at = ? WHERE task_id = ?",
-                (serialized, timestamp, owner.task_id),
+            row = self._owned(connection, owner, timestamp, tuple(PRE_ADMISSION_STATES | EXECUTION_STATES))
+            version = row["state_version"] + 1
+            cursor = connection.execute(
+                "UPDATE production_tasks SET checkpoint_json = ?, state_version = ?, updated_at = ? "
+                "WHERE task_id = ? AND state_version = ?",
+                (serialized, version, timestamp, owner.task_id, row["state_version"]),
             )
+            if cursor.rowcount != 1:
+                raise DistributedError("task_state_conflict", "Task state changed concurrently.", 409)
+            self._event(connection, owner.task_id, version, row["state"], row["state"], owner.generation, {}, timestamp)
 
     def begin_cleanup(
         self,
@@ -696,6 +711,11 @@ class ProductionTaskAuthority:
             raise DistributedError("task_transition_invalid", "Failure code is invalid.", 422)
         with self._transaction() as connection:
             row = self._owned(connection, owner, timestamp, tuple(EXECUTION_STATES - {"cleanup"}))
+            if outcome == "completed" and self._cancel_requested(connection, row["task_id"]):
+                outcome = "cancelled"
+                failure_code = "task_cancelled"
+                failure_message = "Task was cancelled."
+                result = None
             checkpoint = json.loads(row["checkpoint_json"] or "{}")
             checkpoint["pending_outcome"] = outcome
             fields: dict[str, Any] = {"checkpoint_json": _bounded_json(checkpoint, MAX_CHECKPOINT_BYTES, "checkpoint")}
@@ -772,6 +792,8 @@ class ProductionTaskAuthority:
             raise DistributedError("task_transition_invalid", "Pre-admission outcome is invalid.", 422)
         with self._transaction() as connection:
             row = self._owned(connection, owner, timestamp, tuple(PRE_ADMISSION_STATES))
+            if row["failure_code"] == "worker_cleanup_unresolved":
+                raise DistributedError("worker_cleanup_unresolved", "Snapshot worker cleanup is not proven.", 409)
             connection.execute(
                 "UPDATE production_task_approvals SET decision = 'revoked', decided_at = ? "
                 "WHERE task_id = ? AND decision IN ('pending', 'approved')",
@@ -782,6 +804,34 @@ class ProductionTaskAuthority:
                 failure_code=code, failure_message=message[:1024],
             )
             self._release_contract(connection, row["task_id"], "cancelled" if outcome == "cancelled" else "failed", timestamp)
+
+    def mark_pre_admission_worker_unresolved(self, owner: TaskOwner, *, now: int | None = None) -> None:
+        timestamp = _now(now)
+        with self._transaction() as connection:
+            row = self._task(connection, owner.task_id)
+            if row["state"] not in PRE_ADMISSION_STATES:
+                raise DistributedError("task_state_invalid", "Task is not in a pre-admission state.", 409)
+            if row["failure_code"] == "worker_cleanup_unresolved":
+                return
+            self._record_unresolved_worker(connection, row, timestamp)
+
+    def _record_unresolved_worker(self, connection: sqlite3.Connection, row: sqlite3.Row, timestamp: int) -> None:
+        version = row["state_version"] + 1
+        connection.execute(
+            "UPDATE production_tasks SET state_version = ?, revoked_at = coalesce(revoked_at, ?), "
+            "failure_code = 'worker_cleanup_unresolved', failure_message = ?, updated_at = ? WHERE task_id = ?",
+            (version, timestamp, "Snapshot worker cleanup is not proven.", timestamp, row["task_id"]),
+        )
+        connection.execute(
+            "UPDATE production_task_approvals SET decision = 'revoked', decided_at = ? "
+            "WHERE task_id = ? AND decision IN ('pending', 'approved')",
+            (timestamp, row["task_id"]),
+        )
+        self._close_broker_authority(connection, row["task_id"], timestamp)
+        self._event(
+            connection, row["task_id"], version, row["state"], row["state"], row["owner_generation"],
+            {"code": "worker_cleanup_unresolved"}, timestamp,
+        )
 
     def revoke_task(self, task_id: str, code: str = "task_revoked", *, now: int | None = None) -> None:
         """Revoke all task authority; pre-admission tasks are cancelled immediately."""
@@ -800,12 +850,87 @@ class ProductionTaskAuthority:
                 (timestamp, task_id),
             )
             self._close_broker_authority(connection, task_id, timestamp)
-            if row["state"] in PRE_ADMISSION_STATES:
+            if row["state"] in PRE_ADMISSION_STATES and row["failure_code"] != "worker_cleanup_unresolved":
                 self._transition(
                     connection, row, None, "cancelled", {"code": code}, timestamp,
                     failure_code=code, failure_message="Task authority was revoked.",
                 )
                 self._release_contract(connection, task_id, "cancelled", timestamp)
+
+    def request_command(
+        self, task_id: str, principal_token_hash: str, command: str, idempotency_key: str,
+        *, now: int | None = None,
+    ) -> bool:
+        """Record one browser lifecycle request; return True only for a new request."""
+        timestamp = _now(now)
+        principal = principal_digest(principal_token_hash)
+        if command not in {"prepare", "execute", "cancel"} or not isinstance(idempotency_key, str) or not _KEY.fullmatch(idempotency_key):
+            raise DistributedError("task_request_invalid", "Task command or idempotency key is invalid.", 422)
+        key = f"task-command:{task_id}:{command}"
+        key_digest = hashlib.sha256(idempotency_key.encode("ascii")).hexdigest()
+        with self._transaction() as connection:
+            row = self._task(connection, task_id)
+            if not hmac.compare_digest(row["principal_digest"], principal):
+                raise DistributedError("task_not_found", "Production task was not found.", 404)
+            previous = connection.execute(
+                "SELECT detail_json FROM production_task_events WHERE event_key = ?", (key,),
+            ).fetchone()
+            if previous is not None:
+                details = json.loads(previous["detail_json"])
+                if not hmac.compare_digest(details["key_digest"], key_digest):
+                    raise DistributedError("idempotency_conflict", "Task command was already requested.", 409)
+                return False
+            allowed = {
+                "prepare": frozenset({"created", "snapshot_bound", "context_ready", "planned"}),
+                "execute": frozenset({"approved"}),
+                "cancel": PRE_ADMISSION_STATES | (EXECUTION_STATES - {"cleanup"}),
+            }
+            if row["state"] not in allowed[command]:
+                raise DistributedError("task_state_invalid", "Task state does not permit this command.", 409)
+            if command != "cancel" and row["failure_code"] == "worker_cleanup_unresolved":
+                raise DistributedError("worker_cleanup_unresolved", "Snapshot worker cleanup is not proven.", 409)
+            version = row["state_version"] + 1
+            cursor = connection.execute(
+                "UPDATE production_tasks SET state_version = ?, updated_at = ? WHERE task_id = ? AND state_version = ?",
+                (version, timestamp, task_id, row["state_version"]),
+            )
+            if cursor.rowcount != 1:
+                raise DistributedError("task_state_conflict", "Task state changed concurrently.", 409)
+            self._event(
+                connection, task_id, version, row["state"], row["state"], row["owner_generation"],
+                {"command": command, "key_digest": key_digest}, timestamp, event_key=key,
+            )
+            if command == "cancel" and row["state"] in PRE_ADMISSION_STATES:
+                connection.execute(
+                    "UPDATE production_tasks SET revoked_at = coalesce(revoked_at, ?) WHERE task_id = ?",
+                    (timestamp, task_id),
+                )
+                connection.execute(
+                    "UPDATE production_task_approvals SET decision = 'revoked', decided_at = ? "
+                    "WHERE task_id = ? AND decision IN ('pending', 'approved')",
+                    (timestamp, task_id),
+                )
+                self._close_broker_authority(connection, task_id, timestamp)
+                prepare_requested = connection.execute(
+                    "SELECT 1 FROM production_task_events WHERE event_key = ?",
+                    (f"task-command:{task_id}:prepare",),
+                ).fetchone()
+                execute_requested = connection.execute(
+                    "SELECT 1 FROM production_task_events WHERE event_key = ?",
+                    (f"task-command:{task_id}:execute",),
+                ).fetchone()
+                worker_never_started = prepare_requested is None
+                preparation_finished = row["state"] in {"awaiting_approval", "approved"} and execute_requested is None
+                if row["owner_id"] is None and row["failure_code"] != "worker_cleanup_unresolved" and (
+                    worker_never_started or preparation_finished
+                ):
+                    self._transition(
+                        connection, self._task(connection, task_id), None, "cancelled",
+                        {"code": "task_cancelled"}, timestamp,
+                        failure_code="task_cancelled", failure_message="Task authority was revoked.",
+                    )
+                    self._release_contract(connection, task_id, "cancelled", timestamp)
+            return True
 
     # -- Broker operation journal ------------------------------------------------------
 
@@ -829,6 +954,8 @@ class ProductionTaskAuthority:
         arguments_digest = digest_json(validated)
         with self._transaction() as connection:
             row = self._owned(connection, owner, timestamp, tuple(EXECUTION_STATES))
+            if kind != "remove" and self._cancel_requested(connection, row["task_id"]):
+                raise DistributedError("task_cancelled", "Task cancellation was requested.", 409)
             approval = self._live_authority(connection, row, timestamp, pre_admission=False)
             refusal = operation_in_scope(json.loads(approval["scope_json"]), row["state"], kind, validated)
             if refusal is not None:
@@ -929,6 +1056,8 @@ class ProductionTaskAuthority:
             raise DistributedError("broker_operation_state_invalid", "Operation is not dispatchable.", 409)
         if row["state"] not in EXECUTION_STATES:
             raise DistributedError("task_not_executing", "Task is not in an execution state.", 409)
+        if kind != "remove" and phase != "result" and self._cancel_requested(connection, task_id):
+            raise DistributedError("task_cancelled", "Task cancellation was requested.", 409)
         approval = self._live_authority(connection, row, now, pre_admission=False)
         if arguments is not None:
             refusal = operation_in_scope(json.loads(approval["scope_json"]), row["state"], kind, arguments)
@@ -970,6 +1099,10 @@ class ProductionTaskAuthority:
             rows = [row for row in rows if row not in live]
             for row in rows:
                 task_id = row["task_id"]
+                if row["state"] not in EXECUTION_STATES and row["owner_id"] is None:
+                    report["resumable"].append(task_id)
+                    continue
+                had_owner = row["owner_id"] is not None
                 connection.execute(
                     "UPDATE production_task_operations SET state = 'refused', error_code = 'restart_before_claim', "
                     "updated_at = ? WHERE task_id = ? AND state = 'intent'",
@@ -1021,6 +1154,14 @@ class ProductionTaskAuthority:
                 )
                 row = self._task(connection, task_id)
                 if row["state"] not in EXECUTION_STATES:
+                    command = connection.execute(
+                        "SELECT 1 FROM production_task_events WHERE event_key IN (?, ?)",
+                        (f"task-command:{task_id}:prepare", f"task-command:{task_id}:execute"),
+                    ).fetchone()
+                    if had_owner and command is not None:
+                        self._record_unresolved_worker(connection, row, timestamp)
+                        report["interrupted"].append(task_id)
+                        continue
                     report["resumable"].append(task_id)
                     continue
                 effects = connection.execute(
@@ -1061,6 +1202,8 @@ class ProductionTaskAuthority:
             row = self._task(connection, task_id)
             if row["state"] != "uncertain":
                 raise DistributedError("task_not_uncertain", "Only an uncertain task can be reconciled.", 409)
+            if row["failure_code"] in {"worker_cleanup_unresolved", "restart_execution_unresolved"}:
+                raise DistributedError("worker_cleanup_unresolved", "Snapshot worker cleanup is not proven.", 409)
             if row["owner_expires_at"] is not None and row["owner_expires_at"] > timestamp:
                 raise DistributedError("task_owner_conflict", "Task still has a live owner.", 409)
             for operation in connection.execute(
@@ -1132,6 +1275,8 @@ class ProductionTaskAuthority:
         row = self._task(connection, task_id)
         if row["state"] != "uncertain":
             raise DistributedError("task_not_uncertain", "Only an uncertain task can be reconciled.", 409)
+        if row["failure_code"] in {"worker_cleanup_unresolved", "restart_execution_unresolved"}:
+            raise DistributedError("worker_cleanup_unresolved", "Snapshot worker cleanup is not proven.", 409)
         if row["owner_expires_at"] is not None and row["owner_expires_at"] > timestamp:
             raise DistributedError("task_owner_conflict", "Task still has a live owner.", 409)
         connection.execute(
@@ -1201,6 +1346,13 @@ class ProductionTaskAuthority:
         return _Transaction(self.database)
 
     @staticmethod
+    def _cancel_requested(connection: sqlite3.Connection, task_id: str) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM production_task_events WHERE event_key = ?",
+            (f"task-command:{task_id}:cancel",),
+        ).fetchone() is not None
+
+    @staticmethod
     def _task(connection: sqlite3.Connection, task_id: str) -> sqlite3.Row:
         if not isinstance(task_id, str) or not _ID.fullmatch(task_id):
             raise DistributedError("task_not_found", "Production task was not found.", 404)
@@ -1266,13 +1418,13 @@ class ProductionTaskAuthority:
     @staticmethod
     def _event(
         connection: sqlite3.Connection, task_id: str, version: int, from_state: str, to_state: str,
-        generation: int, detail: dict[str, Any], timestamp: int,
+        generation: int, detail: dict[str, Any], timestamp: int, *, event_key: str | None = None,
     ) -> None:
         connection.execute(
             "INSERT INTO production_task_events(task_id, state_version, from_state, to_state, "
             "owner_generation, event_key, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                task_id, version, from_state, to_state, generation, f"{task_id}:{version}",
+                task_id, version, from_state, to_state, generation, event_key or f"{task_id}:{version}",
                 canonical_json(detail).decode("utf-8"), timestamp,
             ),
         )

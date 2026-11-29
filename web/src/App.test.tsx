@@ -86,10 +86,118 @@ describe("SynAI web foundation", () => {
       "href", `/api/v1/operator/production-tasks/${task}/reconciliation`,
     );
     await userEvent.selectOptions(await screen.findByLabelText("Immutable snapshot"), snapshot);
-    await userEvent.type(screen.getByLabelText("Goal (local draft only)"), "Fix the calculation");
+    await userEvent.type(screen.getByLabelText("Goal"), "Fix the calculation");
     expect(screen.getByRole("button", { name: /Create task/ })).toBeDisabled();
     expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("production-tasks"))
       .every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
+  });
+
+  it("supervises an approved task and never presents an uncertain outcome as success", async () => {
+    const project = "a".repeat(32);
+    const task = "b".repeat(32);
+    const snapshot = "c".repeat(32);
+    const digest = "d".repeat(64);
+    let state = "awaiting_approval";
+    let version = 1;
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+        schema_version: 1, admission_available: true, execution_available: true, reason: null, targets: [],
+      });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [{
+        task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: version,
+        failure_code: null, created_at: 1_700_000_000, updated_at: 1_700_000_000,
+      }] });
+      if (url.endsWith("/decision") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        expect(body.expected_plan_digest).toBe(digest);
+        expect(body.approve).toBe(true);
+        state = "approved";
+        version += 1;
+        return jsonResponse({ task_id: task, state });
+      }
+      if (url.endsWith("/execute") && init?.method === "POST") {
+        state = "uncertain";
+        version += 1;
+        return jsonResponse({ task_id: task, state, state_version: version, new_request: true });
+      }
+      if (url.includes("/events?")) return jsonResponse({
+        task_id: task, project_id: project, state_version: version, has_more: false,
+        events: Array.from({ length: version }, (_, i) => ({ state_version: i + 1, to_state: state })),
+      });
+      if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
+        task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: version,
+        target_id: "target", image_digest: "image", resource_profile: "small", failure_code: null,
+        plan: { goal: "Fix calculation", steps: [{ paths: ["app/calc.py"] }] },
+        approval: { approval_id: "approval", decision: state === "awaiting_approval" ? "pending" : "approved",
+          plan_digest: digest, authority_digest: "authority", image_profile_id: "python-dev",
+          expires_at: 4_000_000_000, scope: { paths: { "app/calc.py": ["patch_file"] }, checks: ["tests"] } },
+        route_models: { implementation: "coder" }, progress: { completed_steps: [], repair_attempts: 0 },
+        result: null,
+      });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    expect(await screen.findByText("Waiting for approval")).toBeInTheDocument();
+    expect(screen.getAllByText(/app\/calc.py/, { selector: "pre" })).toHaveLength(2);
+    await userEvent.click(screen.getByRole("button", { name: "Approve plan" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Execute approved task" })).toBeEnabled());
+    await userEvent.click(screen.getByRole("button", { name: "Execute approved task" }));
+    expect(await screen.findByText(/execution slot remains held/)).toBeInTheDocument();
+    expect(screen.getByText("No completed result is available.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Execute approved task" })).toBeDisabled();
+    expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes("production-tasks") && options?.method === "POST")).toHaveLength(2);
+  });
+
+  it.each([
+    ["repairing", null, "Repairing"],
+    ["failed", "repair_attempts_exhausted", "Verification failed"],
+    ["cancelled", "task_cancelled", "cancelled"],
+    ["timed_out", "task_deadline", "Timed out"],
+    ["completed", null, "completed"],
+  ])("presents the %s state and durable outcomes without enabling unavailable execution", async (state, failure, label) => {
+    const project = "a".repeat(32);
+    const task = "b".repeat(32);
+    const snapshot = "c".repeat(32);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+        schema_version: 1, admission_available: false, execution_available: false, reason: "production_broker_not_qualified",
+      });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [{
+        task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: 1, failure_code: failure,
+      }] });
+      if (url.includes("/events?")) return jsonResponse({
+        task_id: task, project_id: project, state_version: 1, has_more: false,
+        events: [{ state_version: 1, to_state: state }],
+      });
+      if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
+        task_id: task, project_id: project, snapshot_id: snapshot, state, state_version: 1,
+        target_id: "target", failure_code: failure, plan: null, approval: null, route_models: {},
+        progress: { completed_steps: ["step-1"], repair_attempts: 1,
+          verification_history: [{ outcome: "code_failure" }], review: { outcome: "passed_with_warnings" } },
+        result: state === "completed" ? { diff: "+fixed", diff_incomplete: false, diff_truncated: false } : null,
+      });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    expect(await screen.findByText(label, { selector: ".status-message strong" })).toBeInTheDocument();
+    expect(screen.getByText(/code_failure/, { selector: "pre" })).toHaveTextContent("passed_with_warnings");
+    expect(screen.getByRole("button", { name: "Execute approved task" })).toBeDisabled();
+    if (state === "completed") expect(screen.getByText("+fixed")).toBeInTheDocument();
+    else expect(screen.getByText("No completed result is available.")).toBeInTheDocument();
   });
 
   it("rejects a production task response for another project", async () => {

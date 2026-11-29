@@ -26,6 +26,7 @@ from synai.coding_agent.state import (
 )
 from synai.coding_agent.routing import RoutingMode
 from synai.intelligence.index import RepositoryIndex
+from synai.intelligence.worker_async import run_worker_call
 
 if TYPE_CHECKING:
     from synai.models import Message
@@ -403,12 +404,14 @@ class Planner:
                 return self._cancelled(request, attempt, provider_name, context_hash)
             previous_output = output
             try:
-                plan, errors, warnings = self._parse_validate(
+                parse = lambda: self._parse_validate(
                     output, request, attempt, provider_name, context_hash,
-                    context_truncated=(
-                        request.context.truncated or prompt_context_truncated
-                    ),
+                    context_truncated=request.context.truncated or prompt_context_truncated,
                 )
+                if isinstance(request.workspace, SnapshotPlanningWorkspace):
+                    plan, errors, warnings = await run_worker_call(parse, cancellation)
+                else:
+                    plan, errors, warnings = parse()
             except InterruptedError:
                 return self._cancelled(request, attempt, provider_name, context_hash)
             except (OSError, ValueError) as exc:

@@ -1,5 +1,38 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Phase 13F-E lifecycle continuation — 2026-11-29T06:54Z
+
+- **Scope and baseline.** The active user request and
+  [13F-E design/API](../phase-13f-e-agent-tasks.md), [13F-B](../phase-13f-b-production-task-authority.md),
+  [13F-C](../phase-13f-c-broker-transport.md), [13F-D](../phase-13f-d-reconciliation.md)
+  and [single-host plan](single-host-phase-13.md). Started this continuation
+  at `4c6215ea02655537d0262e6a9f0cbe8915effc51` on `main`; prior starting
+  checkout was clean. Offline only; local commit permitted, no push, no host
+  changes, Podman, readiness bypass or client patch.
+- **Changes.** Added authenticated, CSRF-protected production lifecycle API,
+  bounded projections/events, explicit test-injected controller, idempotency
+  records, workbench supervision and cancellation/recovery fencing. Ordinary
+  initialization still refuses all task mutations and does not construct a
+  Broker transport. Synchronized OpenAPI/TypeScript. See the design/API note.
+- **Evidence.** See the current
+  [verification report](phase-13-verification.md#phase-13f-e-lifecycle-api-and-workbench-increment--2026-11-29)
+  for exact Python 3.12 and frontend commands, counts, failure and retry.
+  Full discovery did not pass under the current scratch/fixture environment;
+  deterministic-native CI and browser automation were not run.
+- **Review and open queue.** Static focused reviewer findings prompted
+  cancellation, recovery, provenance, shutdown and output fixes. There is no
+  independently verified model review or real-runtime proof. An expired
+  pre-admission owner and unresolved worker remain nonterminal; a recovered
+  execution cannot be released on Broker evidence alone. A durable,
+  independently enforced worker-custody and settlement protocol remains
+  unimplemented. Creation-time image-profile pinning, cross-login operator
+  discovery and broader adversarial UI/API tests remain open. No GO decision
+  for production or claim of finished offline milestone.
+- **Next action.** Design and review worker-custody proof and recovery
+  settlement without trusting a same-UID-replaceable lease, then add
+  deterministic adversarial tests and revalidate the lifecycle. Host inventory
+  and the first disposable task require separate exact-scope operator approval.
+
 ## Phase 13F-E Agent Task API and workbench — 2026-11-29
 
 - **Scope.** The user's Phase 13F-E request is authoritative alongside

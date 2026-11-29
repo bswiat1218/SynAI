@@ -90,6 +90,13 @@ from synai.web.schemas import (
     ProductionTaskCapabilityResponse,
     ProductionTaskListResponse,
     ProductionTaskSummaryResponse,
+    ProductionTaskDetailResponse,
+    ProductionTaskEventsResponse,
+    ProductionTaskCreateRequest,
+    ProductionTaskCommandRequest,
+    ProductionTaskCommandResponse,
+    ProductionTaskDecisionRequest,
+    ProductionTaskDecisionResponse,
     ReconciliationDecisionRequest,
     ReconciliationEvidenceRequest,
     WorkspaceBindingCreateRequest,
@@ -99,6 +106,8 @@ from synai.web.schemas import (
 )
 from synai.web.snapshots import SnapshotStore
 from synai.web.task_authority import principal_digest
+from synai.web.task_controller import ProductionTaskController, production_task_controller
+from synai.web.task_views import task_detail, task_events
 
 if TYPE_CHECKING:
     from synai.web.task_reconciliation import TaskReconciliationService
@@ -144,6 +153,7 @@ class WebServices:
     task_reconciliation: TaskReconciliationService | None = None
     # Installed by the Core Broker control composition so both listeners share one task authority.
     task_reconciliation_builder: Callable[[], TaskReconciliationService | None] | None = None
+    task_controller: ProductionTaskController | None = None
     # A Broker transport injected by that composition is owned (and closed) by these services.
     reconciliation_transport: Any | None = None
     ready: bool = False
@@ -168,6 +178,10 @@ class WebServices:
                 self.provider, self.distributed,
             )
             self.chat.initialize()
+            if self.task_controller is not None:
+                if self.task_controller.tasks.database.path != self.database.path:
+                    raise DistributedError("task_authority_unavailable", "Task authority does not match this Core.", 503)
+                self.task_controller.activate()
             self.ready = True
             self.snapshot_cleanup_task = asyncio.create_task(self._snapshot_cleanup_loop())
         except BaseException:
@@ -176,6 +190,9 @@ class WebServices:
 
     async def close(self) -> None:
         self.ready = False
+        if self.task_controller is not None:
+            await self.task_controller.close()
+            self.task_controller = None
         self.task_reconciliation = None
         close_transport = getattr(self.reconciliation_transport, "aclose", None)
         if callable(close_transport):
@@ -1461,9 +1478,23 @@ def create_app(
     async def production_task_capability(
         response: Response,
         _: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+        controller: ProductionTaskController | None = Depends(production_task_controller),
     ) -> ProductionTaskCapabilityResponse:
         response.headers["Cache-Control"] = "no-store"
-        return ProductionTaskCapabilityResponse()
+        if controller is None:
+            return ProductionTaskCapabilityResponse()
+        qualified_controller(controller, current)
+        return ProductionTaskCapabilityResponse(
+            admission_available=True, execution_available=True, reason=None,
+            targets=[
+                {
+                    "target_id": target.target_id, "image_digest": target.image_digest,
+                    "image_profile_id": target.image_profile_id, "resource_profile": target.resource_profile_id,
+                }
+                for target in controller.tasks.targets.values()
+            ],
+        )
 
     @router.get(
         "/api/v1/logical-projects/{project_id}/production-tasks",
@@ -1487,6 +1518,153 @@ def create_app(
             ).fetchall()
         response.headers["Cache-Control"] = "no-store"
         return ProductionTaskListResponse(tasks=[ProductionTaskSummaryResponse(**dict(row)) for row in rows])
+
+    @router.get(
+        "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}",
+        response_model=ProductionTaskDetailResponse,
+        responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+    )
+    async def get_production_task(
+        project_id: str, task_id: str, response: Response,
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+    ) -> ProductionTaskDetailResponse:
+        detail = task_detail(current.database, project_id, task_id, session.token_hash)
+        response.headers["Cache-Control"] = "no-store"
+        return ProductionTaskDetailResponse(**detail)
+
+    @router.get(
+        "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/events",
+        response_model=ProductionTaskEventsResponse,
+        responses={404: {"model": ErrorResponse}},
+    )
+    async def get_production_task_events(
+        project_id: str, task_id: str, response: Response,
+        after_version: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=200),
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+    ) -> ProductionTaskEventsResponse:
+        events = task_events(
+            current.database, project_id, task_id, session.token_hash, after_version=after_version, limit=limit,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return ProductionTaskEventsResponse(**events)
+
+    def qualified_controller(
+        controller: ProductionTaskController | None, current: WebServices,
+    ) -> ProductionTaskController:
+        if controller is None:
+            raise DistributedError("production_broker_not_qualified", "Production task execution is not qualified.", 503)
+        if controller.tasks.database.path != current.database.path:
+            raise DistributedError("task_authority_unavailable", "Task authority does not match this Core.", 503)
+        if current.task_controller is not None and current.task_controller is not controller:
+            raise DistributedError("task_authority_unavailable", "Another task controller owns this Core.", 503)
+        current.task_controller = controller
+        controller.activate()
+        return controller
+
+    def command_response(controller: ProductionTaskController, task_id: str, new: bool) -> ProductionTaskCommandResponse:
+        task = controller.tasks.task(task_id)
+        return ProductionTaskCommandResponse(
+            task_id=task_id, state=task["state"], state_version=task["state_version"], new_request=new,
+        )
+
+    @router.post(
+        "/api/v1/logical-projects/{project_id}/production-tasks",
+        response_model=ProductionTaskSummaryResponse,
+        responses={403: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+    )
+    async def create_production_task(
+        project_id: str, body: ProductionTaskCreateRequest, request: Request,
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+        csrf_token: str | None = Depends(_csrf_header),
+        controller: ProductionTaskController | None = Depends(production_task_controller),
+    ) -> ProductionTaskSummaryResponse:
+        require_csrf(request, session, current, csrf_token)
+        runner = qualified_controller(controller, current)
+        task_id = runner.tasks.create_task(
+            principal_token_hash=session.token_hash, project_id=project_id, snapshot_id=body.snapshot_id,
+            goal=body.goal, autonomy_mode="supervised", target_id=body.target_id,
+            idempotency_key=body.idempotency_key,
+        )
+        task = runner.tasks.task(task_id)
+        return ProductionTaskSummaryResponse(**{key: task[key] for key in ProductionTaskSummaryResponse.model_fields})
+
+    @router.post(
+        "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/prepare",
+        response_model=ProductionTaskCommandResponse, status_code=202,
+    )
+    async def prepare_production_task(
+        project_id: str, task_id: str, body: ProductionTaskCommandRequest, request: Request,
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+        csrf_token: str | None = Depends(_csrf_header),
+        controller: ProductionTaskController | None = Depends(production_task_controller),
+    ) -> ProductionTaskCommandResponse:
+        require_csrf(request, session, current, csrf_token)
+        runner = qualified_controller(controller, current)
+        return command_response(
+            runner, task_id, runner.start(project_id, task_id, session.token_hash, "prepare", body.idempotency_key),
+        )
+
+    @router.post(
+        "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/decision",
+        response_model=ProductionTaskDecisionResponse,
+    )
+    async def decide_production_task(
+        project_id: str, task_id: str, body: ProductionTaskDecisionRequest, request: Request,
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+        csrf_token: str | None = Depends(_csrf_header),
+        controller: ProductionTaskController | None = Depends(production_task_controller),
+    ) -> ProductionTaskDecisionResponse:
+        require_csrf(request, session, current, csrf_token)
+        runner = qualified_controller(controller, current)
+        runner.authorize(project_id, task_id, session.token_hash)
+        decision = runner.tasks.decide_approval(
+            task_id, body.approval_id, principal_token_hash=session.token_hash, approve=body.approve,
+            expected_plan_digest=body.expected_plan_digest, decision_key=body.idempotency_key,
+        )
+        task = runner.tasks.task(task_id)
+        return ProductionTaskDecisionResponse(
+            task_id=task_id, state=task["state"], state_version=task["state_version"], decision=decision,
+        )
+
+    @router.post(
+        "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/execute",
+        response_model=ProductionTaskCommandResponse, status_code=202,
+    )
+    async def execute_production_task(
+        project_id: str, task_id: str, body: ProductionTaskCommandRequest, request: Request,
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+        csrf_token: str | None = Depends(_csrf_header),
+        controller: ProductionTaskController | None = Depends(production_task_controller),
+    ) -> ProductionTaskCommandResponse:
+        require_csrf(request, session, current, csrf_token)
+        runner = qualified_controller(controller, current)
+        return command_response(
+            runner, task_id, runner.start(project_id, task_id, session.token_hash, "execute", body.idempotency_key),
+        )
+
+    @router.post(
+        "/api/v1/logical-projects/{project_id}/production-tasks/{task_id}/cancel",
+        response_model=ProductionTaskCommandResponse,
+    )
+    async def cancel_production_task(
+        project_id: str, task_id: str, body: ProductionTaskCommandRequest, request: Request,
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+        csrf_token: str | None = Depends(_csrf_header),
+        controller: ProductionTaskController | None = Depends(production_task_controller),
+    ) -> ProductionTaskCommandResponse:
+        require_csrf(request, session, current, csrf_token)
+        runner = qualified_controller(controller, current)
+        return command_response(
+            runner, task_id, runner.cancel(project_id, task_id, session.token_hash, body.idempotency_key),
+        )
 
     @router.get(
         "/api/v1/execution-targets",

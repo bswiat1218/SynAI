@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 
 class StrictSchema(BaseModel):
@@ -322,11 +322,50 @@ class TaskListResponse(StrictSchema):
     execution_available: bool = False
 
 
+class ProductionTaskTargetResponse(StrictSchema):
+    target_id: str
+    image_digest: str
+    image_profile_id: str
+    resource_profile: str
+
+
 class ProductionTaskCapabilityResponse(StrictSchema):
     schema_version: Literal[1] = 1
-    admission_available: Literal[False] = False
-    execution_available: Literal[False] = False
-    reason: Literal["production_broker_not_qualified"] = "production_broker_not_qualified"
+    admission_available: bool = False
+    execution_available: bool = False
+    reason: Literal["production_broker_not_qualified"] | None = "production_broker_not_qualified"
+    targets: list[ProductionTaskTargetResponse] = Field(default_factory=list, max_length=8)
+
+
+class ProductionTaskCreateRequest(StrictSchema):
+    snapshot_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    target_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    goal: str = Field(min_length=1, max_length=16_384)
+    idempotency_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+
+
+class ProductionTaskCommandRequest(StrictSchema):
+    idempotency_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+
+
+class ProductionTaskDecisionRequest(ProductionTaskCommandRequest):
+    approval_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    expected_plan_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    approve: StrictBool
+
+
+class ProductionTaskCommandResponse(StrictSchema):
+    task_id: str
+    state: str
+    state_version: StrictInt = Field(ge=1)
+    new_request: bool
+
+
+class ProductionTaskDecisionResponse(StrictSchema):
+    task_id: str
+    state: str
+    state_version: StrictInt = Field(ge=1)
+    decision: str
 
 
 class ProductionTaskSummaryResponse(StrictSchema):
@@ -342,6 +381,56 @@ class ProductionTaskSummaryResponse(StrictSchema):
 
 class ProductionTaskListResponse(StrictSchema):
     tasks: list[ProductionTaskSummaryResponse] = Field(max_length=256)
+
+
+class ProductionTaskApprovalResponse(StrictSchema):
+    approval_id: str
+    decision: str
+    plan_digest: str
+    scope: dict[str, object]
+    scope_digest: str
+    authority_digest: str
+    expires_at: StrictInt
+    image_profile_id: str | None
+
+
+class ProductionTaskProgressResponse(StrictSchema):
+    completed_steps: list[str] = Field(max_length=256)
+    repair_attempts: StrictInt = Field(ge=0, le=2)
+    verification_history: list[dict[str, object]] = Field(max_length=3)
+    review: dict[str, object] | None
+
+
+class ProductionTaskDetailResponse(ProductionTaskSummaryResponse):
+    device_id: str
+    binding_id: str
+    manifest_digest: str
+    goal: str = Field(max_length=16_384)
+    target_id: str
+    image_digest: str
+    resource_profile: str
+    cancellation_requested: bool
+    plan: dict[str, object] | None
+    route_models: dict[str, str] = Field(max_length=8)
+    approval: ProductionTaskApprovalResponse | None
+    progress: ProductionTaskProgressResponse
+    result: dict[str, object] | None
+
+
+class ProductionTaskEventResponse(StrictSchema):
+    state_version: StrictInt = Field(ge=1)
+    from_state: str
+    to_state: str
+    created_at: StrictInt
+    repair_attempt: StrictInt | None
+
+
+class ProductionTaskEventsResponse(StrictSchema):
+    task_id: str
+    project_id: str
+    state_version: StrictInt = Field(ge=1)
+    events: list[ProductionTaskEventResponse] = Field(max_length=200)
+    has_more: bool
 
 
 class ExecutionTargetResponse(StrictSchema):

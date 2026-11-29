@@ -372,20 +372,32 @@ class SnapshotWorker:
                     self._tick(deadline, cancellation)
                     if tentative_digest is not None:
                         self._context_digest = tentative_digest
-            except BaseException:
+            except BaseException as exc:
                 if process is not None and process.returncode is None and lease is not None:
                     self._unresolved = (process, pidfd, lease, identity)
                     pidfd = lease = None
+                    raise WorkerError("worker_cleanup_unresolved") from exc
                 raise
             finally:
-                for channel in (parent, child):
-                    if channel is not None:
-                        channel.close()
-                for fd in (pidfd, lease):
-                    if fd is not None:
-                        os.close(fd)
-                self._flight.release()
-                self.last_observation["cleanup_complete"] = complete
+                close_error: OSError | None = None
+                try:
+                    for channel in (parent, child):
+                        if channel is not None:
+                            try:
+                                channel.close()
+                            except OSError as exc:
+                                close_error = close_error or exc
+                    for fd in (pidfd, lease):
+                        if fd is not None:
+                            try:
+                                os.close(fd)
+                            except OSError as exc:
+                                close_error = close_error or exc
+                finally:
+                    self._flight.release()
+                    self.last_observation["cleanup_complete"] = complete and close_error is None
+                if close_error is not None:
+                    raise WorkerError("worker_cleanup_unresolved") from close_error
         if validated_output is None:
             raise WorkerError("invalid_ipc")
         return validated_output

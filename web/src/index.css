@@ -130,6 +130,8 @@ button { cursor: pointer; }
 .task-draft select, .task-draft textarea { width: 100%; min-width: 0; border: 1px solid #42516a; border-radius: .48rem; background: #0d1523; color: #f1f5f9; padding: .55rem .7rem; }
 .task-draft textarea { resize: vertical; }
 .task-draft button { justify-self: start; }
+.task-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.task-json { max-height: 24rem; max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid #42516a; border-radius: .48rem; background: #0d1523; color: #e2e8f0; padding: .8rem; }
 .subsection { display: grid; gap: .65rem; }
 .subsection h2 { margin: 0; color: #e2e8f0; font-size: 1rem; }
 .workbench-page { gap: 1rem; }

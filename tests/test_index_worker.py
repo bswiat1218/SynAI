@@ -473,6 +473,43 @@ class IndexWorkerTests(unittest.TestCase):
         self.assertIsNone(worker._unresolved)
         self.assert_reaped(worker)
 
+    def test_signal_failure_reports_unresolved_worker_custody(self):
+        worker = FaultWorker(self.store, "capture", replace(WorkerProfile(), wall_seconds=1))
+        try:
+            with mock.patch("synai.intelligence.worker.signal.pidfd_send_signal", side_effect=OSError("signal failure")):
+                with self.assertRaises(WorkerError) as error:
+                    self.query(worker)
+            self.assertEqual(error.exception.code, "worker_cleanup_unresolved")
+            self.assertIsNotNone(worker._unresolved)
+            self.assertFalse(worker.last_observation["cleanup_complete"])
+        finally:
+            worker.close()
+        self.assert_reaped(worker)
+
+    def test_descriptor_close_failure_does_not_hide_unresolved_custody(self):
+        worker = FaultWorker(self.store, "capture", replace(WorkerProfile(), wall_seconds=1))
+        close = socket.socket.close
+        calls = 0
+
+        def faulty_close(channel):
+            nonlocal calls
+            calls += 1
+            close(channel)
+            if calls == 2:
+                raise OSError("close failure")
+
+        try:
+            with mock.patch("synai.intelligence.worker.signal.pidfd_send_signal", side_effect=OSError("signal failure")), \
+                    mock.patch.object(socket.socket, "close", faulty_close):
+                with self.assertRaises(WorkerError) as error:
+                    self.query(worker)
+            self.assertEqual(error.exception.code, "worker_cleanup_unresolved")
+            self.assertIsNotNone(worker._unresolved)
+            self.assertFalse(worker.last_observation["cleanup_complete"])
+        finally:
+            worker.close()
+        self.assert_reaped(worker)
+
     def test_native_creation_and_alternate_abi_denial(self):
         with FaultWorker(self.store, "native_creation") as worker:
             self.query(worker)

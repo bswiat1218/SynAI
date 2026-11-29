@@ -242,6 +242,23 @@ class ProductionTaskHarness(unittest.TestCase):
 
 
 class AuthorizationTests(ProductionTaskHarness):
+    def test_unresolved_worker_blocks_cancellation_and_approval_terminal_states(self):
+        task_id, approval = self.prepared()
+        owner = self.tasks.acquire_owner(task_id, "0a" * 16)
+        self.tasks.mark_pre_admission_worker_unresolved(owner)
+        self.tasks.release_owner(owner)
+        self.tasks.request_command(task_id, self.web_principal, "cancel", "unresolved-cancel-key")
+        self.assertEqual(self.tasks.task(task_id)["state"], "awaiting_approval")
+        for approve in (True, False):
+            with self.assertRaises(DistributedError) as refused:
+                self.tasks.decide_approval(
+                    task_id, approval["approval_id"], principal_token_hash=self.web_principal,
+                    approve=approve, expected_plan_digest=approval["plan_digest"], decision_key="blocked-decision-key",
+                )
+            self.assertEqual(refused.exception.code, "worker_cleanup_unresolved")
+        self.tasks.revoke_task(task_id)
+        self.assertEqual(self.tasks.task(task_id)["state"], "awaiting_approval")
+
     def test_creation_is_idempotent_bound_and_supervised_only(self):
         task_id = self.create()
         self.assertEqual(self.create(), task_id)
@@ -344,6 +361,16 @@ class AuthorizationTests(ProductionTaskHarness):
             task_id, approval["approval_id"], principal_token_hash=self.web_principal,
             approve=False, expected_plan_digest=approval["plan_digest"], decision_key="decision-0003",
         ), "denied")
+        for principal, digest, code in (
+            ("9" * 64, approval["plan_digest"], "approval_principal_mismatch"),
+            (self.web_principal, "0" * 64, "approval_plan_mismatch"),
+        ):
+            with self.assertRaises(DistributedError) as replay:
+                self.tasks.decide_approval(
+                    task_id, approval["approval_id"], principal_token_hash=principal,
+                    approve=False, expected_plan_digest=digest, decision_key="decision-0003",
+                )
+            self.assertEqual(replay.exception.code, code)
         with self.assertRaises(DistributedError):
             self.run_async(self.runner.execute(task_id))
         self.assertEqual(self.tasks.task(task_id)["state"], "denied")
@@ -610,10 +637,16 @@ class ExecutionTests(ProductionTaskHarness):
         self.assertNotIn("command", kinds)
         self.assertEqual(set(self.claim_states(task_id)), {"completed"})
         self.assertIsNone(self.slot_holder())
-        states = [event["to_state"] for event in self.tasks.events(task_id)]
+        events = self.tasks.events(task_id)
+        states = [event["to_state"] for event in events if event["from_state"] != event["to_state"]]
         self.assertEqual(states[-7:], [
             "admitted", "executing", "verifying", "reviewing", "collecting", "cleanup", "completed",
         ])
+        self.assertEqual([event["state_version"] for event in events], list(range(1, len(events) + 1)))
+        checkpoint = json.loads(self.tasks.task(task_id)["checkpoint_json"])
+        self.assertEqual(checkpoint["completed_steps"], ["step-1"])
+        self.assertEqual(checkpoint["verification_history"][0]["outcome"], "passed")
+        self.assertEqual(checkpoint["review"]["outcome"], "passed")
         # Broker authority is closed after completion; replay of any captured request fails.
         for request in self.broker.requests[:3]:
             self.broker.seen_claims.discard(request["claim"]["claim_id"])
@@ -621,6 +654,133 @@ class ExecutionTests(ProductionTaskHarness):
                 self.run_async(self.broker.submit(request))
         # Model tools never include command execution.
         self.assertTrue(all("terminal" not in tools for _, tools in self.provider.prompts))
+
+    def test_cancellation_during_completion_or_collection_never_reports_success(self):
+        for index, operation in enumerate(("complete", "collect")):
+            with self.subTest(operation=operation):
+                self.provider.implementation = [
+                    [call("patch_file", path="app/calc.py", old="a - b", new="a + b")],
+                ]
+                task_id, _ = self.approved(f"cancel-final-{index:04d}")
+                cancellation = threading.Event()
+
+                def cancel(kind):
+                    if kind == operation:
+                        self.tasks.request_command(
+                            task_id, self.web_principal, "cancel", f"cancel-command-{index:04d}",
+                        )
+                        cancellation.set()
+
+                self.broker.hook = cancel
+                report = self.run_async(self.runner.execute(task_id, cancellation=cancellation))
+                self.assertEqual(report["state"], "cancelled", report)
+                self.assertIsNone(report["result"])
+                self.assertIsNone(self.slot_holder())
+                self.broker.hook = None
+
+    def test_diff_missing_preimage_is_explicitly_incomplete(self):
+        self.provider.implementation = [
+            [call("write_file", path="app/calc.py", content="def add(a, b):\n    return a + b\n")],
+        ]
+        task_id, _ = self.approved()
+        report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual(report["state"], "completed", report)
+        self.assertTrue(report["result"]["diff_incomplete"])
+        self.assertTrue(report["result"]["diff_truncated"])
+        self.assertIn("not captured", report["result"]["diff"])
+        self.assertIn("return a + b", report["result"]["diff"])
+
+    def test_execution_refuses_context_changed_since_approval(self):
+        task_id, _ = self.approved()
+        original = self.worker.run
+
+        def altered_context(*args, **kwargs):
+            output = original(*args, **kwargs)
+            if output["kind"] == "context":
+                output["result"]["limitations"].append("Changed context")
+            return output
+
+        self.worker.run = altered_context
+        report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual((report["state"], report["failure_code"]), ("failed", "context_changed"))
+        self.assertEqual(self.broker.log, [])
+        self.assertIsNone(self.slot_holder())
+
+    def test_worker_cancellation_after_admission_cleans_up(self):
+        task_id, _ = self.approved()
+        original = self.worker.run
+        contexts = 0
+
+        def cancel_second_context(*args, **kwargs):
+            nonlocal contexts
+            if args[3] == "context":
+                contexts += 1
+                if contexts == 2:
+                    raise WorkerError("worker_cancelled")
+            return original(*args, **kwargs)
+
+        self.worker.run = cancel_second_context
+        report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual(report["state"], "cancelled", report)
+        self.assertEqual([kind for _, kind in self.broker.log], ["prepare", "start", "remove"])
+        self.assertIsNone(self.slot_holder())
+
+    def test_unresolved_worker_cleanup_cannot_be_settled_by_broker_evidence(self):
+        task_id, _ = self.approved()
+        original = self.worker.run
+        contexts = 0
+
+        def unresolved_second_context(*args, **kwargs):
+            nonlocal contexts
+            if args[3] == "context":
+                contexts += 1
+                if contexts == 2:
+                    raise WorkerError("worker_cleanup_unresolved")
+            return original(*args, **kwargs)
+
+        self.worker.run = unresolved_second_context
+        report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual((report["state"], report["failure_code"]), ("uncertain", "worker_cleanup_unresolved"))
+        with self.assertRaises(DistributedError) as raised:
+            self.tasks.reconcile_uncertain(task_id)
+        self.assertEqual(raised.exception.code, "worker_cleanup_unresolved")
+        self.assertEqual(self.slot_holder(), task_id)
+
+    def test_shutdown_preserves_unresolved_snapshot_worker_classification(self):
+        task_id, _ = self.approved()
+        original = self.worker.run
+        entered = threading.Event()
+        contexts = 0
+
+        def unresolved_on_cancel(*args, cancellation=None, **kwargs):
+            nonlocal contexts
+            if args[3] == "context":
+                contexts += 1
+                if contexts == 2:
+                    entered.set()
+                    if cancellation is None or not cancellation.wait(5):
+                        raise WorkerError("worker_timeout")
+                    raise WorkerError("worker_cleanup_unresolved")
+            return original(*args, cancellation=cancellation, **kwargs)
+
+        self.worker.run = unresolved_on_cancel
+
+        async def run():
+            cancellation = threading.Event()
+            task = asyncio.create_task(self.runner.execute(task_id, cancellation=cancellation))
+            for _ in range(500):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(entered.is_set())
+            task.cancel()
+            return await task
+
+        report = self.run_async(run())
+        self.assertEqual((report["state"], report["failure_code"]), ("uncertain", "worker_cleanup_unresolved"))
+        with self.assertRaises(DistributedError):
+            self.tasks.reconcile_uncertain(task_id)
+        self.assertEqual(self.slot_holder(), task_id)
 
     def test_bounded_repair_requires_fresh_verification(self):
         self.provider.implementation = [[call("patch_file", path="app/calc.py", old="a - b", new="a * b")]]
@@ -637,6 +797,11 @@ class ExecutionTests(ProductionTaskHarness):
         task_id, _ = self.approved("create-key-0002")
         report = self.run_async(self.runner.execute(task_id))
         self.assertEqual((report["state"], report["failure_code"]), ("failed", "repair_attempts_exhausted"))
+        checkpoint = json.loads(self.tasks.task(task_id)["checkpoint_json"])
+        self.assertEqual(checkpoint["repairs"], 2)
+        self.assertEqual([item["outcome"] for item in checkpoint["verification_history"]],
+                         ["code_failure", "code_failure", "code_failure"])
+        self.assertIsNone(checkpoint["review"])
         self.assertEqual(len(self.provider.repairs), 1)
         self.assertIsNone(self.slot_holder())
 
@@ -877,6 +1042,9 @@ class RecoveryTests(ProductionTaskHarness):
         task = self.tasks.task(task_id)
         self.assertEqual((task["state"], task["failure_code"]), ("uncertain", "restart_execution_unresolved"))
         self.assertEqual(self.slot_holder(), task_id)
+        with self.assertRaises(DistributedError) as refusal:
+            self.tasks.reconcile_uncertain(task_id)
+        self.assertEqual(refusal.exception.code, "worker_cleanup_unresolved")
         self.assertNotIn("issued", self.claim_states(task_id))
         self.assertNotIn("running", self.claim_states(task_id))
         with self.assertRaises(DistributedError):

@@ -511,6 +511,8 @@ class TaskReconciliationService:
     ) -> str | None:
         if row["state"] != "uncertain":
             return "task_not_uncertain"
+        if row["failure_code"] in {"worker_cleanup_unresolved", "restart_execution_unresolved"}:
+            return "worker_cleanup_unresolved"
         if row["owner_expires_at"] is not None and row["owner_expires_at"] > now:
             return "task_owner_conflict"
         if not stored["releasable"]:

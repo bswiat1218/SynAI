@@ -42,7 +42,12 @@ import type {
   ModelListResponse,
   ProjectListResponse,
   ProductionTaskCapabilityResponse,
+  ProductionTaskCommandResponse,
+  ProductionTaskDecisionResponse,
+  ProductionTaskDetailResponse,
+  ProductionTaskEventsResponse,
   ProductionTaskListResponse,
+  ProductionTaskSummaryResponse,
   PairingChallengeResponse,
   SnapshotListResponse,
   SnapshotRequestResponse,
@@ -1079,21 +1084,55 @@ function draftKey(conversationId?: string, projectId?: string) {
 export function AgentTasksPage() {
   const projects = useResource<LogicalProjectListResponse>("/api/v1/logical-projects");
   const capability = useResource<ProductionTaskCapabilityResponse>("/api/v1/production-tasks/capability");
+  const auth = useAuth();
   const { projectId } = useParams();
   const [selectedProject, setSelectedProject] = useState(projectId ?? "");
   const [selectedSnapshot, setSelectedSnapshot] = useState("");
   const [goal, setGoal] = useState("");
+  const [targetId, setTargetId] = useState("");
+  const [selectedTask, setSelectedTask] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [listRevision, setListRevision] = useState(0);
+  const createKey = useRef<string | null>(null);
   useEffect(() => { setSelectedProject(projectId ?? ""); setSelectedSnapshot(""); }, [projectId]);
+  useEffect(() => { createKey.current = null; }, [selectedProject, selectedSnapshot, targetId, goal]);
+  useEffect(() => {
+    const targets = capability.data?.targets ?? [];
+    if (targets.length === 1) setTargetId(targets[0].target_id);
+  }, [capability.data]);
   const snapshots = useResource<SnapshotListResponse>(selectedProject ? `/api/v1/logical-projects/${selectedProject}/snapshots` : null);
+  const enabled = capability.data?.admission_available === true && capability.data.execution_available === true;
+  const target = capability.data?.targets?.find((item) => item.target_id === targetId);
+  const create = async () => {
+    if (!enabled || !auth.csrfToken || !selectedProject || !selectedSnapshot || !target || !goal.trim() || busy) return;
+    createKey.current ??= taskRequestKey();
+    setBusy(true);
+    setCreateError(null);
+    try {
+      const task = await apiRequest<ProductionTaskSummaryResponse>(
+        `/api/v1/logical-projects/${selectedProject}/production-tasks`,
+        { method: "POST", body: JSON.stringify({ snapshot_id: selectedSnapshot, target_id: targetId, goal, idempotency_key: createKey.current }) },
+        auth.csrfToken,
+      );
+      if (task.project_id !== selectedProject || task.snapshot_id !== selectedSnapshot) throw new Error("Task response has the wrong authority.");
+      setSelectedTask(task.task_id);
+      setListRevision((value) => value + 1);
+    } catch (cause) {
+      setCreateError(cause instanceof Error ? cause.message : "Task could not be created.");
+    } finally {
+      setBusy(false);
+    }
+  };
   return <section className="page-stack"><PageHeading eyebrow="Supervised workflow" title="Agent Tasks">Agent Tasks are separate from Chat. This workbench does not modify the original project.</PageHeading>
     <ResourceMessage loading={capability.loading} error={capability.error} />
-    {capability.data && <StatusMessage tone="warning" title="Execution unavailable">Production Broker qualification and deployment authorization are outstanding. Task creation, planning, approval and execution are not available. Your goal below is an unsent local draft.</StatusMessage>}
+    {capability.data && !enabled && <StatusMessage tone="warning" title="Execution unavailable">Production Broker qualification and deployment authorization are outstanding. Task creation, planning, approval and execution are not available. Your goal below is an unsent local draft.</StatusMessage>}
     <ResourceMessage loading={projects.loading} error={projects.error} />
     <Card>
       <CardTitle>Task draft</CardTitle>
       <div className="task-draft">
         <label htmlFor="task-project">Project</label>
-        <select id="task-project" value={selectedProject} onChange={(event) => { setSelectedProject(event.target.value); setSelectedSnapshot(""); }}>
+        <select id="task-project" value={selectedProject} onChange={(event) => { setSelectedProject(event.target.value); setSelectedSnapshot(""); setSelectedTask(""); }}>
           <option value="">Select a project</option>
           {projects.data?.projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}
         </select>
@@ -1103,18 +1142,32 @@ export function AgentTasksPage() {
           {snapshots.data?.snapshots.filter((snapshot) => snapshot.state === "available").map((snapshot) => <option key={snapshot.snapshot_id} value={snapshot.snapshot_id}>{snapshot.snapshot_id.slice(0, 12)} · {dateLabel(snapshot.created_at)}</option>)}
         </select>
         <ResourceMessage loading={snapshots.loading} error={snapshots.error} />
-        <label htmlFor="task-goal">Goal (local draft only)</label>
+        <label htmlFor="task-goal">Goal</label>
         <textarea id="task-goal" value={goal} onChange={(event) => setGoal(event.target.value)} maxLength={16384} rows={4} />
-        <p className="small-note">Model route and execution profile will be determined by the server when this workflow is available. The draft is not submitted or saved.</p>
-        <Button type="button" disabled>Create task — execution unavailable</Button>
+        <label htmlFor="task-target">Execution target</label>
+        <select id="task-target" value={targetId} onChange={(event) => setTargetId(event.target.value)} disabled={!enabled}>
+          <option value="">Select a qualified target</option>
+          {capability.data?.targets?.map((item) => <option key={item.target_id} value={item.target_id}>{item.target_id.slice(0, 12)} · {item.image_profile_id} · {item.resource_profile}</option>)}
+        </select>
+        <p className="small-note">{target ? `Image ${target.image_digest} · profile ${target.image_profile_id} · resources ${target.resource_profile}. Model routes are selected during planning.` : "Model route and execution profile are determined by the server. The draft is not submitted until task creation."}</p>
+        <Button type="button" onClick={() => void create()} disabled={!enabled || !auth.csrfToken || !selectedProject || !selectedSnapshot || !target || !goal.trim() || busy}>
+          {busy ? "Creating…" : enabled ? "Create supervised task" : "Create task — execution unavailable"}
+        </Button>
+        {createError && <ErrorNotice message={createError} />}
       </div>
     </Card>
-    {selectedProject && <ProductionTaskProject key={selectedProject} projectId={selectedProject} />}
+    {selectedProject && <ProductionTaskProject key={selectedProject} projectId={selectedProject} revision={listRevision} onSelect={setSelectedTask} />}
+    {selectedProject && selectedTask && <TaskInspection key={`${selectedProject}:${selectedTask}`} projectId={selectedProject} taskId={selectedTask} enabled={enabled} onChange={() => setListRevision((value) => value + 1)} />}
     {!projects.loading && !projects.error && !projects.data?.projects.length && <EmptyState title="No logical projects" detail="Register a project and capture an explicitly consented snapshot before preparing a task." />}
   </section>;
 }
 
-function ProductionTaskProject({ projectId }: { projectId: string }) {
+function taskRequestKey() {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+function ProductionTaskProject({ projectId, revision, onSelect }: { projectId: string; revision: number; onSelect: (id: string) => void }) {
   const [tasks, setTasks] = useState<ProductionTaskListResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const lastTasks = useRef<ProductionTaskListResponse | null>(null);
@@ -1157,15 +1210,152 @@ function ProductionTaskProject({ projectId }: { projectId: string }) {
     };
     void poll();
     return () => { active = false; controller?.abort(); window.clearTimeout(requestTimer); window.clearTimeout(timer); };
-  }, [projectId]);
+  }, [projectId, revision]);
   return <section className="subsection"><h2>Production task records</h2>
     <p className="small-note">Only tasks created by this browser session are shown. Operator reconciliation uses the same authenticated session.</p>
     <ResourceMessage loading={!tasks && !error} error={error} stale={!!tasks} />
     {tasks?.tasks.length ? <ul className="compact-list">{tasks.tasks.map((task) => <li key={task.task_id}>
-      <span className="list-main"><strong>{task.task_id.slice(0, 12)}</strong><span>Snapshot {task.snapshot_id.slice(0, 12)} · version {task.state_version}{task.failure_code ? ` · ${task.failure_code}` : ""}</span>
+      <span className="list-main"><button type="button" onClick={() => onSelect(task.task_id)}>{task.task_id.slice(0, 12)} · Inspect task</button><span>Snapshot {task.snapshot_id.slice(0, 12)} · version {task.state_version}{task.failure_code ? ` · ${task.failure_code}` : ""}</span>
         {task.state === "uncertain" && <a href={`/api/v1/operator/production-tasks/${task.task_id}/reconciliation`}>Inspect operator reconciliation</a>}
       </span><span className={`status-pill ${statusClass(task.state)}`}>{task.state === "uncertain" ? "Uncertain — operator intervention required" : task.state}</span>
     </li>)}</ul> : tasks && !error ? <p className="small-note">No production task records for this session.</p> : null}
+  </section>;
+}
+
+function taskStateLabel(state: string, failure: string | null) {
+  if (state === "uncertain") return "Uncertain — operator intervention required";
+  if (state === "awaiting_approval") return "Waiting for approval";
+  if (state === "executing" || state === "admitted") return "Running";
+  if (state === "repairing") return "Repairing";
+  if (state === "timed_out") return "Timed out";
+  if (state === "failed" && (failure === "verification_not_passed" || failure === "repair_attempts_exhausted")) return "Verification failed";
+  return state.replaceAll("_", " ");
+}
+
+function TaskInspection({ projectId, taskId, enabled, onChange }: { projectId: string; taskId: string; enabled: boolean; onChange: () => void }) {
+  const auth = useAuth();
+  const [detail, setDetail] = useState<ProductionTaskDetailResponse | null>(null);
+  const [events, setEvents] = useState<ProductionTaskEventsResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const latest = useRef<ProductionTaskDetailResponse | null>(null);
+  const keys = useRef<Record<string, string>>({});
+  const path = `/api/v1/logical-projects/${projectId}/production-tasks/${taskId}`;
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    let requestTimer: number | undefined;
+    let controller: AbortController | undefined;
+    const poll = async () => {
+      controller = new AbortController();
+      const current = controller;
+      try {
+        const timeout = new Promise<never>((_, reject) => {
+          requestTimer = window.setTimeout(() => { reject(new Error("Task detail request timed out.")); current.abort(); }, 8000);
+        });
+        const [next, history] = await Promise.race([
+          Promise.all([
+            apiRequest<ProductionTaskDetailResponse>(path, { signal: current.signal }),
+            apiRequest<ProductionTaskEventsResponse>(`${path}/events?limit=200`, { signal: current.signal }),
+          ]),
+          timeout,
+        ]);
+        if (!active) return;
+        if (next.task_id !== taskId || next.project_id !== projectId || history.task_id !== taskId || history.project_id !== projectId) throw new Error("Task response has the wrong identity.");
+        if ((latest.current && next.state_version < latest.current.state_version) || history.state_version !== next.state_version
+          || history.events.some((event, index) => event.state_version !== index + 1)) throw new Error("A stale or inconsistent task update was rejected.");
+        latest.current = next;
+        setDetail(next);
+        setEvents(history);
+        setError(null);
+      } catch (cause) {
+        if (active) setError(cause instanceof Error ? cause.message : "Task detail could not be loaded.");
+      } finally {
+        window.clearTimeout(requestTimer);
+        if (active) timer = window.setTimeout(() => void poll(), 10_000);
+      }
+    };
+    void poll();
+    return () => { active = false; controller?.abort(); window.clearTimeout(requestTimer); window.clearTimeout(timer); };
+  }, [path, projectId, taskId, revision]);
+
+  const action = async (command: "prepare" | "execute" | "cancel" | "approve" | "deny") => {
+    if (!detail || detail.cancellation_requested || detail.failure_code === "worker_cleanup_unresolved" || error || !enabled || !auth.csrfToken || busy) return;
+    const approval = detail.approval;
+    if ((command === "approve" || command === "deny") && (!approval || detail.state !== "awaiting_approval" || !detail.plan || !approval.image_profile_id || approval.expires_at * 1000 <= Date.now())) return;
+    if (!window.confirm(command === "approve"
+      ? `Approve the displayed plan ${approval?.plan_digest} for snapshot ${detail.snapshot_id} and target ${detail.target_id}?`
+      : `${command === "deny" ? "Deny the displayed plan" : `${command[0].toUpperCase()}${command.slice(1)} this task`}?`)) return;
+    const keyName = command === "approve" || command === "deny" ? `${command}:${approval?.approval_id}` : command;
+    keys.current[keyName] ??= taskRequestKey();
+    const body = command === "approve" || command === "deny"
+      ? { approval_id: approval?.approval_id, expected_plan_digest: approval?.plan_digest, approve: command === "approve", idempotency_key: keys.current[keyName] }
+      : { idempotency_key: keys.current[keyName] };
+    setBusy(true);
+    setActionError(null);
+    try {
+      const endpoint = command === "approve" || command === "deny" ? "decision" : command;
+      const response = await apiRequest<ProductionTaskCommandResponse | ProductionTaskDecisionResponse>(
+        `${path}/${endpoint}`, { method: "POST", body: JSON.stringify(body) }, auth.csrfToken,
+      );
+      if (response.task_id !== taskId) throw new Error("Task response has the wrong identity.");
+      setRevision((value) => value + 1);
+      onChange();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : "Task action could not be completed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const approvalReady = !!detail?.approval && detail.approval.decision === "pending" && !!detail.approval.image_profile_id
+    && detail.approval.expires_at * 1000 > Date.now() && detail.state === "awaiting_approval" && !!detail.plan;
+  const cancellable = !!detail && ["created", "snapshot_bound", "context_ready", "planned", "awaiting_approval", "approved", "admitted", "executing", "verifying", "repairing", "reviewing", "collecting"].includes(detail.state);
+  const unavailable = !detail || detail.cancellation_requested || detail.failure_code === "worker_cleanup_unresolved"
+    || !!error || !enabled || !auth.csrfToken || busy;
+  const pendingCancellation = !!detail?.cancellation_requested && !["cancelled", "failed", "timed_out", "completed"].includes(detail.state);
+  const statusTitle = detail?.state === "uncertain" ? taskStateLabel(detail.state, detail.failure_code)
+    : detail?.failure_code === "worker_cleanup_unresolved" ? "Snapshot worker cleanup unconfirmed"
+      : pendingCancellation ? "Cancellation requested — cleanup unconfirmed"
+        : detail ? taskStateLabel(detail.state, detail.failure_code) : "";
+  return <section className="subsection"><h2>Task supervision</h2>
+    <ResourceMessage loading={!detail && !error} error={error} stale={!!detail} />
+    {detail && <>
+      <StatusMessage tone={detail.state === "uncertain" || detail.failure_code === "worker_cleanup_unresolved" ? "error" : "neutral"} title={statusTitle}>
+        {detail.state === "uncertain" ? "The execution slot remains held until operator reconciliation proves removal. Do not retry the task." : detail.failure_code === "worker_cleanup_unresolved" ? "Worker ownership is unresolved. Do not retry without independent cleanup proof." : pendingCancellation ? "Cancellation is recorded; worker and execution cleanup have not been confirmed." : detail.failure_code ?? `Task ${detail.task_id} · version ${detail.state_version}`}
+      </StatusMessage>
+      <div className="task-actions">
+        <Button type="button" variant="secondary" disabled={unavailable || detail.state !== "created"} onClick={() => void action("prepare")}>Prepare plan</Button>
+        <Button type="button" disabled={unavailable || !approvalReady} onClick={() => void action("approve")}>Approve plan</Button>
+        <Button type="button" variant="secondary" disabled={unavailable || !approvalReady} onClick={() => void action("deny")}>Deny plan</Button>
+        <Button type="button" variant="secondary" disabled={unavailable || detail.state !== "approved"} onClick={() => void action("execute")}>Execute approved task</Button>
+        <Button type="button" variant="secondary" disabled={unavailable || !cancellable} onClick={() => void action("cancel")}>Cancel task</Button>
+      </div>
+      <p className="small-note">Actions require a qualified server, an authenticated session and the corresponding task state. Approval expires; any authority change requires a new approval.</p>
+      {actionError && <ErrorNotice message={actionError} />}
+      <h3>Authority and model route</h3>
+      <pre className="task-json">{JSON.stringify({
+        project: detail.project_id, snapshot: detail.snapshot_id, manifest_digest: detail.manifest_digest,
+        device: detail.device_id, binding: detail.binding_id, target: detail.target_id, image_digest: detail.image_digest,
+        image_profile: detail.approval?.image_profile_id ?? null, resource_profile: detail.resource_profile,
+        route_models: detail.route_models, plan_digest: detail.approval?.plan_digest ?? null,
+        authority_digest: detail.approval?.authority_digest ?? null, approval_expires_at: detail.approval?.expires_at ?? null,
+      }, null, 2)}</pre>
+      <h3>Validated plan</h3>
+      {detail.plan ? <pre className="task-json">{JSON.stringify(detail.plan, null, 2)}</pre> : <p className="small-note">No validated plan has been prepared.</p>}
+      <h3>Approval scope and verification checks</h3>
+      {detail.approval ? <pre className="task-json">{JSON.stringify(detail.approval.scope, null, 2)}</pre> : <p className="small-note">No approval scope is available.</p>}
+      <h3>Progress, verification, repair and review</h3>
+      <pre className="task-json">{JSON.stringify(detail.progress, null, 2)}</pre>
+      <h3>Durable events</h3>
+      {events && <><ul className="compact-list">{events.events.map((event) => <li key={event.state_version}>v{event.state_version} · {event.to_state}{event.repair_attempt ? ` · repair ${event.repair_attempt}` : ""}</li>)}</ul>{events.has_more && <p className="small-note">Only the first 200 events are shown; the API supports version-cursor pagination.</p>}</>}
+      <h3>Final result and bounded diff</h3>
+      {detail.state === "completed" && detail.result
+        ? <>{detail.result.diff_incomplete !== false && <StatusMessage tone="warning" title="Diff completeness unknown">The diff may not show all changes; a postimage preview is not an applicable patch.</StatusMessage>}{detail.result.diff_truncated === true && <StatusMessage tone="warning" title="Diff truncated">Only bounded output is shown.</StatusMessage>}<pre className="task-json">{JSON.stringify({ ...detail.result, diff: undefined }, null, 2)}</pre><pre className="task-json">{typeof detail.result.diff === "string" ? detail.result.diff : "Diff unavailable."}</pre></>
+        : <p className="small-note">No completed result is available.</p>}
+      {detail.state === "uncertain" && <a href={`/api/v1/operator/production-tasks/${taskId}/reconciliation`}>Inspect operator reconciliation</a>}
+    </>}
   </section>;
 }
 
