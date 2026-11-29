@@ -11,13 +11,17 @@
   are rejected and controls remain disabled; no execution is dispatched.
 - **Open work/next action.** The cross-login operator boundary, worker custody,
   bounded complete reconciliation-history validation, independent-model
-  review and host qualification remain open. A focused reviewer is assessing
+  review and host qualification remain open. A focused reviewer assessed
   whether bounded history validation can preserve the existing tamper and
   recovery guarantees without a new ledger or permanent recovery cap. A
   Python 3.12/SQLite probe confirmed duplicate JSON keys are interpreted
   differently by `json.loads` (last key) and `json_extract` (first key);
   replacing the current historical check with a raw JSON expression index
-  would therefore need additional independently reviewed safeguards.
+  would therefore need additional independently reviewed safeguards. The
+  focused static reviewer identified a possible versioned Python-projection
+  index only under trusted Core/index custody, with migration and adversarial
+  validation still required; it does not prove hostile same-UID isolation.
+  No such index or recovery cap was introduced.
 
 ## Phase 13F-E supervision continuation — 2026-11-29T07:27Z
 

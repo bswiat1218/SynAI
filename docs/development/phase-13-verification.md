@@ -43,6 +43,10 @@ fail-closed design; the inspection limit does not fix that pre-existing risk.
 An exploratory Python 3.12/SQLite probe confirmed `json.loads` takes the last
 duplicate object key while `json_extract` takes the first. An expression-index
 replacement must not silently change the current historical tamper checks.
+The focused static reviewer identified a possible versioned Python-projection
+index conditional on trusted Core/index custody and a full migration plus
+adversarial verification. It would not prove hostile same-UID isolation;
+neither that index nor a permanent recovery cap was introduced.
 The focused review found no new issue in its final recheck; independent reviewer
 model identity was not verified.
 Production execution remains **NO-GO**.
