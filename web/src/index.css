@@ -126,6 +126,10 @@ button { cursor: pointer; }
 .inline-form { display: flex; gap: .55rem; margin-top: .8rem; }
 .inline-form input, .login-form input { min-width: 0; min-height: 2.5rem; border: 1px solid #42516a; border-radius: .48rem; background: #0d1523; color: #f1f5f9; padding: .55rem .7rem; }
 .inline-form input { flex: 1; }
+.task-draft { display: grid; gap: .55rem; margin-top: .8rem; }
+.task-draft select, .task-draft textarea { width: 100%; min-width: 0; border: 1px solid #42516a; border-radius: .48rem; background: #0d1523; color: #f1f5f9; padding: .55rem .7rem; }
+.task-draft textarea { resize: vertical; }
+.task-draft button { justify-self: start; }
 .subsection { display: grid; gap: .65rem; }
 .subsection h2 { margin: 0; color: #e2e8f0; font-size: 1rem; }
 .workbench-page { gap: 1rem; }

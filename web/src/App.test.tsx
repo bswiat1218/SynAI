@@ -46,6 +46,10 @@ function authenticatedApi() {
     }
     if (url.endsWith("/api/v1/models")) return jsonResponse({ models: [] });
     if (url.endsWith("/api/v1/execution-targets")) return jsonResponse({ available: false });
+    if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+      schema_version: 1, admission_available: false, execution_available: false,
+      reason: "production_broker_not_qualified",
+    });
     if (/\/api\/v1\/logical-projects\/[^/]+\/bindings$/.test(url)) return jsonResponse({ bindings: [] });
     if (/\/api\/v1\/logical-projects\/[^/]+\/snapshots$/.test(url)) return jsonResponse({ snapshots: [] });
     if (/\/api\/v1\/logical-projects\/[^/]+\/tasks$/.test(url)) return jsonResponse({ tasks: [], execution_available: false });
@@ -57,6 +61,86 @@ function authenticatedApi() {
 }
 
 describe("SynAI web foundation", () => {
+  it("keeps the task draft unsent and presents uncertain production tasks separately", async () => {
+    const project = "a".repeat(32);
+    const task = "b".repeat(32);
+    const snapshot = "c".repeat(32);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "a-long-test-csrf-token-value-12345" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ schema_version: 1, admission_available: false, execution_available: false, reason: "production_broker_not_qualified" });
+      if (url.endsWith(`/logical-projects/${project}/snapshots`)) return jsonResponse({ snapshots: [{ snapshot_id: snapshot, state: "available", created_at: 1_700_000_000 }] });
+      if (url.endsWith(`/logical-projects/${project}/production-tasks`)) return jsonResponse({ tasks: [{
+        task_id: task, project_id: project, snapshot_id: snapshot, state: "uncertain", state_version: 9,
+        failure_code: "execution_uncertain", created_at: 1_700_000_000, updated_at: 1_700_000_000,
+      }] });
+      throw new Error(`Unexpected request: ${url} ${init?.method ?? "GET"}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute(`/projects/${project}/agent-tasks`);
+    expect(await screen.findByText(/Production Broker qualification/)).toBeInTheDocument();
+    expect(await screen.findByText("Uncertain — operator intervention required")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Inspect operator reconciliation" })).toHaveAttribute(
+      "href", `/api/v1/operator/production-tasks/${task}/reconciliation`,
+    );
+    await userEvent.selectOptions(await screen.findByLabelText("Immutable snapshot"), snapshot);
+    await userEvent.type(screen.getByLabelText("Goal (local draft only)"), "Fix the calculation");
+    expect(screen.getByRole("button", { name: /Create task/ })).toBeDisabled();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("production-tasks"))
+      .every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
+  });
+
+  it("rejects a production task response for another project", async () => {
+    const project = "a".repeat(32);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "a-long-test-csrf-token-value-12345" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ schema_version: 1, admission_available: false, execution_available: false, reason: "production_broker_not_qualified" });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [{
+        task_id: "b".repeat(32), project_id: "d".repeat(32), snapshot_id: "c".repeat(32),
+        state: "completed", state_version: 1,
+      }] });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    expect(await screen.findByText("Task response belongs to another project.")).toBeInTheDocument();
+    expect(screen.queryByText("completed")).not.toBeInTheDocument();
+  });
+
+  it("marks a hung task poll stale and retries", async () => {
+    const project = "a".repeat(32);
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 10_000 || timeout === 8000 ? 50 : timeout, ...args));
+    let taskRequests = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "a-long-test-csrf-token-value-12345" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ schema_version: 1, admission_available: false, execution_available: false, reason: "production_broker_not_qualified" });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) {
+        taskRequests += 1;
+        if (taskRequests === 1) return jsonResponse({ tasks: [{
+          task_id: "b".repeat(32), project_id: project, snapshot_id: "c".repeat(32),
+          state: "executing", state_version: 3, failure_code: null,
+        }] });
+        return new Promise<Response>(() => {});
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    expect(await screen.findByText("executing")).toBeInTheDocument();
+    expect(await screen.findByText(/Showing saved data; refresh failed.*timed out/)).toBeInTheDocument();
+    await waitFor(() => expect(taskRequests).toBeGreaterThanOrEqual(3));
+  });
+
   it("guards project routes and presents the login route", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
       jsonResponse({ error: { code: "unauthenticated", message: "Authentication required.", request_id: "abc" } }, 401),

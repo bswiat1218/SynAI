@@ -517,6 +517,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/logical-projects/{project_id}/production-tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Production Tasks */
+        get: operations["list_production_tasks_api_v1_logical_projects__project_id__production_tasks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/logical-projects/{project_id}/snapshots": {
         parameters: {
             query?: never;
@@ -630,6 +647,23 @@ export interface paths {
         put?: never;
         /** Request Task Reconciliation Evidence */
         post: operations["request_task_reconciliation_evidence_api_v1_operator_production_tasks__task_id__reconciliation_evidence_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/production-tasks/capability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Production Task Capability */
+        get: operations["production_task_capability_api_v1_production_tasks_capability_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1030,6 +1064,57 @@ export interface components {
             current_password: string;
             /** New Password */
             new_password: string;
+        };
+        /** ProductionTaskCapabilityResponse */
+        ProductionTaskCapabilityResponse: {
+            /**
+             * Admission Available
+             * @default false
+             * @constant
+             */
+            admission_available: false;
+            /**
+             * Execution Available
+             * @default false
+             * @constant
+             */
+            execution_available: false;
+            /**
+             * Reason
+             * @default production_broker_not_qualified
+             * @constant
+             */
+            reason: "production_broker_not_qualified";
+            /**
+             * Schema Version
+             * @default 1
+             * @constant
+             */
+            schema_version: 1;
+        };
+        /** ProductionTaskListResponse */
+        ProductionTaskListResponse: {
+            /** Tasks */
+            tasks: components["schemas"]["ProductionTaskSummaryResponse"][];
+        };
+        /** ProductionTaskSummaryResponse */
+        ProductionTaskSummaryResponse: {
+            /** Created At */
+            created_at: number;
+            /** Failure Code */
+            failure_code: string | null;
+            /** Project Id */
+            project_id: string;
+            /** Snapshot Id */
+            snapshot_id: string;
+            /** State */
+            state: string;
+            /** State Version */
+            state_version: number;
+            /** Task Id */
+            task_id: string;
+            /** Updated At */
+            updated_at: number;
         };
         /** ProjectActivityEventResponse */
         ProjectActivityEventResponse: {
@@ -2810,6 +2895,46 @@ export interface operations {
             };
         };
     };
+    list_production_tasks_api_v1_logical_projects__project_id__production_tasks_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductionTaskListResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_project_snapshots_api_v1_logical_projects__project_id__snapshots_get: {
         parameters: {
             query?: never;
@@ -3153,6 +3278,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    production_task_capability_api_v1_production_tasks_capability_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductionTaskCapabilityResponse"];
                 };
             };
         };

@@ -34,4 +34,6 @@ export type SnapshotListResponse = components["schemas"]["SnapshotListResponse"]
 export type SnapshotUploadResponse = components["schemas"]["SnapshotUploadResponse"];
 export type TaskContractResponse = components["schemas"]["TaskContractResponse"];
 export type TaskListResponse = components["schemas"]["TaskListResponse"];
+export type ProductionTaskCapabilityResponse = components["schemas"]["ProductionTaskCapabilityResponse"];
+export type ProductionTaskListResponse = components["schemas"]["ProductionTaskListResponse"];
 export type MemoryAssociationPreviewResponse = components["schemas"]["MemoryAssociationPreviewResponse"];

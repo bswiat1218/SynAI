@@ -41,6 +41,8 @@ import type {
   LogicalProjectResponse,
   ModelListResponse,
   ProjectListResponse,
+  ProductionTaskCapabilityResponse,
+  ProductionTaskListResponse,
   PairingChallengeResponse,
   SnapshotListResponse,
   SnapshotRequestResponse,
@@ -1076,20 +1078,94 @@ function draftKey(conversationId?: string, projectId?: string) {
 
 export function AgentTasksPage() {
   const projects = useResource<LogicalProjectListResponse>("/api/v1/logical-projects");
-  return <section className="page-stack"><PageHeading eyebrow="Workflow metadata" title="Agent Tasks">Persisted task contracts are visible for transparency. Creating or executing tasks is disabled until Phase 13F.</PageHeading>
-    <StatusMessage tone="neutral" title="Task execution disabled">This page does not plan, dispatch, approve, or execute agent work.</StatusMessage>
+  const capability = useResource<ProductionTaskCapabilityResponse>("/api/v1/production-tasks/capability");
+  const { projectId } = useParams();
+  const [selectedProject, setSelectedProject] = useState(projectId ?? "");
+  const [selectedSnapshot, setSelectedSnapshot] = useState("");
+  const [goal, setGoal] = useState("");
+  useEffect(() => { setSelectedProject(projectId ?? ""); setSelectedSnapshot(""); }, [projectId]);
+  const snapshots = useResource<SnapshotListResponse>(selectedProject ? `/api/v1/logical-projects/${selectedProject}/snapshots` : null);
+  return <section className="page-stack"><PageHeading eyebrow="Supervised workflow" title="Agent Tasks">Agent Tasks are separate from Chat. This workbench does not modify the original project.</PageHeading>
+    <ResourceMessage loading={capability.loading} error={capability.error} />
+    {capability.data && <StatusMessage tone="warning" title="Execution unavailable">Production Broker qualification and deployment authorization are outstanding. Task creation, planning, approval and execution are not available. Your goal below is an unsent local draft.</StatusMessage>}
     <ResourceMessage loading={projects.loading} error={projects.error} />
-    {projects.data?.projects.map((project) => <TaskProject key={project.id} project={project} />)}
-    {!projects.loading && !projects.error && !projects.data?.projects.length && <EmptyState title="No Agent Task records" detail="No logical projects are registered; execution controls are not available in Phase 13D." />}
+    <Card>
+      <CardTitle>Task draft</CardTitle>
+      <div className="task-draft">
+        <label htmlFor="task-project">Project</label>
+        <select id="task-project" value={selectedProject} onChange={(event) => { setSelectedProject(event.target.value); setSelectedSnapshot(""); }}>
+          <option value="">Select a project</option>
+          {projects.data?.projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}
+        </select>
+        <label htmlFor="task-snapshot">Immutable snapshot</label>
+        <select id="task-snapshot" value={selectedSnapshot} onChange={(event) => setSelectedSnapshot(event.target.value)} disabled={!selectedProject || snapshots.loading || !!snapshots.error}>
+          <option value="">Select an available snapshot</option>
+          {snapshots.data?.snapshots.filter((snapshot) => snapshot.state === "available").map((snapshot) => <option key={snapshot.snapshot_id} value={snapshot.snapshot_id}>{snapshot.snapshot_id.slice(0, 12)} · {dateLabel(snapshot.created_at)}</option>)}
+        </select>
+        <ResourceMessage loading={snapshots.loading} error={snapshots.error} />
+        <label htmlFor="task-goal">Goal (local draft only)</label>
+        <textarea id="task-goal" value={goal} onChange={(event) => setGoal(event.target.value)} maxLength={16384} rows={4} />
+        <p className="small-note">Model route and execution profile will be determined by the server when this workflow is available. The draft is not submitted or saved.</p>
+        <Button type="button" disabled>Create task — execution unavailable</Button>
+      </div>
+    </Card>
+    {selectedProject && <ProductionTaskProject key={selectedProject} projectId={selectedProject} />}
+    {!projects.loading && !projects.error && !projects.data?.projects.length && <EmptyState title="No logical projects" detail="Register a project and capture an explicitly consented snapshot before preparing a task." />}
   </section>;
 }
 
-function TaskProject({ project }: { project: LogicalProjectResponse }) {
-  const tasks = useResource<TaskListResponse>(`/api/v1/logical-projects/${project.id}/tasks`);
-  return <section className="subsection"><h2>{project.name}</h2><ResourceMessage loading={tasks.loading} error={tasks.error} />
-    {tasks.data?.tasks.length ? <ul className="compact-list">{tasks.data.tasks.map((task) => <li key={task.task_id}>
-      <span className="list-main"><strong>{task.task_id.slice(0, 12)}</strong><span>Snapshot {task.source_snapshot_id.slice(0, 12)} · execution unavailable</span></span><span className={`status-pill ${statusClass(task.state)}`}>{task.state}</span>
-    </li>)}</ul> : !tasks.loading && !tasks.error ? <p className="small-note">No persisted task records.</p> : null}
+function ProductionTaskProject({ projectId }: { projectId: string }) {
+  const [tasks, setTasks] = useState<ProductionTaskListResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const lastTasks = useRef<ProductionTaskListResponse | null>(null);
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    let requestTimer: number | undefined;
+    let controller: AbortController | undefined;
+    const poll = async () => {
+      controller = new AbortController();
+      const current = controller;
+      try {
+        const timeout = new Promise<never>((_, reject) => {
+          requestTimer = window.setTimeout(() => {
+            reject(new Error("Task status request timed out."));
+            current.abort();
+          }, 8000);
+        });
+        const result = await Promise.race([
+          apiRequest<ProductionTaskListResponse>(`/api/v1/logical-projects/${projectId}/production-tasks`, { signal: current.signal }),
+          timeout,
+        ]);
+        if (!active) return;
+        if (result.tasks.some((task) => task.project_id !== projectId)) throw new Error("Task response belongs to another project.");
+        if (new Set(result.tasks.map((task) => task.task_id)).size !== result.tasks.length) throw new Error("Task response contains duplicate identities.");
+        const previous = lastTasks.current;
+        if (previous && previous.tasks.some((old) => {
+          const current = result.tasks.find((task) => task.task_id === old.task_id);
+          return !current || current.state_version < old.state_version;
+        })) throw new Error("A stale task update was rejected.");
+        lastTasks.current = result;
+        setTasks(result);
+        setError(null);
+      } catch (cause) {
+        if (active) setError(cause instanceof Error ? cause.message : "Task status could not be loaded.");
+      } finally {
+        window.clearTimeout(requestTimer);
+        if (active) timer = window.setTimeout(() => void poll(), 10_000);
+      }
+    };
+    void poll();
+    return () => { active = false; controller?.abort(); window.clearTimeout(requestTimer); window.clearTimeout(timer); };
+  }, [projectId]);
+  return <section className="subsection"><h2>Production task records</h2>
+    <p className="small-note">Only tasks created by this browser session are shown. Operator reconciliation uses the same authenticated session.</p>
+    <ResourceMessage loading={!tasks && !error} error={error} stale={!!tasks} />
+    {tasks?.tasks.length ? <ul className="compact-list">{tasks.tasks.map((task) => <li key={task.task_id}>
+      <span className="list-main"><strong>{task.task_id.slice(0, 12)}</strong><span>Snapshot {task.snapshot_id.slice(0, 12)} · version {task.state_version}{task.failure_code ? ` · ${task.failure_code}` : ""}</span>
+        {task.state === "uncertain" && <a href={`/api/v1/operator/production-tasks/${task.task_id}/reconciliation`}>Inspect operator reconciliation</a>}
+      </span><span className={`status-pill ${statusClass(task.state)}`}>{task.state === "uncertain" ? "Uncertain — operator intervention required" : task.state}</span>
+    </li>)}</ul> : tasks && !error ? <p className="small-note">No production task records for this session.</p> : null}
   </section>;
 }
 
@@ -1262,7 +1338,7 @@ function ErrorPage({ title, message }: { title: string; message: string }) {
 function statusClass(state: string) {
   if (["complete", "completed", "authorized", "available", "idle"].includes(state)) return "status-good";
   if (["error", "failed", "revoked", "cancelled"].includes(state)) return "status-bad";
-  if (["pending", "running", "queued", "claimed", "interrupted", "not_enabled"].includes(state)) return "status-warn";
+  if (["pending", "running", "queued", "claimed", "interrupted", "not_enabled", "uncertain"].includes(state)) return "status-warn";
   return "status-neutral";
 }
 

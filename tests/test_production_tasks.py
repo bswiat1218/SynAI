@@ -429,6 +429,94 @@ class AuthorizationTests(ProductionTaskHarness):
         self.assertEqual((report["state"], report["failure_code"]), ("failed", "task_target_changed"))
         self.assertEqual(self.broker.requests, [])
 
+    def test_changed_image_profile_invalidates_plan_approval(self):
+        pending_task, pending = self.prepared("pending-profile-key")
+        self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
+        with self.assertRaises(DistributedError) as changed:
+            self.tasks.decide_approval(
+                pending_task, pending["approval_id"], principal_token_hash=self.web_principal, approve=True,
+                expected_plan_digest=pending["plan_digest"], decision_key="profile-decision-key",
+            )
+        self.assertEqual(changed.exception.code, "approval_authority_changed")
+        self.tasks.targets[TARGET_ID] = self.target
+        task_id, _ = self.approved()
+        self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
+        with self.assertRaises(DistributedError) as live:
+            self.tasks.live_check(task_id)
+        self.assertEqual(live.exception.code, "approval_authority_changed")
+        report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual((report["state"], report["failure_code"]), ("failed", "approval_authority_changed"))
+        self.assertEqual(self.broker.requests, [])
+
+    def test_admission_uses_approved_image_profile_even_if_target_changes_during_admission(self):
+        task_id, _ = self.approved()
+        owner = self.tasks.acquire_owner(task_id, "05" * 16)
+        live_authority = self.tasks._live_authority
+
+        def change_target(*args, **kwargs):
+            approval = live_authority(*args, **kwargs)
+            self.tasks.targets[TARGET_ID] = ExecutionTarget(TARGET_ID, IMAGE, "different-profile", "small")
+            return approval
+
+        with mock.patch.object(self.tasks, "_live_authority", side_effect=change_target):
+            self.tasks.admit(owner)
+        self.tasks.targets[TARGET_ID] = self.target
+        with self.database.connect() as connection:
+            profile = connection.execute(
+                "SELECT image_profile_id FROM broker_task_authorizations WHERE task_id = ?", (task_id,),
+            ).fetchone()["image_profile_id"]
+        self.assertEqual(profile, self.target.image_profile_id)
+        self.tasks.live_check(task_id)
+        self.sql("UPDATE broker_task_authorizations SET image_profile_id = ? WHERE task_id = ?", ("different-profile", task_id))
+        with self.assertRaises(DistributedError) as changed:
+            self.tasks.live_check(task_id)
+        self.assertEqual(changed.exception.code, "approval_authority_changed")
+
+    def test_older_approval_without_image_profile_fails_closed(self):
+        task_id, approval = self.prepared()
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT authority_json FROM production_task_approvals WHERE approval_id = ?", (approval["approval_id"],),
+            ).fetchone()
+        document = json.loads(row["authority_json"])
+        del document["image_profile_id"]
+        old_json = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        self.sql(
+            "UPDATE production_task_approvals SET authority_json = ?, authority_digest = ? WHERE approval_id = ?",
+            (old_json, hashlib.sha256(old_json.encode()).hexdigest(), approval["approval_id"]),
+        )
+        with self.assertRaises(DistributedError) as changed:
+            self.tasks.decide_approval(
+                task_id, approval["approval_id"], principal_token_hash=self.web_principal, approve=True,
+                expected_plan_digest=approval["plan_digest"], decision_key="old-approval-key",
+            )
+        self.assertEqual(changed.exception.code, "approval_authority_changed")
+
+    def test_admitted_task_with_old_or_tampered_authority_cannot_issue_claims(self):
+        task_id, approval = self.approved()
+        owner = self.tasks.acquire_owner(task_id, "05" * 16)
+        self.tasks.admit(owner)
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT authority_json FROM production_task_approvals WHERE approval_id = ?", (approval["approval_id"],),
+            ).fetchone()
+        document = json.loads(row["authority_json"])
+        del document["image_profile_id"]
+        old_json = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        self.sql("UPDATE production_task_approvals SET authority_json = ? WHERE approval_id = ?", (old_json, approval["approval_id"]))
+        with self.assertRaises(DistributedError) as tampered:
+            self.tasks.live_check(task_id)
+        self.assertEqual(tampered.exception.code, "approval_authority_changed")
+        self.sql(
+            "UPDATE production_task_approvals SET authority_digest = ? WHERE approval_id = ?",
+            (hashlib.sha256(old_json.encode()).hexdigest(), approval["approval_id"]),
+        )
+        with self.assertRaises(BrokerRefused) as refused:
+            self.run_async(self.adapter.execute(owner, "prepare", {}))
+        self.assertEqual(refused.exception.code, "approval_authority_changed")
+        self.assertEqual(self.broker.requests, [])
+        self.assertEqual(self.slot_holder(), task_id)
+
     def test_competing_owner_and_stale_owner_are_refused(self):
         task_id, _ = self.approved()
         owner = self.tasks.acquire_owner(task_id, "07" * 16)

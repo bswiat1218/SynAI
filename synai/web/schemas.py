@@ -322,6 +322,28 @@ class TaskListResponse(StrictSchema):
     execution_available: bool = False
 
 
+class ProductionTaskCapabilityResponse(StrictSchema):
+    schema_version: Literal[1] = 1
+    admission_available: Literal[False] = False
+    execution_available: Literal[False] = False
+    reason: Literal["production_broker_not_qualified"] = "production_broker_not_qualified"
+
+
+class ProductionTaskSummaryResponse(StrictSchema):
+    task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    project_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    snapshot_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    state: str
+    state_version: StrictInt = Field(ge=1)
+    failure_code: str | None
+    created_at: StrictInt
+    updated_at: StrictInt
+
+
+class ProductionTaskListResponse(StrictSchema):
+    tasks: list[ProductionTaskSummaryResponse] = Field(max_length=256)
+
+
 class ExecutionTargetResponse(StrictSchema):
     id: str = Field(min_length=32, max_length=32, pattern=r"^[a-f0-9]{32}$")
     schema_version: int = 1

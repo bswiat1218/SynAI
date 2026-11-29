@@ -604,7 +604,7 @@ class ProductionTaskAuthority:
                 (row["task_id"], timestamp),
             )
             scope = json.loads(approval["scope_json"])
-            target = self.targets[row["target_id"]]
+            approved_image_profile = json.loads(approval["authority_json"])["image_profile_id"]
             allocation_id = secrets.token_hex(16)
             # The approval bounds the decision-to-admission window; execution authority is fixed here.
             execution_expires_at = timestamp + self.execution_ttl_seconds
@@ -625,7 +625,7 @@ class ProductionTaskAuthority:
                     allocation_id, row["target_id"], row["plan_id"],
                     row["plan_digest"], row["policy_fingerprint"][:32], row["policy_version"],
                     approval["authority_digest"], approval["approval_id"], approval_digest,
-                    row["image_digest"], target.image_profile_id, row["resource_profile"],
+                    row["image_digest"], approved_image_profile, row["resource_profile"],
                     canonical_json(sorted(scope["kinds"])).decode("utf-8"),
                     PRODUCTION_AUTHORIZATION_KIND, timestamp, execution_expires_at,
                 ),
@@ -1339,8 +1339,10 @@ class ProductionTaskAuthority:
         if not hmac.compare_digest(routed, row["route_digest"] or ""):
             raise DistributedError("task_route_changed", "Persisted route does not match its digest.", 409)
 
-    @staticmethod
-    def _authority_document(row: sqlite3.Row, scope_digest: str) -> dict[str, Any]:
+    def _authority_document(self, row: sqlite3.Row, scope_digest: str) -> dict[str, Any]:
+        target = self.targets.get(row["target_id"])
+        if target is None:
+            raise DistributedError("task_target_changed", "Execution target changed after task authorization.", 409)
         return {
             "schema_version": 1,
             "task_id": row["task_id"], "project_id": row["project_id"],
@@ -1354,6 +1356,7 @@ class ProductionTaskAuthority:
             "plan_digest": hashlib.sha256((row["plan_json"] or "").encode("utf-8")).hexdigest(),
             "route_digest": row["route_digest"], "selected_model": row["selected_model"],
             "target_id": row["target_id"], "image_digest": row["image_digest"],
+            "image_profile_id": target.image_profile_id,
             "resource_profile": row["resource_profile"], "scope_digest": scope_digest,
         }
 
@@ -1376,7 +1379,7 @@ class ProductionTaskAuthority:
                 raise DistributedError("approval_expired", "Plan approval expired.", 403)
         else:
             authorization = connection.execute(
-                "SELECT expires_at, revoked_at FROM broker_task_authorizations WHERE task_id = ? "
+                "SELECT expires_at, revoked_at, image_profile_id FROM broker_task_authorizations WHERE task_id = ? "
                 "AND authorization_kind = ? AND approval_id = ?",
                 (row["task_id"], PRODUCTION_AUTHORIZATION_KIND, approval["approval_id"]),
             ).fetchone()
@@ -1389,6 +1392,12 @@ class ProductionTaskAuthority:
         authority = self._authority_document(row, approval["scope_digest"])
         if not hmac.compare_digest(digest_json(authority), approval["authority_digest"]):
             raise DistributedError("approval_authority_changed", "Covered task authority changed after approval.", 403)
+        if not hmac.compare_digest(
+            hashlib.sha256(approval["authority_json"].encode("utf-8")).hexdigest(), approval["authority_digest"],
+        ):
+            raise DistributedError("approval_authority_changed", "Stored task authority does not match approval.", 403)
+        if not pre_admission and authorization["image_profile_id"] != authority["image_profile_id"]:
+            raise DistributedError("approval_authority_changed", "Admitted image profile differs from approval.", 403)
         if not hmac.compare_digest(
             hashlib.sha256(approval["scope_json"].encode("utf-8")).hexdigest(), approval["scope_digest"],
         ):

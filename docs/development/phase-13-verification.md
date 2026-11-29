@@ -6,6 +6,32 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Phase 13F-E read-only increment — 2026-11-29
+
+**PARTIALLY COMPLETE — offline control plane unfinished; production NO-GO.**
+See [design and API notes](../phase-13f-e-agent-tasks.md). This increment
+adds authenticated capability and session-scoped production-task summaries,
+an unsent workbench draft, and no execution route or Broker transport. It also
+fixes a reproduced approval defect: changing the image profile previously
+allowed a task to complete against the Broker double without new approval.
+
+Python 3.12.3: `tests.test_production_tasks`, `tests.test_web_production_tasks`,
+`tests.test_broker_transport`, `tests.test_task_reconciliation` and
+`tests.test_web_openapi`: 101 passed after the authority fix. Before that fix,
+the affected production and web regression batch ran 271 tests successfully.
+`tests.test_index_worker` passed 27 tests.
+Frontend `npm run typecheck`, `npm test -- --reporter=dot` (13 tests) and
+`npm run build` passed. These are offline test-double results, not host
+qualification. Full discovery during development ran 1,122 tests with 36
+failures, 288 errors and 4 skips; the failing modules include Broker fixtures
+whose `/tmp` ancestry is rejected as untrusted. No checks were weakened or
+scratch directory relocated. This run predates the final authority tests.
+The read-only `SynAI Security Reviewer` found a hung polling request could
+hide uncertainty (fixed with timeout/retry), and identified session-expiry
+discovery and creation-time profile pin/presentation as unresolved. A
+re-check found no new demonstrated issue in the profile admission race fix.
+This was static review, not real-host or independently verified model evidence.
+
 ## Phase 13F-D exact-allocation cleanup and operator reconciliation — 2026-11-29
 
 | Status item | State |

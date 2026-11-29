@@ -87,6 +87,9 @@ from synai.web.schemas import (
     SnapshotUploadStatusResponse,
     TaskContractResponse,
     TaskListResponse,
+    ProductionTaskCapabilityResponse,
+    ProductionTaskListResponse,
+    ProductionTaskSummaryResponse,
     ReconciliationDecisionRequest,
     ReconciliationEvidenceRequest,
     WorkspaceBindingCreateRequest,
@@ -95,6 +98,7 @@ from synai.web.schemas import (
     SnapshotRequestResponse,
 )
 from synai.web.snapshots import SnapshotStore
+from synai.web.task_authority import principal_digest
 
 if TYPE_CHECKING:
     from synai.web.task_reconciliation import TaskReconciliationService
@@ -1449,6 +1453,40 @@ def create_app(
             for row in rows
         ]
         return TaskListResponse(tasks=tasks, execution_available=False)
+
+    @router.get(
+        "/api/v1/production-tasks/capability",
+        response_model=ProductionTaskCapabilityResponse,
+    )
+    async def production_task_capability(
+        response: Response,
+        _: AuthenticatedSession = Depends(current_session),
+    ) -> ProductionTaskCapabilityResponse:
+        response.headers["Cache-Control"] = "no-store"
+        return ProductionTaskCapabilityResponse()
+
+    @router.get(
+        "/api/v1/logical-projects/{project_id}/production-tasks",
+        response_model=ProductionTaskListResponse,
+        responses={404: {"model": ErrorResponse}},
+    )
+    async def list_production_tasks(
+        project_id: str,
+        response: Response,
+        session: AuthenticatedSession = Depends(current_session),
+        current: WebServices = Depends(services_from),
+    ) -> ProductionTaskListResponse:
+        assert current.distributed is not None
+        current.distributed.get_project(project_id)
+        with current.database.connect() as connection:
+            rows = connection.execute(
+                "SELECT task_id, project_id, snapshot_id, state, state_version, failure_code, "
+                "created_at, updated_at FROM production_tasks "
+                "WHERE project_id = ? AND principal_digest = ? ORDER BY created_at DESC, task_id LIMIT 256",
+                (project_id, principal_digest(session.token_hash)),
+            ).fetchall()
+        response.headers["Cache-Control"] = "no-store"
+        return ProductionTaskListResponse(tasks=[ProductionTaskSummaryResponse(**dict(row)) for row in rows])
 
     @router.get(
         "/api/v1/execution-targets",

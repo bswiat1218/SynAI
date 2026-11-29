@@ -1,5 +1,47 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Phase 13F-E Agent Task API and workbench — 2026-11-29
+
+- **Scope.** The user's Phase 13F-E request is authoritative alongside
+  [13F-B](../phase-13f-b-production-task-authority.md),
+  [13F-C](../phase-13f-c-broker-transport.md),
+  [13F-D](../phase-13f-d-reconciliation.md), and the
+  [single-host plan](single-host-phase-13.md). Offline work only; local commit,
+  no push, no host changes or Podman, and no readiness bypass.
+- **Starting state.** Clean `main` at
+  `5e43800e6de5a3d64913f62e2a46335c08f189a9`.
+- **Changes.** Read-only capability and session-scoped production summary
+  APIs, bounded polling and unsent project/snapshot/goal draft; no mutation or
+  execution endpoint. Fixed a reproduced image-profile approval-binding
+  defect, including the admission race. Contract and details:
+  [13F-E](../phase-13f-e-agent-tasks.md). Existing older approvals fail closed.
+- **Evidence.** Python 3.12.3:
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_production_tasks
+  tests.test_web_production_tasks tests.test_broker_transport
+  tests.test_task_reconciliation tests.test_web_openapi`: 101 passed.
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_index_worker`: 27
+  passed. An earlier affected Core/web batch passed 271 tests. `cd web && npm run
+  typecheck && npm test -- --reporter=dot && npm run build`: passed, 13
+  frontend tests. `.venv-3.12-ubuntu/bin/python -m unittest discover -s
+  tests` during development: 1,122 run, 36 failures, 288 errors, 4 skips;
+  failed Broker/quota modules include fixtures rejecting `/tmp` ancestry as
+  untrusted. No checks were weakened, and scratch was not relocated.
+  Deterministic-native CI was not run locally.
+- **Review.** Static `SynAI Security Reviewer` found hung polling (fixed and
+  tested), session-expiry task discovery, and missing creation-time profile
+  pin/presentation. The latter two remain open. The follow-up found no new
+  demonstrated issue in the profile admission race fix. Independent-model
+  execution and real-runtime review were not verified.
+- **Queue.** Offline API creation, preparation, approval, execution,
+  cancellation, events and bounded detail/results remain unimplemented;
+  full workbench supervision, recovery, operator discovery, integration
+  tests and full security review remain open. Runtime qualification and
+  exact host approval remain external. Production Broker and Agent Tasks:
+  **NO-GO**.
+- **Next action.** Design the authenticated mutation and execution
+  coordination against existing owner leases, state, approvals and recovery,
+  with fail-closed production wiring and explicit test-only dependencies.
+
 ## Phase 13F-D exact-allocation reconciliation — 2026-11-29
 
 - **Authority and scope.** This run follows the user's Phase 13F-D request.

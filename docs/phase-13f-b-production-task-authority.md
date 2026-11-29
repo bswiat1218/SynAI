@@ -65,6 +65,12 @@ approval: `approval_authority_changed`, `approval_superseded`,
 
 `record_plan` supersedes any pending or approved approval.
 
+**13F-E correction:** the authority digest now also includes the configured
+image profile. An image-profile change invalidates approval; older records
+lacking this field fail closed. Pending and approved work needs a new plan
+approval; already admitted work needs conservative recovery.
+See [13F-E](phase-13f-e-agent-tasks.md).
+
 **Lifetimes:**
 - Approval expiry bounds the decision-to-admission window.
 - At admission, the Broker authorization and lease are fixed to
