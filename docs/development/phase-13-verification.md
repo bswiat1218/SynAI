@@ -6,6 +6,107 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Phase 13F-C production Core-to-Broker mTLS transport — 2026-11-29
+
+| Status item | State |
+| --- | --- |
+| Offline protocol integration | **Implemented and deterministically tested** (real loopback mTLS, real Core control app, real Broker FastAPI app, deterministic execution double). |
+| Repository CI | **Not yet run** on this commit. It is committed locally and not pushed. |
+| Real-host handshake / `BrokerService` | **Not performed.** |
+| Host isolation | **Not accepted.** |
+| Production Agent Tasks | **Not enabled.** Nothing constructs the transport outside tests. Production Broker remains **NO-GO**. |
+
+Design and contract: [Phase 13F-C](../phase-13f-c-broker-transport.md).
+The starting commit was `f4b103f` (CI run 46209359062, user-reported green).
+
+### What was implemented
+
+- **`MutualTLSBrokerTransport`** (`synai/web/broker_transport.py`).
+  - Connects to one fixed loopback endpoint over TLS 1.3, trusting only the configured CA, with strict X509 and optional leaf CRL. It checks IP or DNS identity and presents the Core client certificate.
+  - No proxies, redirects or retries.
+  - Requests are bounded to 2 MiB; replies are streamed and bounded to 2 MiB with strict JSON.
+  - Timeouts: connect, read, write, pre-dispatch and overall operation.
+  - Operations are serialized; `aclose()` shuts down deterministically.
+  - A mutually authenticated `GET /health` probe runs under the pre-dispatch budget, separating "never sent" from "may have been sent".
+- **Adapter.** `BrokerTransportInterrupted` is classified as `uncertain`. The pre-dispatch budget must be below the operation timeout. A local claim-fail applies only to `issued` claims.
+- **Production authority wiring.** `SYNAI_CORE_BROKER_EXECUTION_TARGETS` leads to a `ProductionTaskAuthority` in the Core Broker control app. It is mutually exclusive with the synthetic test token, and without it production claims fail closed.
+- **Shared credential standard.** `synai/web/credentials.py` (no-follow, `fstat`, owner and parent-directory checks).
+- **Defect fixed: `synai/broker/core_client.py`.** Under httpx 0.29 `cert=` was ignored when `verify` was a path, so the Broker never presented its client certificate to Core. Every Broker→Core claim validation failed closed. Found by the new real-HTTP lifecycle tests.
+
+### Executed verification (this run, Python 3.12.3, `.venv-3.12-ubuntu`)
+
+| Command | Result |
+| --- | --- |
+| `python -B -m unittest tests.test_broker_transport` | 22 tests OK. Repeated 5 more times across the fix iterations, all OK. |
+| `python -B -m unittest tests.test_broker_transport tests.test_production_tasks tests.test_broker_mtls` | 66 OK |
+| `python -B -m unittest tests.test_production_tasks tests.test_broker_mtls tests.test_web_distributed tests.test_web_snapshot_journal tests.test_broker_authority tests.test_index_worker tests.test_broker_transport` | 236 OK |
+| `python -B -m unittest discover -s tests` (final code) | 1,063 run (22 transport tests and 1 adapter regression are new), 4 skipped; 36 failures and 261 errors. Failures occur only in the 13 known sandbox-blocked Broker/quota modules ("Filesystem ancestor is untrusted", Rust fixture readiness). `tests.test_broker` and `tests.test_broker_authority_lifetimes` produce identical failures at the unmodified HEAD. |
+| F1 regression with the fix reverted (monkeypatched) | Fails, as expected |
+
+Scenarios covered in `tests/test_broker_transport.py`:
+
+- **mTLS handshake:** a valid handshake, with a full SUPERVISED lifecycle over mTLS in both directions.
+- **Identity failures, all refused before any POST** (0 POSTs observed):
+  - client side: missing, untrusted or expired client certificate;
+  - server side: wrong trust anchor, wrong server name or IP, expired or CRL-revoked server certificate, a server certificate lacking `serverAuth`, an untrusted server.
+- **Authority:** missing production authority (fails closed); invalid signature; cross-task and cross-project claims; tampered arguments; Core-side expired and revoked authority.
+- **Replay and duplicate delivery:** refused by the Broker replay set, and by Core with `stale_fence`.
+- **Malformed and oversized input:** malformed or oversized requests, at the client and at the Broker; truncated, oversized, duplicate-key, HTML or redirect replies.
+- **Timeouts:** timeout before transmission (unavailable) and after possible dispatch (uncertain).
+- **Connection loss and restart:** Broker connection loss; Broker restart before and after Core admission.
+- **Result integrity:** result digest or provenance mismatch.
+- **Cancellation:** between operations (cleanup runs) and in flight (uncertain).
+- **Shutdown:** transport shutdown with a request in flight (uncertain).
+- **Credentials:** permissions, parent directory, CRL smuggling and foreign CRL.
+- **Boundary:** no route, Chat, CLI or app factory constructs the transport.
+
+Every uncertain case asserts:
+
+- durable `uncertain`;
+- the slot is retained;
+- no `issued` claim remains;
+- re-execution is refused;
+- `reconcile_uncertain` does not reconcile;
+- exactly one dispatch (no retry).
+
+### Evidence class
+
+Protocol-integration evidence only. Real TLS sockets and test PKI are generated
+at runtime, with no keys in the repository. Execution is the deterministic
+`tests/broker_double.py`. This is **not** `BrokerService`, container,
+isolation, storage, cleanup or real-host handshake evidence. No Podman process
+was started and no host state was changed.
+
+### Security review
+
+`SynAI Security Reviewer` subagent: a static read-only review followed by a
+re-check of the fixes. It is a single model reading, not independent acceptance evidence. It found no critical or
+high issues.
+
+| ID | Severity | Finding | Disposition |
+| --- | --- | --- | --- |
+| F1 | Low | `_rejected`/`_fail_claim` used a read-then-write race. A delayed Broker running mark could be overwritten as `failed` and reported as refused. | **Fixed.** `record_operation_state(expected_states=("issued",))` for local fails, and the pre-send path re-checks the state. Regression added. |
+| F2 | Low | Credential checks did not cover owner, parent directory or check/load TOCTOU. | **Fixed.** Owner and parent checks; no-follow descriptor; CA loaded from the checked bytes. |
+| F3 | Low | Certificates in the CRL file became trusted CAs. | **Fixed.** CRL-only content, signed by the configured CA, loaded from a private copy. |
+| F4 | Low | The control-app credential check did not reject group- or world-writable files. | **Fixed.** Uses the shared standard. |
+| F5 | Info | The probe does not cover a rejection on a fresh post-probe connection. That case is classified uncertain, which is safe. | **Documented.** |
+| R1 | Low (re-check) | The private CRL copy under `TMPDIR` was reopened by path, so a hostile `TMPDIR` could substitute it. | **Fixed.** A trust-store count invariant is checked before and after the CRL load. Regression added. |
+| R2 | Low (re-check) | Only the immediate parent was checked, and it was checked separately from the open. | **Fixed (partially).** The file is opened relative to a checked parent descriptor, and every ancestor is mode-checked (non-sticky group/world-writable is refused). Regression added. Ancestor ownership and by-path reopens of the client chain and control-app CA remain documented host-qualification limits. |
+| R3 | Info (re-check) | The CRL is loaded once and never reloaded. | **Documented.** |
+
+Remaining test gaps noted by the review: no real `BrokerService`; OpenSSL
+behaviour for certificates without an EKU; CRL expiry and reload; IPv6
+loopback exercised only as configuration.
+
+### Remaining blockers (Production Broker NO-GO)
+
+1. Exact-allocation cleanup and reconciliation (R2, prerequisite 4).
+2. Host isolation qualification (prerequisites 1–2).
+3. Real-host mTLS handshake with operator-provisioned credentials, against a real `BrokerService`.
+4. Broker-side revocation checking of Core client certificates (uvicorn has no CRL support).
+5. Task API/UI connection (prerequisite 5).
+6. Live disposable end-to-end acceptance (prerequisite 6).
+
 ## Phase 13F-B production task authority — 2026-11-28
 
 | Status item | State |

@@ -623,6 +623,29 @@ class ExecutionTests(ProductionTaskHarness):
             self.assertIsNone(self.slot_holder())
             self.assertEqual(self.claim_states(task_id), ["failed"])
 
+    def test_rejection_racing_a_running_mark_is_uncertain_not_refused(self):
+        # The Broker replies with an error while Core still shows ``issued``; its delayed
+        # running mark commits between the adapter's state read and its fail transition.
+        self.broker.faults = {"prepare": "refuse_admission"}
+        task_id, _ = self.approved()
+        original = self.adapter._claim_state
+        raced = []
+
+        def racing_state(issued):
+            state = original(issued)
+            if state == "issued" and not raced:
+                raced.append(True)
+                self.authority.mark_operation_running(issued.claim, issued.signature)
+            return state
+
+        with mock.patch.object(self.adapter, "_claim_state", side_effect=racing_state):
+            report = self.run_async(self.runner.execute(task_id))
+        self.assertEqual(raced, [True])
+        self.assertEqual(report["state"], "uncertain", report)
+        self.assertEqual(self.slot_holder(), task_id)
+        self.assertIn("uncertain", self.claim_states(task_id))
+        self.assertNotIn("failed", self.claim_states(task_id)[:1])
+
     def test_malformed_oversized_mismatched_and_tampered_results_are_uncertain(self):
         for index, fault in enumerate(("malformed", "oversized", "wrong_identity", "tamper_result")):
             self.setUp()

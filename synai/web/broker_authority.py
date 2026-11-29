@@ -561,9 +561,12 @@ class CoreBrokerAuthority:
         *,
         outcome: dict[str, Any] | None = None,
         now: int | None = None,
+        expected_states: tuple[str, ...] = ("issued", "running"),
     ) -> None:
         if state not in {"failed", "uncertain"}:
             raise DistributedError("broker_operation_state_invalid", "Operation state is invalid.", 422)
+        if not expected_states or not set(expected_states) <= {"issued", "running"}:
+            raise DistributedError("broker_operation_state_invalid", "Operation source state is invalid.", 422)
         timestamp = int(time.time()) if now is None else now
         from synai.broker.protocol import verify_claim
         verify_claim(claim, signature, self.public_key, claim.issued_at)
@@ -576,10 +579,10 @@ class CoreBrokerAuthority:
                 cursor = connection.execute(
                     "UPDATE broker_claims SET state = ? WHERE claim_id = ? AND operation_id = ? "
                     "AND task_id = ? AND claim_digest = ? AND signature = ? "
-                    "AND state IN ('issued', 'running')",
+                    f"AND state IN ({', '.join('?' for _ in expected_states)})",
                     (
                         state, claim.claim_id, claim.operation_id, claim.task_id,
-                        claim_digest, signature,
+                        claim_digest, signature, *expected_states,
                     ),
                 )
                 if cursor.rowcount != 1:

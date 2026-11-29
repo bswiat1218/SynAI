@@ -12,6 +12,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import inspect
 from collections.abc import Callable
 from typing import Any
 
@@ -20,6 +21,12 @@ from synai.broker.protocol import BrokerError, TaskClaim, canonical_json, verify
 from synai.web.broker_adapter import BrokerTransportRejected, BrokerTransportUnavailable
 from synai.web.broker_authority import CoreBrokerAuthority
 from synai.web.distributed import DistributedError
+
+async def _call(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Invoke an in-process authority or an awaitable HTTP authority shim."""
+    value = function(*args, **kwargs)
+    return await value if inspect.isawaitable(value) else value
+
 
 Verifier = Callable[[dict[str, bytes], list[str]], tuple[int, str, str]]
 
@@ -57,11 +64,13 @@ class FakeBroker:
             if claim.claim_id in self.seen_claims:
                 raise BrokerError("claim_replayed", "replay", 409)
             self.seen_claims.add(claim.claim_id)
-            if self.authority.validate_live_claim(claim, signature) is not True:
+            if await _call(self.authority.validate_live_claim, claim, signature) is not True:
                 raise BrokerError("stale_fence", "stale", 409)
             if fault == "refuse_admission":
                 raise BrokerError("execution_unavailable", "readiness", 503)
-            self.authority.mark_operation_running(claim, signature)
+            await _call(self.authority.mark_operation_running, claim, signature)
+            if fault == "hang_after_start":
+                await asyncio.sleep(3600)
         except (BrokerError, DistributedError) as exc:
             raise BrokerTransportRejected(exc.code, exc.status_code) from exc
         effects = {"started": False}
@@ -75,13 +84,14 @@ class FakeBroker:
                 raise ConnectionResetError("broker connection lost")
             if self.hook is not None:
                 self.hook(kind)
-            result = self._execute(claim, signature, request, kind, arguments, mark)
+            result = await self._execute(claim, signature, request, kind, arguments, mark)
             result = self.result_override.get(kind, result)
             if fault == "error_after_effect":
                 mark()
                 raise BrokerError("runtime_operation_failed", "after effect", 502)
         except BrokerError as exc:
-            self.authority.record_operation_state(
+            await _call(
+                self.authority.record_operation_state,
                 claim, signature, "uncertain" if effects["started"] else "failed", outcome={"code": exc.code},
             )
             raise BrokerTransportRejected(exc.code, exc.status_code) from exc
@@ -92,9 +102,11 @@ class FakeBroker:
             "lease_generation": claim.lease_generation, "status": "completed", "result": result,
         }
         try:
-            self.authority.validate_and_record_result(claim, signature, envelope)
-        except DistributedError as exc:
-            self.authority.record_operation_state(claim, signature, "uncertain", outcome={"code": exc.code})
+            await _call(self.authority.validate_and_record_result, claim, signature, envelope)
+        except (BrokerError, DistributedError) as exc:
+            await _call(
+                self.authority.record_operation_state, claim, signature, "uncertain", outcome={"code": exc.code},
+            )
             raise BrokerTransportRejected(exc.code, exc.status_code) from exc
         self.log.append((claim.task_id, kind))
         if fault == "drop_reply":
@@ -113,7 +125,7 @@ class FakeBroker:
             reply = {"status": "completed"}
         return reply
 
-    def _execute(
+    async def _execute(
         self, claim: TaskClaim, signature: str, request: dict[str, Any], kind: str,
         arguments: dict[str, Any], mark: Callable[[], None],
     ) -> dict[str, Any]:
@@ -122,7 +134,9 @@ class FakeBroker:
             if task is not None:
                 raise BrokerError("task_state_invalid", "already prepared", 409)
             mark()
-            manifest, files = self.authority.fetch_exact_snapshot(claim, signature, request["snapshot_grant"])
+            manifest, files = await _call(
+                self.authority.fetch_exact_snapshot, claim, signature, request["snapshot_grant"],
+            )
             self.tasks[claim.task_id] = {
                 "state": "ready", "original": dict(files), "files": dict(files), "container": False,
                 "allocation_id": claim.allocation_id,

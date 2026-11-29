@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import ssl
 from typing import Any
 
 import httpx
@@ -19,9 +20,16 @@ class CoreBrokerClient:
 
     def __init__(self, config: BrokerConfig) -> None:
         self.base_url = f"https://127.0.0.1:{config.core_port}"
+        # httpx ignores ``cert=`` when ``verify`` is a path string, so the trust anchor and the
+        # Broker client identity must be loaded into one explicit context.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.check_hostname = True
+        context.load_verify_locations(cafile=str(config.core_ca_file))
+        context.load_cert_chain(str(config.broker_cert_file), str(config.broker_key_file))
         self.client = httpx.AsyncClient(
-            verify=str(config.core_ca_file),
-            cert=(str(config.broker_cert_file), str(config.broker_key_file)),
+            verify=context,
             timeout=httpx.Timeout(10, connect=3),
             follow_redirects=False,
             trust_env=False,

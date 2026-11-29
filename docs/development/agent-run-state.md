@@ -1,5 +1,45 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Phase 13F-C mTLS transport — 2026-11-29T02:10Z
+
+- **Authority and scope.** This run follows the user's Phase 13F-C request. It
+  covers offline repository development and deterministic integration tests
+  only. Commit locally; no push. No host, container, readiness or UI changes.
+- **Starting point.** Started from a clean `main` at `f4b103f`. CI run
+  46209359062 is user-reported green.
+- **Implemented.**
+  - `synai/web/broker_transport.py` (`MutualTLSBrokerTransport`,
+    `BrokerTransportConfig`).
+  - `synai/web/credentials.py`.
+  - Adapter `BrokerTransportInterrupted` and issued-only local fails.
+  - `record_operation_state(expected_states=...)`.
+  - Production authority wiring in `synai/web/broker_control.py`
+    (`SYNAI_CORE_BROKER_EXECUTION_TARGETS`).
+  - Fixed a real defect: `synai/broker/core_client.py` never presented the
+    Broker client certificate under httpx 0.29.
+  - Tests: `tests/test_broker_transport.py` (22) and one F1 regression in
+    `tests/test_production_tasks.py`.
+  - Design: [Phase 13F-C](../phase-13f-c-broker-transport.md).
+- **Tests this run** (Python 3.12.3). Transport: 22 OK, repeated 4 times.
+  Affected modules: 236 OK. Full discovery: 1,063 run, with failures only in
+  the 13 known sandbox-blocked modules (same as HEAD). Details:
+  [verification](phase-13-verification.md#phase-13f-c-production-core-to-broker-mtls-transport--2026-11-29).
+- **Review.** `SynAI Security Reviewer` (static, single model) found F1–F4
+  (low) and F5 (informational). F1–F4 are fixed and regression-tested; F5 is
+  documented. The re-check raised R1 and R2 (low, fixed with regressions) and
+  R3 (informational, documented). No critical or high findings. Ancestor
+  ownership remains a host-qualification item.
+- **Status.**
+  - Offline protocol integration: **implemented and tested**.
+  - CI: **pending**; not pushed.
+  - Production Broker and Agent Tasks: **NO-GO**.
+- **Next action:**
+  1. After an operator-authorized push, confirm CI.
+  2. Then exact-allocation cleanup and reconciliation (R2, prerequisite 4),
+     offline.
+  3. Host isolation qualification and the real-host mTLS handshake need
+     explicit operator approval.
+
 ## Phase 13F-B closeout — 2026-11-28T20:10-05:00
 
 - **Authority and scope.** This run follows the user's closeout request. It covers documentation, plus a narrowly justified fix for a defect the review demonstrated. Commit locally only; no push and no host changes.

@@ -2,11 +2,17 @@
 
 **Status: offline foundation implemented and repository CI-verified
 (`8092e01`, run 46208511690), tested against a deterministic Broker double.
-Real Broker transport is not implemented, host isolation is not accepted, and
-production Agent Tasks are not enabled. Production Broker is NO-GO.**
+Host isolation is not accepted, and production Agent Tasks are not enabled.
+Production Broker is NO-GO.**
 
-The only production transport is `DisabledBrokerTransport`, which refuses every
-request before anything is sent. No route, Chat path, UI control or app factory
+**Update (Phase 13F-C):** the offline mTLS transport
+(`MutualTLSBrokerTransport`) and the production-authority wiring of the Core
+Broker control app now exist; they are not wired to any route or UI. See
+[Phase 13F-C](phase-13f-c-broker-transport.md).
+
+Until host qualification authorizes dispatch, `DisabledBrokerTransport` refuses
+every request before anything is sent; the 13F-C transport is exercised only in
+offline tests. No route, Chat path, UI control or app factory
 constructs the runner, the adapter or the production authority. Broker readiness,
 Podman, host configuration and the client patch path are unchanged. The
 integration-test token gate (`CoreBrokerAuthority.authorize_integration_task`)
@@ -195,7 +201,7 @@ cleanup evidence.** Results, review findings and the closeout re-check are in
 | --- | --- |
 | Offline implementation | Completed. |
 | Repository CI | Verified. |
-| Real Broker transport | Not implemented. |
+| Real Broker transport | Offline implemented and tested (13F-C); no real-host handshake evidence. |
 | Host isolation | Not accepted. |
 | Production Agent Tasks | Not enabled. |
 
@@ -206,7 +212,7 @@ authorization and evidence, in order.
 | --- | --- | --- | --- |
 | 1 | Read-only host inventory: kernel, identity, cgroup v2 delegation, LSM, Podman/crun versions, image digest, storage layout | **Host** (read-only, operator-approved) | Recorded facts; no host modification |
 | 2 | Accepted Broker isolation and resource/storage boundaries: rootless containers, no egress, CPU/memory/pids limits, physical storage quota or dedicated volume, power-loss recovery | **Host** (explicit approval for any configuration change) | Independent review of real-runtime evidence; Broker readiness stays false until accepted |
-| 3 | Production mTLS Broker transport replacing `DisabledBrokerTransport`, with pinned identities and the existing versioned protocol | **Offline code** first, then **host** acceptance | Transport tests against `BrokerService`; real-host handshake evidence |
+| 3 | Production mTLS Broker transport replacing `DisabledBrokerTransport`, with pinned identities and the existing versioned protocol | **Offline code** first, then **host** acceptance | Offline portion done in [13F-C](phase-13f-c-broker-transport.md): real-HTTP mTLS tests against the Broker app with a deterministic execution double. Still required: real-host handshake evidence with operator-provisioned credentials, and tests against a real `BrokerService` on the accepted host |
 | 4 | Verified allocation cleanup and reconciliation: Broker-side exact-allocation absence evidence; operator-authenticated reconciliation API; proven lease-monitor cleanup after revocation; resolves R2 | **Offline code** (protocol, API, tests), then **host** (real cleanup proof) | Uncertain tasks resolve only on verified absence; slot release is proven |
 | 5 | Task API/UI connection: authenticated, CSRF-protected create/approve/report routes and a separate Agent Task UI | **Offline code** | Web tests; execution control stays disabled while readiness is false; Chat stays tool-free |
 | 6 | Live disposable end-to-end acceptance on the accepted host with a disposable project | **Host** (explicit approval) | Exact commit, image, host identity, configuration and evidence, plus independent review |

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -12,9 +11,50 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from synai.broker.protocol import BrokerError, TaskClaim
+from synai.coding_agent.policies import AutonomyPolicy
 from synai.web.app import WebServices
 from synai.web.broker_authority import CoreBrokerAuthority, MAX_RESULT_BYTES
+from synai.web.credentials import check_credential_file
+from synai.web.database import MetadataDatabase
 from synai.web.distributed import DistributedError
+from synai.web.task_authority import ExecutionTarget, ProductionTaskAuthority
+
+MAX_EXECUTION_TARGETS = 8
+
+
+def parse_execution_targets(value: str | None) -> tuple[ExecutionTarget, ...]:
+    """Parse operator-configured ``target_id:image_digest:image_profile:resource_profile`` entries."""
+    if not value:
+        return ()
+    entries = value.split(",")
+    if len(entries) > MAX_EXECUTION_TARGETS:
+        raise ValueError("Core Broker execution target configuration is invalid")
+    targets: dict[str, ExecutionTarget] = {}
+    for entry in entries:
+        fields = entry.strip().split(":")
+        if len(fields) != 4:
+            raise ValueError("Core Broker execution target configuration is invalid")
+        target = ExecutionTarget(*fields)
+        try:
+            target.validate()
+        except DistributedError as exc:
+            raise ValueError("Core Broker execution target configuration is invalid") from exc
+        if target.target_id in targets:
+            raise ValueError("Core Broker execution target configuration is invalid")
+        targets[target.target_id] = target
+    return tuple(targets.values())
+
+
+def build_production_task_authority(
+    database: MetadataDatabase, config: BrokerControlConfig,
+) -> ProductionTaskAuthority | None:
+    """Return the persisted SUPERVISED task authority, or ``None`` so production claims fail closed."""
+    if not config.execution_targets or config.integration_test_token is not None:
+        return None
+    return ProductionTaskAuthority(
+        database, policy=AutonomyPolicy(),
+        targets={target.target_id: target for target in config.execution_targets},
+    )
 
 
 @dataclass(frozen=True)
@@ -27,6 +67,12 @@ class BrokerControlConfig:
     signing_key: bytes
     deployment_id: str
     integration_test_token: str | None = None
+    execution_targets: tuple[ExecutionTarget, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.integration_test_token is not None and self.execution_targets:
+            # The synthetic integration gate must never share a process with production authority.
+            raise ValueError("Core Broker test mode cannot be combined with production execution targets")
 
     @classmethod
     def from_env(cls) -> BrokerControlConfig | None:
@@ -54,6 +100,9 @@ class BrokerControlConfig:
             deployment_id=os.environ["SYNAI_CORE_BROKER_DEPLOYMENT_ID"],
             integration_test_token=os.environ.get("SYNAI_CORE_BROKER_TEST_TOKEN")
             if os.environ.get("SYNAI_CORE_BROKER_TEST_MODE") == "1" else None,
+            execution_targets=parse_execution_targets(
+                os.environ.get("SYNAI_CORE_BROKER_EXECUTION_TARGETS"),
+            ),
         )
         if (
             not 1 <= selected.port <= 65535 or len(signing_key) != 32
@@ -66,13 +115,10 @@ class BrokerControlConfig:
             (selected.core_cert_file, False),
             (selected.core_key_file, True),
         ):
-            info = path.lstat()
-            if (
-                not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                or info.st_size == 0
-                or private and (info.st_uid != os.geteuid() or info.st_mode & 0o077)
-            ):
-                raise ValueError("Core Broker mTLS credential permissions are unsafe")
+            try:
+                check_credential_file(path, private=private)
+            except ValueError as exc:
+                raise ValueError("Core Broker mTLS credential permissions are unsafe") from exc
         return selected
 
 
@@ -164,11 +210,14 @@ def create_broker_control_app(
             raise DistributedError("core_not_ready", "Core task authority is not ready.", 503)
         cached = getattr(app.state, "authority", None)
         if cached is None:
+            production = build_production_task_authority(services.database, config)
             cached = CoreBrokerAuthority(
                 services.database, services.snapshots, config.signing_key,
                 deployment_id=config.deployment_id,
                 integration_test_token=config.integration_test_token,
+                production_authority=production,
             )
+            app.state.production_authority = production
             app.state.authority = cached
         return cached, services
 

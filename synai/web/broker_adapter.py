@@ -73,6 +73,14 @@ class BrokerTransportUnavailable(Exception):
     """Raised by a transport when no request bytes were sent to the Broker."""
 
 
+class BrokerTransportInterrupted(Exception):
+    """Raised by a transport when the request may have reached the Broker but no valid reply arrived."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 class BrokerTransport(Protocol):
     async def submit(self, request: dict[str, Any]) -> dict[str, Any]: ...
 
@@ -99,6 +107,11 @@ class BrokerExecutionAdapter:
             raise ValueError("Broker authority must be bound to the production task authority")
         if not 0 < operation_timeout <= 600:
             raise ValueError("operation timeout is invalid")
+        # A transport that classifies its own pre-dispatch failures must finish doing so before
+        # the adapter's overall timeout, which conservatively treats every expiry as uncertain.
+        pre_dispatch = getattr(transport, "pre_dispatch_timeout", None)
+        if pre_dispatch is not None and not 0 < pre_dispatch < operation_timeout:
+            raise ValueError("transport pre-dispatch budget must be shorter than the operation timeout")
         self.tasks = tasks
         self.authority = authority
         self.transport = transport
@@ -154,6 +167,12 @@ class BrokerExecutionAdapter:
             return self._refused_before_send(owner, operation_id, issued, exc)
         except BrokerTransportRejected as exc:
             return self._rejected(owner, operation_id, issued, exc)
+        except BrokerTransportInterrupted as exc:
+            code = _bounded_code(exc.code)
+            if code == "broker_refused" or code.startswith("broker_result_"):
+                code = "broker_communication_interrupted"
+            self._uncertain(owner, operation_id, issued, code)
+            raise BrokerOutcomeUnknown(code, "Broker communication failed after dispatch.") from exc
         except Exception as exc:
             self._uncertain(owner, operation_id, issued, "broker_communication_interrupted")
             raise BrokerOutcomeUnknown(
@@ -178,6 +197,9 @@ class BrokerExecutionAdapter:
     ) -> dict[str, Any]:
         code = str(exc) if str(exc) else "broker_unavailable"
         self._fail_claim(issued, code)
+        if self._claim_state(issued) != "failed":
+            self._uncertain(owner, operation_id, issued, "broker_outcome_uncertain")
+            raise BrokerOutcomeUnknown("broker_outcome_uncertain", "Broker claim advanced unexpectedly.") from exc
         self._record_local(owner, operation_id, "failed", "broker_unavailable")
         raise BrokerUnavailable(code, "Broker is unavailable; no request was sent.") from exc
 
@@ -204,9 +226,12 @@ class BrokerExecutionAdapter:
         self._record_local(owner, operation_id, "uncertain", code)
 
     def _fail_claim(self, issued: IssuedBrokerClaim, code: str) -> None:
+        # Only an ``issued`` claim may be failed locally: a concurrent Broker running mark must
+        # survive so that the outcome is classified uncertain rather than refused.
         try:
             self.authority.record_operation_state(
                 issued.claim, issued.signature, "failed", outcome={"code": _bounded_code(code)},
+                expected_states=("issued",),
             )
         except (DistributedError, BrokerError):
             pass
