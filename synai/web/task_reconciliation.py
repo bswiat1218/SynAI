@@ -30,6 +30,7 @@ from synai.broker.reconciliation import (
 )
 from synai.web.broker_adapter import (
     BrokerTransportInterrupted,
+    DisabledBrokerTransport,
     BrokerTransportRejected,
     BrokerTransportUnavailable,
 )
@@ -61,17 +62,24 @@ class TaskReconciliationService:
         authority: CoreBrokerAuthority,
         transport: ReconciliationTransport,
         *,
-        broker_identity: str,
+        broker_identity: str | None,
+        allow_removal: bool = False,
         clock: Callable[[], float] = time.time,
     ) -> None:
         if authority.production_authority is not tasks:
             raise ValueError("Broker authority must be bound to the production task authority")
-        if not isinstance(broker_identity, str) or not _HASH.fullmatch(broker_identity):
+        if broker_identity is None:
+            # No pinned Broker: read-only inspection only; no evidence can verify or release.
+            if not isinstance(transport, DisabledBrokerTransport) or allow_removal:
+                raise ValueError("A Broker transport requires the pinned Broker identity")
+        elif not isinstance(broker_identity, str) or not _HASH.fullmatch(broker_identity):
             raise ValueError("Configured Broker identity must be a SHA-256 certificate fingerprint")
         self.tasks = tasks
         self.authority = authority
         self.transport = transport
         self.broker_identity = broker_identity
+        # ``remove`` asks the Broker for host side effects; it is a separate deployment authorization.
+        self.allow_removal = allow_removal is True
         self.database = tasks.database
         self._clock = clock
 
@@ -149,6 +157,11 @@ class TaskReconciliationService:
                 remaining.append(candidate["refusal_code"] or "allocation_removal_unproven")
             elif now - candidate["received_at"] > DECISION_WINDOW_SECONDS:
                 remaining.append("reconciliation_evidence_expired")
+            elif self.broker_identity is None:
+                # Mirrors ``decide``: evidence is usable only from the currently pinned Broker.
+                remaining.append("broker_identity_unpinned")
+            elif not hmac.compare_digest(candidate["peer_identity"], self.broker_identity):
+                remaining.append("broker_identity_mismatch")
             else:
                 releasable = candidate["evidence_id"]
         return {
@@ -173,6 +186,11 @@ class TaskReconciliationService:
             "audit": audit,
             "remaining_uncertainty": remaining,
             "releasable_evidence_id": releasable,
+            "capabilities": {
+                "broker_evidence": self.broker_identity is not None
+                and not isinstance(self.transport, DisabledBrokerTransport),
+                "allocation_removal": self.allow_removal,
+            },
         }
 
     # -- Broker evidence ------------------------------------------------------------------
@@ -184,6 +202,17 @@ class TaskReconciliationService:
         if mode not in {"inspect", "remove"}:
             raise DistributedError("reconciliation_mode_invalid", "Reconciliation mode is invalid.", 422)
         self._confirm(task_id, confirm_task_id)
+        if self.broker_identity is None or isinstance(self.transport, DisabledBrokerTransport):
+            # Refused before the write-ahead: no generation is consumed and nothing reaches a Broker.
+            raise DistributedError(
+                "production_broker_not_qualified",
+                "Fresh Broker evidence is unavailable until the production Broker is qualified.", 503,
+            )
+        if mode == "remove" and not self.allow_removal:
+            raise DistributedError(
+                "reconciliation_removal_not_authorized",
+                "Broker allocation removal is not authorized for this deployment.", 403,
+            )
         request, signature = self._write_ahead(task_id, mode, operator)
         try:
             async with asyncio.timeout(max(1, request.deadline - self._now())):
@@ -342,7 +371,7 @@ class TaskReconciliationService:
             "resource_profile", "lease_generation",
         )):
             return "evidence_binding_mismatch"
-        if not (
+        if self.broker_identity is None or not (
             hmac.compare_digest(peer, self.broker_identity)
             and hmac.compare_digest(evidence["broker_identity"], peer)
         ):
@@ -504,6 +533,7 @@ class TaskReconciliationService:
             not hmac.compare_digest(evidence["evidence_digest"], stored["evidence_digest"])
             or evidence["evidence_id"] != stored["evidence_id"]
             or not proves_release(evidence)
+            or self.broker_identity is None
             or not hmac.compare_digest(stored["peer_identity"], self.broker_identity)
         ):
             return "reconciliation_evidence_invalid"

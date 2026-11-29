@@ -10,7 +10,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
@@ -138,6 +138,10 @@ class WebServices:
     device_connections: DeviceConnectionManager | None = None
     snapshot_cleanup_task: asyncio.Task[None] | None = None
     task_reconciliation: TaskReconciliationService | None = None
+    # Installed by the Core Broker control composition so both listeners share one task authority.
+    task_reconciliation_builder: Callable[[], TaskReconciliationService | None] | None = None
+    # A Broker transport injected by that composition is owned (and closed) by these services.
+    reconciliation_transport: Any | None = None
     ready: bool = False
 
     async def start(self) -> None:
@@ -168,6 +172,13 @@ class WebServices:
 
     async def close(self) -> None:
         self.ready = False
+        self.task_reconciliation = None
+        close_transport = getattr(self.reconciliation_transport, "aclose", None)
+        if callable(close_transport):
+            try:
+                await close_transport()
+            except Exception:
+                _logger.warning("Broker reconciliation transport did not close cleanly", exc_info=True)
         if self.device_connections is not None:
             await self.device_connections.close_all()
         if self.chat is not None:
@@ -1472,7 +1483,10 @@ def create_app(
         return MemoryAssociationPreviewResponse(**result)
 
     def reconciliation_service(current: WebServices) -> TaskReconciliationService:
-        # Not wired by ``WebServices.start``: production Broker readiness is NO-GO.
+        # Present only when Core Broker control holds production task authority; Broker evidence
+        # and allocation removal remain separately configured, and Broker readiness gates removal.
+        if current.task_reconciliation is None and current.task_reconciliation_builder is not None:
+            current.task_reconciliation = current.task_reconciliation_builder()
         if current.task_reconciliation is None:
             raise DistributedError(
                 "production_reconciliation_unavailable", "Production task reconciliation is not enabled.", 503,

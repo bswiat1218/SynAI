@@ -813,7 +813,9 @@ class MutualTLSIntegrationTests(MutualTLSBrokerFixture):
 
         async def reconcile(identity: str) -> dict[str, Any]:
             async with MutualTLSBrokerTransport(self.config()) as transport:
-                service = TaskReconciliationService(self.tasks, self.authority, transport, broker_identity=identity)
+                service = TaskReconciliationService(
+                    self.tasks, self.authority, transport, broker_identity=identity, allow_removal=True,
+                )
                 return await service.request_evidence(
                     task_id, mode="remove", principal_token_hash=self.web_principal, confirm_task_id=task_id,
                 )

@@ -13,7 +13,7 @@ host or production acceptance gate.
 | Offline reconciliation protocol and operator workflow | **Implemented and deterministically tested.** Fake runtime, Broker double, and real loopback mTLS with test PKI. |
 | Repository CI | **Not yet run** on this commit. It is committed locally and not pushed. |
 | Real Podman cleanup / host evidence | **Not performed.** No container was started and the host was not modified. |
-| Operator routes | Present but **unwired**. They return `503 production_reconciliation_unavailable` because no application path constructs the service. |
+| Operator routes | **Wired** into the running Core through `create_broker_control_app`, which shares the control listener's task authority. Under NO-GO, authenticated inspection, audit and `retain` decisions are live. Every `release` is refused, because no Broker identity is pinned. Fresh Broker evidence is refused (`503 production_broker_not_qualified`) because the launcher injects no transport, and removal needs a separate default-off authorization. See the wiring addendum below. |
 | Production Broker and Agent Tasks | **NO-GO.** |
 
 Design and contract: [Phase 13F-D](../phase-13f-d-reconciliation.md).
@@ -111,6 +111,64 @@ are fixed, each with a mutation-checked regression:
 
 Not executed: real Podman, the real-host mTLS handshake, deterministic-native
 CI jobs (`prototypes/` is unchanged), and browser tests.
+
+### Operator route wiring addendum (revision of the 13F-D commit)
+
+The first 13F-D commit left the operator routes unconstructed, so they always
+returned 503. A review flagged this. The routes are now wired into the running
+Core, and the Phase 13F-C NO-GO guard (no mTLS transport reachable from
+routes, the CLI or `broker_control.py`) is preserved.
+
+- **Composition.** `create_broker_control_app` installs
+  `WebServices.task_reconciliation_builder`. The builder shares the control
+  listener's `CoreBrokerAuthority` and `ProductionTaskAuthority`.
+  `synai/web/cli.py` is unchanged and injects no transport.
+- **NO-GO default.**
+  - Transport: `DisabledBrokerTransport`, with no pinned identity.
+  - Live: authenticated inspection, audit and `retain`.
+  - Refused before the write-ahead: evidence requests
+    (`503 production_broker_not_qualified`).
+  - Refused: every `release`.
+- **Qualified injection (code only).**
+  - A transport requires a pinned SHA-256 Broker leaf identity.
+  - `remove` additionally requires `allow_reconciliation_removal=True`.
+    Otherwise it gets `403 reconciliation_removal_not_authorized` before the
+    write-ahead.
+- **Service.**
+  - `TaskReconciliationService(allow_removal=False)` is now the default.
+  - `inspect()` reports `capabilities`. It withholds evidence recorded under
+    an unpinned or different Broker identity (`broker_identity_unpinned` or
+    `broker_identity_mismatch`), matching `decide`.
+  - `WebServices.close()` closes an injected transport, even if the service
+    was never built. A failing close cannot skip the rest of shutdown or keep
+    the data-root lock.
+- **Security review.** The `SynAI Security Reviewer` (static, single model)
+  found no critical, high or medium issues. It found three lows, all fixed:
+  - **L1:** the shutdown close path and ownership of an injected transport.
+  - **L2:** the inspect view could advertise evidence that `decide` refuses.
+  - **L3:** the docs overstated what works under NO-GO.
+
+  Re-check: all three fixes confirmed with no new issue; two informational notes (a reused app object keeps its closed transport and fails safe as `broker_transport_closed`; cancellation during `close()` can still skip lock release, as before).
+- **Tests this revision** (Python 3.12.11):
+  - `tests.test_task_reconciliation`: 28 OK. This includes six
+    `LauncherCompositionTests` that boot the real `create_app` +
+    `create_broker_control_app` composition, and the identity-restart
+    regression.
+  - Affected Core and web suites: 269 OK (`test_task_reconciliation`, `test_broker_transport`, `test_production_tasks`, `test_web_distributed`, `test_web_foundation`, `test_web_openapi`, `test_web_coordination`, `test_web_snapshot_journal`, `test_web_chat`).
+  - `TMPDIR=/home/luser/synai python -m unittest tests.test_broker_reconciliation`:
+    27 OK.
+  - The Phase 13F-C guard
+    `test_transport_is_not_reachable_from_routes_chat_or_entrypoints`
+    passes.
+  - Mutation checks: each of the six new guards was removed in turn (the
+    builder install, the removal gate, the disabled-transport early refusal,
+    the inspect identity check, the close exception guard, and transport
+    ownership). Each removal makes a test fail.
+  - Full discovery (default `/tmp`) ran 1,118 tests with 4 skips: 36 failures
+    and 288 errors. All of them are in the 14 known sandbox-blocked
+    Broker/quota modules (288 are `Filesystem ancestor is untrusted`; the rest
+    are Rust-fixture and VFS consequences of the same fixtures). No other
+    module failed.
 
 ## Phase 13F-C production Core-to-Broker mTLS transport — 2026-11-29
 

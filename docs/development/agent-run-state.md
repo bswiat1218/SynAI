@@ -13,7 +13,12 @@
   - `synai/broker/reconciliation.py`.
   - Broker `reconcile`, registry ledger and exact-ID runtime cleanup.
   - Core `TaskReconciliationService`, `release_after_verified_removal`, the
-    mTLS `reconcile` exchange, DB v13, and the operator routes (unwired, 503).
+    mTLS `reconcile` exchange, DB v13, and the operator routes.
+  - **Revision:** the routes are now wired into the running Core through
+    `create_broker_control_app`. Under NO-GO: read-only inspection, audit and
+    `retain`. Evidence requests are refused as unqualified and every release
+    is refused. The mTLS transport stays unreachable from routes and the CLI,
+    and removal needs a separate default-off authorization.
 - **Tests this run** (Python 3.12.3):
   - Broker reconciliation: 27.
   - Core reconciliation: 20.
@@ -22,6 +27,14 @@
   - Full discovery: 1,112 run. The only failures are the 14
     `/tmp`-ancestor sandbox-blocked Broker/quota modules, and all 425 of
     those tests pass with `TMPDIR=<repo>`.
+- **Revision tests** (Python 3.12.11):
+  - Core reconciliation: 28 OK.
+  - Affected Core and web suites: 269 OK (`test_task_reconciliation`, `test_broker_transport`, `test_production_tasks`, `test_web_distributed`, `test_web_foundation`, `test_web_openapi`, `test_web_coordination`, `test_web_snapshot_journal`, `test_web_chat`).
+  - Broker reconciliation (`TMPDIR=<repo>`): 27 OK.
+  - Full discovery: 1,118 run. The only failures are in the 14 known
+    sandbox-blocked modules.
+  - Six wiring mutation checks, each of which makes a test fail.
+  - Wiring review: L1–L3 (low) fixed; re-check all three fixes confirmed with no new issue; two informational notes (a reused app object keeps its closed transport and fails safe as `broker_transport_closed`; cancellation during `close()` can still skip lock release, as before).
 - **Review.** `SynAI Security Reviewer` (static, single model) plus a
   re-check. M1, L1–L3 and both re-check gaps are fixed with mutation-checked
   regressions. No critical or high findings.
@@ -34,7 +47,8 @@
   - Host isolation qualification.
   - Real deployed peer-certificate identity.
   - A Broker tombstone for unknown tasks.
-  - Wiring the reconciliation service and the Agent Task API/UI.
+  - Injecting the qualified Broker transport and pinned identity after host
+    qualification, and the Agent Task API/UI.
 - **Next action:**
   1. After an operator-authorized push, confirm CI.
   2. Host isolation qualification (needs operator approval).

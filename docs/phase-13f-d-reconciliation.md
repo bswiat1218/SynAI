@@ -185,9 +185,32 @@ No route accepts a container name, shell command or force flag, so release
 without acceptable evidence is impossible (`409`). Every request, outcome,
 refusal and decision is audited durably.
 
-**Reachability.** The routes return `503 production_reconciliation_unavailable`
-because no application wiring constructs the service. They remain disabled
-while Broker readiness is NO-GO. The Chat and browser surfaces gain no
+**Reachability.** `create_broker_control_app` (used by `synai.web.cli` when
+`SYNAI_CORE_BROKER_CONTROL=1`) installs `WebServices.task_reconciliation_builder`.
+The builder constructs the service lazily over the *same* `CoreBrokerAuthority`
+and `ProductionTaskAuthority` as the control listener. Behaviour by deployment:
+
+| Deployment | Inspection | Fresh Broker evidence | Allocation removal |
+| --- | --- | --- | --- |
+| No Broker control, test mode, or no execution targets | `503 production_reconciliation_unavailable` | — | — |
+| Launcher default (NO-GO) | Live, authenticated | `503 production_broker_not_qualified`, refused before the write-ahead | Refused |
+| Injected qualified transport + pinned Broker identity | Live | Live (`inspect`) | `403 reconciliation_removal_not_authorized` unless `allow_reconciliation_removal=True` |
+
+While Broker readiness is NO-GO the launcher injects no transport:
+`DisabledBrokerTransport` is used and `broker_identity` is `None`, so no
+evidence can be requested, verified or used for release. The Phase 13F-C
+transport stays unreachable from routes, the CLI and `broker_control.py`
+(guarded by `test_transport_is_not_reachable_from_routes_chat_or_entrypoints`).
+
+A transport can be injected only in code, and only together with a pinned
+SHA-256 Broker leaf identity. Removal, the separately authorized Broker
+operation with host side effects, needs a further explicit authorization that
+defaults to off. Removal refusals happen before the write-ahead, so they
+consume no generation and nothing reaches a Broker.
+
+The inspection view reports `capabilities` (`broker_evidence`,
+`allocation_removal`) alongside `remaining_uncertainty`. The transport is
+closed with `WebServices.close()`. The Chat and browser surfaces gain no
 execution capability.
 
 ## Tests (deterministic, offline)
@@ -198,6 +221,16 @@ execution capability.
 - `tests/test_task_reconciliation.py`: Core verification, adversarial and
   crash cases, idempotency and the operator routes. The successful recovery
   proves exact removal before the next task is admitted.
+  `LauncherCompositionTests` boot the real `create_app` +
+  `create_broker_control_app` composition. They cover:
+  - the NO-GO read-only default, which retains the slot and blocks the next
+    task;
+  - a qualified transport without removal authorization, which cannot
+    release;
+  - an authorized exact-removal recovery that admits the next task and closes
+    the transport;
+  - no production authority, which returns 503;
+  - fail-closed wiring validation.
 - `tests/test_broker_transport.py`: a reconciliation over real loopback mTLS
   with peer-leaf identity pinning.
 

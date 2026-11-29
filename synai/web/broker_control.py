@@ -13,11 +13,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from synai.broker.protocol import BrokerError, TaskClaim
 from synai.coding_agent.policies import AutonomyPolicy
 from synai.web.app import WebServices
+from synai.web.broker_adapter import DisabledBrokerTransport
 from synai.web.broker_authority import CoreBrokerAuthority, MAX_RESULT_BYTES
 from synai.web.credentials import check_credential_file
 from synai.web.database import MetadataDatabase
 from synai.web.distributed import DistributedError
 from synai.web.task_authority import ExecutionTarget, ProductionTaskAuthority
+from synai.web.task_reconciliation import ReconciliationTransport, TaskReconciliationService
+
+_BROKER_IDENTITY_HEX = frozenset("0123456789abcdef")
 
 MAX_EXECUTION_TARGETS = 8
 
@@ -197,7 +201,29 @@ class RequestSizeLimitMiddleware:
 def create_broker_control_app(
     web_app: FastAPI,
     config: BrokerControlConfig,
+    *,
+    reconciliation_transport: ReconciliationTransport | None = None,
+    broker_identity: str | None = None,
+    allow_reconciliation_removal: bool = False,
 ) -> FastAPI:
+    """Build the Core Broker control listener and wire operator reconciliation into ``web_app``.
+
+    The operator reconciliation routes share this listener's production task authority. While
+    production Broker readiness is NO-GO the launcher supplies no Broker transport: operators can
+    inspect uncertain tasks and audits, but fresh Broker evidence is refused as unqualified and
+    the execution slot stays held. A transport (with the pinned Broker leaf identity and, for
+    allocation removal, an explicit separate authorization) is injected only by code that has
+    qualified the Broker host; the Phase 13F-C mTLS transport is not reachable from here. An
+    injected transport is owned by the web services and closed on their shutdown.
+    """
+    if (reconciliation_transport is None) != (broker_identity is None):
+        raise ValueError("A reconciliation transport requires exactly one pinned Broker identity")
+    if broker_identity is not None and (
+        len(broker_identity) != 64 or not set(broker_identity) <= _BROKER_IDENTITY_HEX
+    ):
+        raise ValueError("Broker identity must be a SHA-256 certificate fingerprint")
+    if allow_reconciliation_removal and reconciliation_transport is None:
+        raise ValueError("Broker allocation removal requires a reconciliation transport")
     app = FastAPI(
         title="SynAI Core Broker Control", version="1",
         docs_url=None, redoc_url=None, openapi_url=None,
@@ -220,6 +246,20 @@ def create_broker_control_app(
             app.state.production_authority = production
             app.state.authority = cached
         return cached, services
+
+    def build_reconciliation() -> TaskReconciliationService | None:
+        broker_authority, _ = authority()
+        production = broker_authority.production_authority
+        if production is None:
+            # Integration test mode or no execution targets: no production task can be reconciled.
+            return None
+        return TaskReconciliationService(
+            production, broker_authority, reconciliation_transport or DisabledBrokerTransport(),
+            broker_identity=broker_identity, allow_removal=allow_reconciliation_removal,
+        )
+
+    web_app.state.services.task_reconciliation_builder = build_reconciliation
+    web_app.state.services.reconciliation_transport = reconciliation_transport
 
     @app.exception_handler(DistributedError)
     async def distributed_error(_: Request, exc: DistributedError) -> JSONResponse:

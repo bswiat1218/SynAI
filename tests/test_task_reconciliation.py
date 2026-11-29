@@ -19,6 +19,7 @@ from synai.broker.reconciliation import ReconciliationRequest, seal_evidence
 from synai.web import task_reconciliation
 from synai.web.app import create_app
 from synai.web.broker_adapter import BrokerTransportRejected, DisabledBrokerTransport
+from synai.web.broker_control import BrokerControlConfig, create_broker_control_app
 from synai.web.config import WebConfig
 from synai.web.distributed import DistributedError
 from synai.web.task_reconciliation import TaskReconciliationService
@@ -35,7 +36,7 @@ class ReconciliationHarness(ProductionTaskHarness):
         self.broker.clock = lambda: time.time() + self.offset
         self.service = TaskReconciliationService(
             self.tasks, self.authority, self.broker, broker_identity=BROKER_IDENTITY,
-            clock=lambda: time.time() + self.offset,
+            allow_removal=True, clock=lambda: time.time() + self.offset,
         )
 
     def uncertain(self, key="create-key-0001", faults=None):
@@ -205,11 +206,17 @@ class RetainedSlotTests(ReconciliationHarness):
         task_id = self.uncertain()
         disabled = TaskReconciliationService(
             self.tasks, self.authority, DisabledBrokerTransport(), broker_identity=BROKER_IDENTITY,
+            allow_removal=True,
         )
-        outcome = self.run_async(disabled.request_evidence(
-            task_id, mode="remove", principal_token_hash=self.web_principal, confirm_task_id=task_id,
-        ))
-        self.assert_retained(task_id, outcome, "production_broker_not_qualified")
+        for mode in ("inspect", "remove"):
+            with self.assertRaises(DistributedError) as refused:
+                self.run_async(disabled.request_evidence(
+                    task_id, mode=mode, principal_token_hash=self.web_principal, confirm_task_id=task_id,
+                ))
+            self.assertEqual((refused.exception.code, refused.exception.status_code),
+                             ("production_broker_not_qualified", 503))
+        self.assertEqual(disabled.inspect(task_id)["requests"], [])
+        self.assertEqual(self.slot_holder(), task_id)
 
     def test_broker_task_without_records_cannot_be_released(self):
         task_id = self.uncertain()
@@ -400,7 +407,7 @@ class DecisionTests(ReconciliationHarness):
         # Crash after the Broker removed the allocation but before Core recorded the evidence.
         restarted = TaskReconciliationService(
             self.tasks, self.authority, self.broker, broker_identity=BROKER_IDENTITY,
-            clock=lambda: time.time() + self.offset,
+            allow_removal=True, clock=lambda: time.time() + self.offset,
         )
         with mock.patch.object(restarted, "_record_evidence", side_effect=KeyboardInterrupt("core stopped")):
             with self.assertRaises(KeyboardInterrupt):
@@ -437,7 +444,7 @@ class OperatorRouteTests(ReconciliationHarness):
     def path(self, task_id, suffix=""):
         return f"/api/v1/operator/production-tasks/{task_id}/reconciliation{suffix}"
 
-    def test_routes_are_disabled_until_explicitly_wired(self):
+    def test_routes_are_unavailable_without_broker_control_composition(self):
         task_id = "a" * 32
         self.assertIsNone(self.app.state.services.task_reconciliation)
         response = self.client.get(self.path(task_id))
@@ -488,3 +495,218 @@ class OperatorRouteTests(ReconciliationHarness):
         self.assertEqual(released.status_code, 200, released.text)
         self.assertTrue(released.json()["released"])
         self.assertIsNone(self.slot_holder())
+
+
+class _ClosingTransport:
+    def __init__(self, inner) -> None:
+        self.inner = inner
+        self.closed = False
+
+    async def reconcile(self, request, signature):
+        return await self.inner.reconcile(request, signature)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class LauncherCompositionTests(ReconciliationHarness):
+    """``create_app`` + ``create_broker_control_app`` (as ``synai.web.cli`` composes them) serve the routes."""
+
+    def control(self, *, targets=True):
+        missing = Path("/nonexistent/synai-credential")
+        return BrokerControlConfig(
+            enabled=True, port=8767, broker_ca_file=missing, core_cert_file=missing, core_key_file=missing,
+            signing_key=self.authority.signing_key, deployment_id=self.authority.deployment_id,
+            execution_targets=(self.target,) if targets else (),
+        )
+
+    def web_app(self):
+        # The running app shares the harness data root, so the harness runner creates its tasks.
+        return create_app(
+            WebConfig(self.foundation.root / "data", (), initial_password=PASSWORD), provider=_Provider(),
+        )
+
+    def boot(self, *, targets=True, **wiring):
+        app = self.web_app()
+        control = create_broker_control_app(app, self.control(targets=targets), **wiring)
+        context = TestClient(app)
+        client = context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        login = client.post("/api/v1/auth/login", json={"password": PASSWORD}, headers={"Origin": ORIGIN})
+        self.assertEqual(login.status_code, 200)
+        return app, control, client, {"Origin": ORIGIN, "X-CSRF-Token": login.json()["csrf_token"]}
+
+    def path(self, task_id, suffix=""):
+        return f"/api/v1/operator/production-tasks/{task_id}/reconciliation{suffix}"
+
+    def test_launcher_wires_read_only_reconciliation_while_broker_is_unqualified(self):
+        task_id = self.uncertain()
+        app, control, client, headers = self.boot()
+        self.assertIsNone(app.state.services.task_reconciliation)
+        self.assertEqual(client.get(self.path(task_id)).status_code, 200)
+        self.assertEqual(TestClient(app).get(self.path(task_id)).status_code, 401)
+        view = client.get(self.path(task_id)).json()
+        self.assertEqual(view["capabilities"], {"broker_evidence": False, "allocation_removal": False})
+        self.assertIn("execution_slot_held", view["remaining_uncertainty"])
+        self.assertIn("allocation_removal_unproven", view["remaining_uncertainty"])
+        self.assertIsNone(view["releasable_evidence_id"])
+        # Both listeners share one production task authority.
+        wired = app.state.services.task_reconciliation
+        self.assertIs(wired.authority, control.state.authority)
+        self.assertIs(wired.tasks, control.state.production_authority)
+        self.assertIsInstance(wired.transport, DisabledBrokerTransport)
+        self.assertEqual(client.get(self.path("0" * 32)).status_code, 404)
+
+        body = {"confirm_task_id": task_id, "mode": "inspect"}
+        self.assertEqual(client.post(self.path(task_id, "/evidence"), json=body,
+                                     headers={"Origin": ORIGIN}).status_code, 403)
+        for mode in ("inspect", "remove"):
+            response = client.post(self.path(task_id, "/evidence"), json={**body, "mode": mode}, headers=headers)
+            self.assertEqual((response.status_code, response.json()["error"]["code"]),
+                             (503, "production_broker_not_qualified"))
+        forced = client.post(self.path(task_id, "/decision"), headers=headers, json={
+            "confirm_task_id": task_id, "evidence_id": "e" * 32,
+            "decision": "release", "idempotency_key": "launcher-key-0001",
+        })
+        self.assertEqual(forced.status_code, 404, forced.text)
+        self.assertEqual(client.get(self.path(task_id)).json()["requests"], [])
+        self.assertEqual(self.broker.reconcile_requests, [])
+        self.assertEqual(self.slot_holder(), task_id)
+        self.assertTrue(self.broker.tasks[task_id]["container"])
+        self.assert_next_task_blocked("create-key-0002")
+
+    def test_qualified_transport_without_removal_authorization_cannot_release(self):
+        task_id = self.uncertain()
+        app, _, client, headers = self.boot(reconciliation_transport=self.broker, broker_identity=BROKER_IDENTITY)
+        view = client.get(self.path(task_id)).json()
+        self.assertEqual(view["capabilities"], {"broker_evidence": True, "allocation_removal": False})
+        body = {"confirm_task_id": task_id, "mode": "remove"}
+        refused = client.post(self.path(task_id, "/evidence"), json=body, headers=headers)
+        self.assertEqual((refused.status_code, refused.json()["error"]["code"]),
+                         (403, "reconciliation_removal_not_authorized"))
+        self.assertEqual(self.broker.reconcile_requests, [])
+        self.assertEqual(client.get(self.path(task_id)).json()["requests"], [])
+        inspected = client.post(self.path(task_id, "/evidence"), json={**body, "mode": "inspect"}, headers=headers)
+        self.assertEqual(inspected.status_code, 200, inspected.text)
+        self.assertFalse(inspected.json()["releasable"])
+        forced = client.post(self.path(task_id, "/decision"), headers=headers, json={
+            "confirm_task_id": task_id, "evidence_id": inspected.json()["evidence_id"],
+            "decision": "release", "idempotency_key": "launcher-key-0002",
+        })
+        self.assertEqual((forced.status_code, forced.json()["error"]["code"]),
+                         (409, "reconciliation_evidence_insufficient"))
+        self.assertEqual(self.slot_holder(), task_id)
+        self.assertTrue(self.broker.tasks[task_id]["container"])
+
+    def test_qualified_launcher_recovery_releases_only_after_exact_removal(self):
+        task_id = self.uncertain()
+        transport = _ClosingTransport(self.broker)
+        _, _, client, headers = self.boot(
+            reconciliation_transport=transport, broker_identity=BROKER_IDENTITY, allow_reconciliation_removal=True,
+        )
+        removed = client.post(self.path(task_id, "/evidence"), headers=headers,
+                              json={"confirm_task_id": task_id, "mode": "remove"})
+        self.assertEqual(removed.status_code, 200, removed.text)
+        self.assertEqual((removed.json()["releasable"], removed.json()["cleanup_outcome"]), (True, "removed"))
+        self.assertFalse(self.broker.tasks[task_id]["container"])
+        self.assertEqual(self.slot_holder(), task_id)
+        decision = {"confirm_task_id": task_id, "evidence_id": removed.json()["evidence_id"],
+                    "decision": "release", "idempotency_key": "launcher-key-0003"}
+        released = client.post(self.path(task_id, "/decision"), json=decision, headers=headers)
+        self.assertEqual(released.status_code, 200, released.text)
+        self.assertTrue(released.json()["released"])
+        self.assertIsNone(self.slot_holder())
+        again = client.post(self.path(task_id, "/decision"), json=decision, headers=headers)
+        self.assertEqual(again.json(), {**released.json(), "idempotent": True})
+        other, _ = self.approved("create-key-0003")
+        report = self.run_async(self.runner.execute(other))
+        self.assertNotEqual(report.get("failure_code"), "execution_slot_busy", report)
+        client.__exit__(None, None, None)
+        self.assertTrue(transport.closed)
+
+    def test_restart_without_or_with_another_pinned_broker_cannot_use_recorded_evidence(self):
+        task_id = self.uncertain()
+        removed = self.request(task_id)
+        self.assertTrue(removed["releasable"], removed)
+        self.assertEqual(self.service.inspect(task_id)["releasable_evidence_id"], removed["evidence_id"])
+        restarted = {
+            "broker_identity_unpinned": TaskReconciliationService(
+                self.tasks, self.authority, DisabledBrokerTransport(), broker_identity=None,
+            ),
+            "broker_identity_mismatch": TaskReconciliationService(
+                self.tasks, self.authority, self.broker, broker_identity="e" * 64,
+            ),
+        }
+        for code, service in restarted.items():
+            view = service.inspect(task_id)
+            self.assertIsNone(view["releasable_evidence_id"], code)
+            self.assertIn(code, view["remaining_uncertainty"])
+            with self.assertRaises(DistributedError) as refused:
+                service.decide(
+                    task_id, evidence_id=removed["evidence_id"], decision="release",
+                    idempotency_key=f"restart-{code[:20]}", principal_token_hash=self.web_principal,
+                    confirm_task_id=task_id,
+                )
+            self.assertEqual(refused.exception.status_code, 409)
+            self.assertEqual(self.slot_holder(), task_id)
+        retained = restarted["broker_identity_unpinned"].decide(
+            task_id, evidence_id=removed["evidence_id"], decision="retain", idempotency_key="restart-retain-0001",
+            principal_token_hash=self.web_principal, confirm_task_id=task_id,
+        )
+        self.assertFalse(retained["released"], retained)
+        self.assertEqual((self.tasks.task(task_id)["state"], self.slot_holder()), ("uncertain", task_id))
+
+    def test_shutdown_closes_an_injected_transport_and_releases_the_data_root(self):
+        class FailingClose(_ClosingTransport):
+            async def aclose(self) -> None:
+                self.closed = True
+                raise RuntimeError("close failed")
+
+        for transport in (_ClosingTransport(self.broker), FailingClose(self.broker)):
+            app = self.web_app()
+            create_broker_control_app(
+                app, self.control(), reconciliation_transport=transport, broker_identity=BROKER_IDENTITY,
+            )
+            with TestClient(app):
+                pass  # The reconciliation service is never built.
+            self.assertTrue(transport.closed)
+            self.assertIsNone(app.state.services.task_reconciliation)
+            # Startup acquires the data-root lock, so a clean restart proves it was released.
+            with TestClient(self.web_app()):
+                pass
+
+    def test_launcher_without_production_authority_keeps_routes_unavailable(self):
+        _, _, client, _ = self.boot(targets=False)
+        response = client.get(self.path("a" * 32))
+        self.assertEqual((response.status_code, response.json()["error"]["code"]),
+                         (503, "production_reconciliation_unavailable"))
+
+    def test_reconciliation_wiring_fails_closed(self):
+        app = self.web_app()
+        for invalid in (
+            {"reconciliation_transport": self.broker},
+            {"broker_identity": BROKER_IDENTITY},
+            {"allow_reconciliation_removal": True},
+            {"reconciliation_transport": self.broker, "broker_identity": "D" * 64},
+            {"reconciliation_transport": self.broker, "broker_identity": "d" * 63},
+        ):
+            with self.assertRaises(ValueError, msg=invalid):
+                create_broker_control_app(app, self.control(), **invalid)
+        with self.assertRaises(ValueError):
+            TaskReconciliationService(self.tasks, self.authority, self.broker, broker_identity=None)
+        with self.assertRaises(ValueError):
+            TaskReconciliationService(
+                self.tasks, self.authority, DisabledBrokerTransport(), broker_identity=None, allow_removal=True,
+            )
+
+    def test_default_service_refuses_removal_before_any_write_ahead(self):
+        task_id = self.uncertain()
+        default = TaskReconciliationService(self.tasks, self.authority, self.broker, broker_identity=BROKER_IDENTITY)
+        with self.assertRaises(DistributedError) as refused:
+            self.run_async(default.request_evidence(
+                task_id, mode="remove", principal_token_hash=self.web_principal, confirm_task_id=task_id,
+            ))
+        self.assertEqual((refused.exception.code, refused.exception.status_code),
+                         ("reconciliation_removal_not_authorized", 403))
+        self.assertEqual(default.inspect(task_id)["requests"], [])
+        self.assertEqual(self.broker.reconcile_requests, [])
