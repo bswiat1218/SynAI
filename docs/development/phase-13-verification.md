@@ -6,6 +6,10 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+The latest workbench stale-version event-page regression also passed with
+frontend typecheck, 25 tests and production build on 2026-11-29. It verifies
+that a stale page is rejected and task controls remain disabled.
+
 ## Phase 13F-E supervision continuation — 2026-11-29
 
 The workbench now pages durable events in batches of 200, rejecting foreign or

@@ -1,5 +1,20 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Phase 13F-E stale-page regression — 2026-11-29T07:37Z
+
+- **Baseline/scope.** Started from clean local `main` at
+  `6fc13064e0e3e2597ba00e3e6ccf23bacdef0d3b`; offline only, no host or
+  production authorization.
+- **Changes and evidence.** Added a stale-version event-page regression beside
+  the existing foreign-page case. `cd web && npm run typecheck && npm test --
+  --reporter=dot && npm run build` passed, 25 tests. It checks stale responses
+  are rejected and controls remain disabled; no execution is dispatched.
+- **Open work/next action.** The cross-login operator boundary, worker custody,
+  bounded complete reconciliation-history validation, independent-model
+  review and host qualification remain open. A focused reviewer is assessing
+  whether bounded history validation can preserve the existing tamper and
+  recovery guarantees without a new ledger or permanent recovery cap.
+
 ## Phase 13F-E supervision continuation — 2026-11-29T07:27Z
 
 - **Baseline/scope.** Started from clean local `main` at

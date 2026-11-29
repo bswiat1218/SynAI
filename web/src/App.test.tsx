@@ -157,7 +157,7 @@ describe("SynAI web foundation", () => {
     expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes("production-tasks") && options?.method === "POST")).toHaveLength(2);
   });
 
-  it.each([false, true])("paginates bounded event history and rejects a foreign page: %s", async (foreign) => {
+  it.each(["valid", "foreign", "stale"])("paginates bounded event history and handles a %s page", async (page) => {
     const project = "a".repeat(32);
     const task = "b".repeat(32);
     const snapshot = "c".repeat(32);
@@ -177,12 +177,13 @@ describe("SynAI web foundation", () => {
       if (url.includes("/events?")) {
         const second = url.includes("after_version=200");
         const response = {
-          task_id: foreign && second ? "d".repeat(32) : task, project_id: project, state_version: 201,
+          task_id: page === "foreign" && second ? "d".repeat(32) : task, project_id: project,
+          state_version: page === "stale" && second ? 200 : 201,
           has_more: !second, events: Array.from({ length: second ? 1 : 200 }, (_, i) => ({
             state_version: second ? 201 : i + 1, to_state: "executing",
           })),
         };
-        if (second && !foreign) return new Promise<Response>((resolve) => {
+        if (second && page === "valid") return new Promise<Response>((resolve) => {
           pendingPage.release = () => resolve(jsonResponse(response));
         });
         return jsonResponse(response);
@@ -198,8 +199,10 @@ describe("SynAI web foundation", () => {
     await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
     expect(await screen.findByText("v200 · executing")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Next events" }));
-    if (foreign) {
-      expect(await screen.findByText(/Task response has the wrong identity/)).toBeInTheDocument();
+    if (page !== "valid") {
+      expect(await screen.findByText(page === "foreign"
+        ? /Task response has the wrong identity/
+        : /A stale or inconsistent task update was rejected/)).toBeInTheDocument();
       expect(screen.queryByText("v201 · executing")).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Cancel task" })).toBeDisabled();
       await userEvent.click(screen.getByRole("button", { name: "Previous events" }));
