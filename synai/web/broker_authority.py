@@ -21,6 +21,11 @@ from synai.storage import checked_path
 from synai.web.database import MetadataDatabase
 from synai.web.distributed import DistributedError
 from synai.web.snapshots import SnapshotStore
+from synai.web.task_authority import (
+    PRODUCTION_AUTHORIZATION_KIND,
+    PRODUCTION_BROKER_KINDS,
+    ProductionTaskAuthority,
+)
 
 
 CLAIM_TTL_SECONDS = 60
@@ -53,6 +58,7 @@ class CoreBrokerAuthority:
         *,
         deployment_id: str,
         integration_test_token: str | None = None,
+        production_authority: ProductionTaskAuthority | None = None,
     ) -> None:
         if len(signing_key) != 32 or not _ID.fullmatch(deployment_id):
             raise ValueError("Core Broker authority signing identity is invalid")
@@ -61,6 +67,7 @@ class CoreBrokerAuthority:
         self.signing_key = signing_key
         self.deployment_id = deployment_id
         self.integration_test_token = integration_test_token
+        self.production_authority = production_authority
         self._signer = Ed25519PrivateKey.from_private_bytes(signing_key)
         self.public_key = self._signer.public_key().public_bytes(
             serialization.Encoding.Raw,
@@ -125,6 +132,11 @@ class CoreBrokerAuthority:
                 ).fetchone()
                 if task is None or task["state"] != "not_enabled":
                     raise DistributedError("task_not_authorizable", "Only an existing disabled task contract can be authorized.", 409)
+                if connection.execute(
+                    "SELECT 1 FROM production_tasks WHERE task_id = ?", (task_id,),
+                ).fetchone() is not None:
+                    # Synthetic test grants never authorize production task contracts.
+                    raise DistributedError("task_not_authorizable", "Production tasks require persisted plan approval.", 409)
                 if task["snapshot_state"] != "available" or task["expires_at"] <= timestamp:
                     raise DistributedError("snapshot_not_found", "Exact task snapshot is unavailable.", 410)
                 connection.execute(
@@ -213,6 +225,15 @@ class CoreBrokerAuthority:
                     raise DistributedError("broker_operation_denied", "Operation is not in the persisted authorization.", 403)
                 if kind not in _TEST_OPERATIONS:
                     raise DistributedError("broker_operation_denied", "Operation kind is not supported.", 403)
+                production = record["authorization_kind"] == PRODUCTION_AUTHORIZATION_KIND
+                if production:
+                    if self.production_authority is None or kind not in PRODUCTION_BROKER_KINDS:
+                        raise DistributedError("broker_operation_denied", "Production operation authority is unavailable.", 403)
+                    self.production_authority.check_broker_operation(
+                        connection, task_id=task_id, operation_id=operation_id, kind=kind,
+                        arguments_digest=argument_digest, arguments=validated_arguments,
+                        claim_id=None, phase="issue", now=timestamp,
+                    )
                 fencing_token = record["fencing_token"]
                 if not hmac.compare_digest(
                     hashlib.sha256(fencing_token.encode("ascii")).hexdigest(),
@@ -261,6 +282,8 @@ class CoreBrokerAuthority:
                         claim.snapshot_id, claim_digest, timestamp, timestamp,
                     ),
                 )
+                if production:
+                    ProductionTaskAuthority.bind_claim(connection, operation_id, claim.claim_id, timestamp)
                 if kind == "prepare":
                     grant = secrets.token_urlsafe(32)
                     grant_id = secrets.token_hex(16)
@@ -300,7 +323,7 @@ class CoreBrokerAuthority:
         with self.database.connect() as connection:
             row = connection.execute(
                 "SELECT c.claim_digest, c.signature, c.state, c.expires_at, "
-                "a.revoked_at AS auth_revoked, a.expires_at AS auth_expires, "
+                "a.revoked_at AS auth_revoked, a.expires_at AS auth_expires, a.authorization_kind, "
                 "l.generation, l.fencing_token_hash, l.expires_at AS lease_expires, "
                 "l.revoked_at AS lease_revoked FROM broker_claims c "
                 "JOIN broker_task_authorizations a USING(task_id) "
@@ -312,19 +335,25 @@ class CoreBrokerAuthority:
                     claim.project_id, claim.snapshot_id, claim.allocation_id,
                 ),
             ).fetchone()
-        if row is None:
-            return False
-        token_hash = hashlib.sha256(claim.fencing_token.encode("ascii")).hexdigest()
-        return bool(
-            row["state"] in {"issued", "running"}
-            and row["expires_at"] > timestamp and row["auth_expires"] > timestamp
-            and row["lease_expires"] > timestamp
-            and row["auth_revoked"] is None and row["lease_revoked"] is None
-            and row["generation"] == claim.lease_generation
-            and hmac.compare_digest(row["fencing_token_hash"], token_hash)
-            and hmac.compare_digest(row["claim_digest"], digest)
-            and hmac.compare_digest(row["signature"], signature)
-        )
+            if row is None:
+                return False
+            token_hash = hashlib.sha256(claim.fencing_token.encode("ascii")).hexdigest()
+            live = bool(
+                row["state"] in {"issued", "running"}
+                and row["expires_at"] > timestamp and row["auth_expires"] > timestamp
+                and row["lease_expires"] > timestamp
+                and row["auth_revoked"] is None and row["lease_revoked"] is None
+                and row["generation"] == claim.lease_generation
+                and hmac.compare_digest(row["fencing_token_hash"], token_hash)
+                and hmac.compare_digest(row["claim_digest"], digest)
+                and hmac.compare_digest(row["signature"], signature)
+            )
+            if live and row["authorization_kind"] == PRODUCTION_AUTHORIZATION_KIND:
+                try:
+                    self._check_production(connection, claim, "live", timestamp)
+                except DistributedError:
+                    return False
+            return live
 
     def mark_operation_running(
         self,
@@ -345,7 +374,7 @@ class CoreBrokerAuthority:
             try:
                 row = connection.execute(
                     "SELECT c.state, c.claim_digest, c.signature, c.expires_at, "
-                    "a.revoked_at AS auth_revoked, a.expires_at AS auth_expires, "
+                    "a.revoked_at AS auth_revoked, a.expires_at AS auth_expires, a.authorization_kind, "
                     "l.generation, l.fencing_token_hash, l.expires_at AS lease_expires, "
                     "l.revoked_at AS lease_revoked FROM broker_claims c "
                     "JOIN broker_task_authorizations a USING(task_id) "
@@ -368,6 +397,8 @@ class CoreBrokerAuthority:
                     or not hmac.compare_digest(row["signature"], signature)
                 ):
                     raise DistributedError("broker_authority_stale", "Operation cannot start under current Core authority.", 409)
+                if row["authorization_kind"] == PRODUCTION_AUTHORIZATION_KIND:
+                    self._check_production(connection, claim, "running", timestamp)
                 connection.execute(
                     "UPDATE broker_claims SET state = 'running' WHERE claim_id = ? AND state = 'issued'",
                     (claim.claim_id,),
@@ -597,7 +628,7 @@ class CoreBrokerAuthority:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 row = connection.execute(
-                    "SELECT c.state, c.claim_digest FROM broker_claims c "
+                    "SELECT c.state, c.claim_digest, a.authorization_kind FROM broker_claims c "
                     "JOIN broker_task_authorizations a USING(task_id) "
                     "JOIN broker_task_leases l USING(task_id) "
                     "WHERE c.claim_id = ? AND c.operation_id = ? AND c.task_id = ? "
@@ -614,6 +645,8 @@ class CoreBrokerAuthority:
                 ).fetchone()
                 if row is None or row["state"] not in {"issued", "running"}:
                     raise DistributedError("broker_result_state_invalid", "Broker operation is not in a result-accepting state.", 409)
+                if row["authorization_kind"] == PRODUCTION_AUTHORIZATION_KIND:
+                    self._check_production(connection, claim, "result", timestamp)
                 if connection.execute(
                     "SELECT 1 FROM broker_task_results WHERE operation_id = ?",
                     (claim.operation_id,),
@@ -695,6 +728,15 @@ class CoreBrokerAuthority:
             total += len(content)
             if total > MAX_SNAPSHOT_BYTES:
                 raise DistributedError("broker_result_invalid", "Changed-file evidence exceeds its aggregate limit.", 413)
+
+    def _check_production(self, connection: Any, claim: TaskClaim, phase: str, timestamp: int) -> None:
+        if self.production_authority is None:
+            raise DistributedError("broker_authority_stale", "Production operation authority is unavailable.", 409)
+        self.production_authority.check_broker_operation(
+            connection, task_id=claim.task_id, operation_id=claim.operation_id,
+            kind=claim.tool_kind, arguments_digest=claim.arguments_digest, arguments=None,
+            claim_id=claim.claim_id, phase=phase, now=timestamp,
+        )
 
     def _lease_token(self, task_id: str, generation: int, issued_at: int) -> str:
         del task_id, generation, issued_at

@@ -32,6 +32,16 @@ from synai.web.distributed import (
 from synai.web import snapshots as snapshots_module
 from synai.web.snapshots import SnapshotLimits, SnapshotStore
 
+
+def _drop_v12_schema(connection) -> None:
+    """Remove schema-v12 production-task tables so a test can simulate an older database."""
+    for table in (
+        "production_execution_slot", "production_task_operations", "production_task_events",
+        "production_task_approvals", "production_tasks",
+    ):
+        connection.execute(f"DROP TABLE IF EXISTS {table}")
+
+
 CAPABILITIES = {
     "agent_version": "test-client/1",
     "platform": "linux",
@@ -1105,6 +1115,7 @@ class SnapshotJournalTests(unittest.TestCase):
         upload_id = self.crash_commit("sealed")
         with self.database.connect() as connection:
             connection.execute("ALTER TABLE snapshot_commit_journal DROP COLUMN recovery_contents_json")
+            _drop_v12_schema(connection)
             connection.execute("PRAGMA user_version = 10")
         self.database.initialize()
         self.assertIsNone(self.journal_rows()[0]["recovery_contents_json"])
@@ -1126,6 +1137,7 @@ class SnapshotJournalTests(unittest.TestCase):
             for table in ("snapshot_uploads", "immutable_snapshots", "snapshot_view_staging", "snapshot_views"):
                 for column in ("charged_bytes", "charged_inodes"):
                     connection.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+            _drop_v12_schema(connection)
             connection.execute("PRAGMA user_version = 9")
         self.database.initialize()
         with self.database.connect() as connection:

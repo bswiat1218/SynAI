@@ -137,8 +137,18 @@ def _crash_expiry_in_process(data_root, target_name) -> None:
     os._exit(70)
 
 
+def _drop_v12_schema(connection) -> None:
+    """Remove schema-v12 production-task tables so a test can simulate an older database."""
+    for table in (
+        "production_execution_slot", "production_task_operations", "production_task_events",
+        "production_task_approvals", "production_tasks",
+    ):
+        connection.execute(f"DROP TABLE IF EXISTS {table}")
+
+
 def _drop_v10_schema(connection) -> None:
-    """Remove schema-v10 additions so a test can simulate an older database."""
+    """Remove schema-v10 and later additions so a test can simulate an older database."""
+    _drop_v12_schema(connection)
     connection.execute("DROP TABLE IF EXISTS snapshot_commit_journal")
     for table in ("snapshot_uploads", "immutable_snapshots", "snapshot_view_staging", "snapshot_views"):
         if connection.execute(

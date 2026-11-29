@@ -14,8 +14,8 @@ refusals and explicit approvals continue to apply.
 | --- | --- |
 | Core and web | Authenticated single-user Chat, project/device metadata and snapshot storage work; Agent Tasks and Sandboxes are informational, with execution explicitly unavailable. Chat has no tools. |
 | Client Agent | Linux pairing, local binding, preview and per-upload consent exist. There is no patch receipt, preview, application or local write authority. |
-| Planning and agent | `Planner`, `ModelRouter`, `CodingAgentRuntime`, `Tools`, policy, task state, change tracking, checkpoints, verification, bounded repair, review and opt-in memory exist. They are not wired to distributed tasks. An offline test now feeds snapshot context to the existing planner without tools or execution. |
-| Core–Broker | Claims, snapshot grants, fencing and result validation have test-gated implementations; the existing authorizations are synthetic integration-test grants, not production user approvals. There is no production task issuance or Core-side Broker execution adapter. |
+| Planning and agent | `Planner`, `ModelRouter`, `VerificationEngine`, the repair classifier and `ReviewEngine` are reused by the offline Phase 13F-B `ProductionTaskRunner` (`synai/web/task_lifecycle.py`). Repository intelligence goes only through `SnapshotWorker`, and the plan goes through `SnapshotPlanningWorkspace`. The runner is a Core service API with no web route, Chat path or UI control. |
+| Core–Broker | Offline Phase 13F-B implemented: durable SUPERVISED task/approval authority (`synai/web/task_authority.py`, schema v12), production claim hooks in `CoreBrokerAuthority`, and the `BrokerExecutionAdapter` (`synai/web/broker_adapter.py`). These are verified only against a deterministic Broker double. The only production transport is `DisabledBrokerTransport`; there is no real mTLS client transport, Broker-side cleanup reconciliation or host evidence. See [Phase 13F-B](../phase-13f-b-production-task-authority.md). |
 | Broker | A restricted service, staged snapshot handling, result validation, operation ledger and rootless Podman adapter exist. Readiness is deliberately refused and the identity-preserving workspace/runtime adapter is unfinished. No verified sandbox has been activated. |
 | Host | This session saw hostname `home-server`, Podman and snap LXD/LXC executables, but the command sandbox hides `/run/user`, cgroup controllers and snap sockets. Version probes failed; the effective host runtime, service identities, LSM, images and storage are **not freshly verified**. Previous host observations are historical. |
 
@@ -164,7 +164,9 @@ existing runtime, stop rather than fall back to host execution or LXD.
    essential evidence below exists. Test fake runtime, failure injection and
    crash boundaries first; then use an explicitly authorized disposable
    host environment for actual runtime acceptance.
-3. **Phase 13F-B authority and adapter.** Add a production Core task
+3. **Phase 13F-B authority and adapter.** *Offline foundation implemented
+   (fake-Broker evidence only; real transport and host acceptance outstanding).*
+   Add a production Core task
    lifecycle and durable approval record bound to project, device/binding,
    exact snapshot/digest, plan/digest, policy, selected model/route, image,
    profile, expiry and operation scope. Connect the existing claim/lease
@@ -189,7 +191,8 @@ existing runtime, stop rather than fall back to host execution or LXD.
    ambiguous legacy objects by operator review. Translate
    only approved structured arguments, with no host-shell fallback.
    Recheck live authority at each consequential operation.
-4. **Agent orchestration.** From an explicitly captured snapshot build bounded
+4. **Agent orchestration.** *Offline runner implemented against the Broker
+   double; first real disposable run blocked on steps 1–2.* From an explicitly captured snapshot build bounded
    context; route a model, produce and validate a plan, persist its provenance
    and wait for an explicit plan decision. Reuse the supervised approval
    gate, policy, checkpoints and task memory without treating historic
@@ -278,4 +281,6 @@ is implied.
 
 **Current decision:** ordinary offline development is **GO**; the actual
 sandbox and full Agent Task flow are **NO-GO** pending implementation,
-independent review, exact host authorization and live evidence.
+independent review, exact host authorization and live evidence. The offline
+Phase 13F-B authority, adapter and runner do not change this: production
+execution stays disabled until the Broker host is qualified.

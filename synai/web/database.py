@@ -10,10 +10,124 @@ from pathlib import Path
 from synai.storage import ConversationStorage, checked_path
 
 
+PRODUCTION_TASK_STATES = (
+    "created", "snapshot_bound", "context_ready", "planned", "awaiting_approval",
+    "approved", "admitted", "executing", "verifying", "repairing", "reviewing",
+    "collecting", "cleanup", "completed", "denied", "failed", "cancelled",
+    "timed_out", "interrupted", "uncertain",
+)
+_STATE_CHECK = ", ".join(f"'{state}'" for state in PRODUCTION_TASK_STATES)
+_PRODUCTION_TASK_SCHEMA = (
+    f"""
+    CREATE TABLE production_tasks (
+        task_id TEXT PRIMARY KEY CHECK(length(task_id) = 32)
+            REFERENCES distributed_tasks(task_id),
+        project_id TEXT NOT NULL REFERENCES logical_projects(project_id),
+        device_id TEXT NOT NULL REFERENCES paired_devices(device_id),
+        binding_id TEXT NOT NULL REFERENCES workspace_bindings(binding_id),
+        snapshot_id TEXT NOT NULL REFERENCES immutable_snapshots(snapshot_id),
+        manifest_digest TEXT NOT NULL CHECK(length(manifest_digest) = 64),
+        principal_digest TEXT NOT NULL CHECK(length(principal_digest) = 64),
+        goal TEXT NOT NULL,
+        goal_digest TEXT NOT NULL CHECK(length(goal_digest) = 64),
+        autonomy_mode TEXT NOT NULL CHECK(autonomy_mode = 'supervised'),
+        policy_version INTEGER NOT NULL CHECK(policy_version > 0),
+        policy_fingerprint TEXT NOT NULL CHECK(length(policy_fingerprint) = 64),
+        target_id TEXT NOT NULL CHECK(length(target_id) = 32),
+        image_digest TEXT NOT NULL CHECK(length(image_digest) = 64),
+        resource_profile TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ({_STATE_CHECK})),
+        state_version INTEGER NOT NULL CHECK(state_version > 0),
+        context_digest TEXT,
+        plan_json TEXT,
+        plan_id TEXT,
+        plan_digest TEXT,
+        route_json TEXT,
+        route_digest TEXT,
+        selected_model TEXT,
+        checkpoint_json TEXT,
+        result_json TEXT,
+        result_digest TEXT,
+        failure_code TEXT,
+        failure_message TEXT,
+        owner_id TEXT,
+        owner_generation INTEGER NOT NULL DEFAULT 0 CHECK(owner_generation >= 0),
+        owner_expires_at INTEGER,
+        creation_key TEXT NOT NULL UNIQUE,
+        request_digest TEXT NOT NULL CHECK(length(request_digest) = 64),
+        revoked_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX production_tasks_project ON production_tasks(project_id, created_at DESC)",
+    """
+    CREATE TABLE production_task_approvals (
+        approval_id TEXT PRIMARY KEY CHECK(length(approval_id) = 32),
+        task_id TEXT NOT NULL REFERENCES production_tasks(task_id),
+        plan_id TEXT NOT NULL,
+        plan_digest TEXT NOT NULL CHECK(length(plan_digest) = 64),
+        scope_json TEXT NOT NULL,
+        scope_digest TEXT NOT NULL CHECK(length(scope_digest) = 64),
+        authority_json TEXT NOT NULL,
+        authority_digest TEXT NOT NULL CHECK(length(authority_digest) = 64),
+        decision TEXT NOT NULL CHECK(decision IN
+            ('pending', 'approved', 'denied', 'expired', 'superseded', 'revoked')),
+        requested_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        decided_at INTEGER,
+        decided_by TEXT,
+        decision_key TEXT UNIQUE
+    )
+    """,
+    "CREATE INDEX production_task_approvals_task ON production_task_approvals(task_id, decision)",
+    """
+    CREATE TABLE production_task_events (
+        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL REFERENCES production_tasks(task_id),
+        state_version INTEGER NOT NULL,
+        from_state TEXT NOT NULL,
+        to_state TEXT NOT NULL,
+        owner_generation INTEGER NOT NULL,
+        event_key TEXT NOT NULL UNIQUE,
+        detail_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE(task_id, state_version)
+    )
+    """,
+    """
+    CREATE TABLE production_task_operations (
+        operation_id TEXT PRIMARY KEY CHECK(length(operation_id) = 32),
+        task_id TEXT NOT NULL REFERENCES production_tasks(task_id),
+        sequence INTEGER NOT NULL CHECK(sequence > 0),
+        kind TEXT NOT NULL,
+        arguments_digest TEXT NOT NULL CHECK(length(arguments_digest) = 64),
+        step_id TEXT,
+        owner_generation INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN
+            ('intent', 'claimed', 'dispatched', 'completed', 'failed', 'uncertain', 'refused')),
+        claim_id TEXT,
+        result_digest TEXT,
+        error_code TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(task_id, sequence)
+    )
+    """,
+    """
+    CREATE TABLE production_execution_slot (
+        slot INTEGER PRIMARY KEY CHECK(slot = 1),
+        task_id TEXT NOT NULL REFERENCES production_tasks(task_id),
+        acquired_at INTEGER NOT NULL
+    )
+    """,
+)
+
+
 class MetadataDatabase:
     """Private, versioned browser-service metadata, separate from conversation history."""
 
-    SCHEMA_VERSION = 11
+    SCHEMA_VERSION = 12
 
     def __init__(self, data_root: Path) -> None:
         self.storage = ConversationStorage(data_root)
@@ -30,7 +144,7 @@ class MetadataDatabase:
                 raise ValueError("Web metadata must be a private regular file owned by this user")
         with self.connect() as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, self.SCHEMA_VERSION}:
+            if version not in {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, self.SCHEMA_VERSION}:
                 raise ValueError("Unsupported web metadata schema version")
             if version == 0:
                 connection.executescript(
@@ -131,6 +245,9 @@ class MetadataDatabase:
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version == 10:
                 self._migrate_to_snapshot_recovery_v11(connection)
+                current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if current_version == 11:
+                self._migrate_to_production_tasks_v12(connection)
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if current_version != self.SCHEMA_VERSION:
                 raise ValueError("Web metadata migration did not reach the current schema version")
@@ -601,6 +718,21 @@ class MetadataDatabase:
                 "ALTER TABLE snapshot_commit_journal ADD COLUMN recovery_contents_json TEXT",
             )
             connection.execute("PRAGMA user_version = 11")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
+    @staticmethod
+    def _migrate_to_production_tasks_v12(connection: sqlite3.Connection) -> None:
+        connection.execute("BEGIN EXCLUSIVE")
+        try:
+            if connection.execute("PRAGMA user_version").fetchone()[0] != 11:
+                connection.commit()
+                return
+            for statement in _PRODUCTION_TASK_SCHEMA:
+                connection.execute(statement)
+            connection.execute("PRAGMA user_version = 12")
             connection.commit()
         except BaseException:
             connection.rollback()

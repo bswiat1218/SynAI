@@ -1,0 +1,179 @@
+# Phase 13F-B: production task authorization and Core-to-Broker adapter
+
+**Status: offline foundation implemented and tested against a deterministic
+Broker double. Production execution is disabled. Production Broker is NO-GO.**
+
+The only production transport is `DisabledBrokerTransport`, which refuses every
+request before anything is sent. No route, Chat path, UI control or app factory
+constructs the runner, the adapter or the production authority. Broker readiness,
+Podman, host configuration and the client patch path are unchanged. The
+integration-test token gate (`CoreBrokerAuthority.authorize_integration_task`)
+refuses production tasks, and the production path never uses synthetic grants.
+
+## Components
+
+| Module | Responsibility |
+| --- | --- |
+| `synai/web/task_authority.py` — `ProductionTaskAuthority` | Durable SUPERVISED task records and plan approvals; the state machine; owner leases and fencing; the operation journal; the single execution slot; restart recovery and operator reconciliation. |
+| `synai/web/broker_authority.py` — `CoreBrokerAuthority(production_authority=...)` | Existing signed claim/lease/result ledger. For `production_plan_approval` authorizations it calls `ProductionTaskAuthority.check_broker_operation` inside every claim issuance, live-claim validation, running mark and result record transaction. |
+| `synai/web/broker_adapter.py` — `BrokerExecutionAdapter`, `BrokerToolAdapter` | Translates approved structured operations into versioned Broker requests. Classifies outcomes. Verifies reply identity, bounds and durable provenance and the result schema for each operation kind. Maps agent tools onto Broker operations. |
+| `synai/web/task_lifecycle.py` — `ProductionTaskRunner` | Reuses the existing `ModelRouter`, `Planner`, `VerificationEngine`/`classify_failure`, `ReviewEngine` and `AgentPlan` to drive prepare → approval → execute → verify → repair → review → collect → cleanup. |
+| `synai/coding_agent/planner.py` — `SnapshotPlanningWorkspace` | Planner repository/path validation answered only by `SnapshotWorker` queries against the bound immutable manifest. There are no Core `Path` reads. |
+| `synai/web/database.py` schema v12 | `production_tasks`, `production_task_approvals`, `production_task_events`, `production_task_operations`, `production_execution_slot`. |
+
+## Authorization record
+
+A task is created by an authenticated web principal. It is bound to:
+- a logical project, and that project's paired device and binding;
+- an exact `ready` immutable snapshot and its manifest digest;
+- `autonomy_mode = supervised`. `agent` and `autonomous` are refused: they are not plan approval;
+- the policy fingerprint and version;
+- a configured `ExecutionTarget`: target, approved image digest, image profile and resource profile.
+
+Creation is idempotent per principal and key; a conflicting replay is refused.
+
+`prepare` binds the context digest, the validated plan and plan digest, and the
+route (selected models and provenance digest). It then requests approval for a
+derived **scope**:
+- operation kinds;
+- mutable paths, the declared plan paths with per-path kinds: `create` only for
+  paths absent from the manifest, `modify`/`delete` only for paths present in it;
+- the manifest-derived verification checks (exact argv/cwd).
+
+The approval stores an **authority digest** over principal, project, device,
+binding, snapshot, manifest, context, plan, route, policy, target, image and
+profiles, and scope. `_live_authority` recomputes that digest before every
+consequential action: admission, every state advance, every journaled operation
+and every Broker claim phase. A change to any covered field invalidates the
+approval: `approval_authority_changed`, `approval_superseded`,
+`approval_scope_tampered`, `task_route_changed`, `task_policy_changed`,
+`task_target_changed`, revoked or expired binding, device or snapshot.
+
+`decide_approval` has these properties:
+- It is idempotent per decision key.
+- It must come from the same principal digest.
+- It must quote the expected plan digest.
+- It is refused once expired.
+
+`record_plan` supersedes any pending or approved approval.
+
+**Lifetimes:**
+- Approval expiry bounds the decision-to-admission window.
+- At admission, the Broker authorization and lease are fixed to
+  `admission + execution_ttl_seconds`. The default is 1800 s budget plus 300 s
+  cleanup grace, and the runner budget must fit inside it.
+- After admission, live authority requires that the production authorization
+  row is unrevoked and unexpired.
+
+Revocation of the device, binding, snapshot or task closes all Broker authority:
+claims, leases, grants and authorization. Cleanup after revocation is therefore
+the Broker lease monitor's responsibility. That is a host acceptance gate and is
+not proven here.
+
+## State machine
+
+```
+created → snapshot_bound → context_ready → planned → awaiting_approval → approved
+  → admitted → executing → verifying ⇄ repairing (≤2) → reviewing → collecting → cleanup
+  → completed | failed | cancelled | timed_out
+pre-admission: → failed | cancelled | timed_out | denied
+execution: any → uncertain (slot held, Broker authority closed)
+restart before any dispatch: admitted → interrupted
+operator reconciliation only: uncertain → failed
+```
+
+- **Persistence and fencing.** Every transition is version-checked and recorded
+  in `production_task_events`. Owner leases are monotonic generations:
+  - a live lease is never taken over, even by the same owner identity;
+  - an asyncio heartbeat renews the lease during long model calls;
+  - a stale owner cannot act.
+- **Operation journal.** Each Broker operation is journaled as
+  `intent → claimed → dispatched → completed | failed | refused | uncertain`,
+  bound to the owner generation. Only one unresolved operation per task is
+  allowed.
+- **Execution slot.** One global slot limits concurrency to one task. Only
+  states that prove no Broker ownership remains release it, so `uncertain`
+  holds it.
+- **`finish()`.** Requires no unresolved operations, a completed `remove` if
+  `prepare`/`start` completed, and a recorded result for `completed`.
+- **`recover_after_restart()`.** Skips tasks whose owner lease is live. For the
+  others:
+  - `intent` → refused;
+  - `claimed` → claim fenced as failed;
+  - `dispatched` → uncertain;
+  - pre-admission tasks are resumable;
+  - an admitted task with no dispatch → interrupted (slot released);
+  - otherwise → uncertain.
+
+  Nothing is replayed.
+- **`reconcile_uncertain()`.** Operator use. It resolves operations only from
+  Broker results that Core recorded durably under the same completed claim with
+  a valid digest. It releases the slot only when every operation is resolved and
+  removal is proven. It never sends a Broker request.
+
+## Broker adapter
+
+**Claim flow.** Every operation follows these steps:
+1. `begin_operation`: live authority, scope and state kinds, single in-flight, budget.
+2. `issue_claim`: a short-lived Ed25519 claim bound to task, project, snapshot
+   and digest, plan and digest, policy, approval, target, image and profiles,
+   allocation, lease generation and fencing hash, operation id, kind and
+   arguments digest. It is rechecked against the journal and live authority.
+3. `dispatched` is recorded.
+4. The request is submitted.
+5. The reply is validated:
+   - exact envelope keys;
+   - canonical JSON within 2 MiB;
+   - identity that matches the claim;
+   - the durable `broker_task_results` row with the same claim, `completed`
+     state and digest;
+   - an identical result;
+   - the per-kind schema (preimage/postimage digests, verify provenance,
+     collect manifest digest, exact change-entry keys, unique paths).
+
+**Outcome classification:**
+
+| Event | Classification |
+| --- | --- |
+| Transport unavailable before send | `failed` (claim failed) |
+| Rejected before running | `refused`/`failed` |
+| Rejected after running | `uncertain` |
+| Timeout | `uncertain` |
+| Cancellation in flight | `uncertain` |
+| Interrupted communication | `uncertain` |
+| Integrity failure | `uncertain` |
+
+Uncertain operations are never retried. Core never receives a runtime socket.
+`command` is not a production kind. There is no shell-string or local fallback.
+
+**Local-workspace assumptions, reconciled:**
+- `Path` and workspace fingerprint are replaced by manifest-relative validated
+  paths and the snapshot/manifest digest. Core never maps a Core path to a
+  Broker path.
+- Session and backend identity are replaced by the task, claim and allocation
+  identity.
+- Preimages and previews: the expected preimage is enforced by the Broker. The
+  diff shows "preimage not captured" for a file that was never read.
+- Verifier `terminal` operations are replaced by Broker `verify` with an
+  approved argv.
+
+## Supported and unsupported operations
+
+| Agent/Broker operation | Production status |
+| --- | --- |
+| `list_files`, `read_file`, `write_file`, `patch_file`, `delete_file` | Supported through `BrokerToolAdapter`. Paths are validated as relative. Mutations are limited to the approved per-path kinds and carry the expected preimage digest, which is null for a create. |
+| Repository search/symbols/context (`INTELLIGENCE_TOOLS`) | Supported only through `SnapshotWorker` queries on the bound snapshot. |
+| `verify` | Only the approved manifest-derived checks: Python syntax, unittest discovery, pytest. No checks gives `verification_not_passed`, never success. |
+| `prepare`, `start`, `status`, `complete`, `collect`, `cancel`, `terminate`, `remove` | Lifecycle kinds, each gated per state. |
+| `terminal` | **Unsupported.** Model-generated commands are never executed. |
+| `fetch_url` | **Unsupported.** Task containers have no egress. |
+| Broker `command` | **Not representable** in production claims. |
+| Client patch application | **Not implemented** in this milestone. Results set `client_workspace_modified: false`. |
+
+## Verification
+
+The deterministic `tests/broker_double.py` `FakeBroker` mirrors the order of
+`BrokerService.dispatch` checks, and `tests/test_production_tasks.py` drives the
+real authority, claim ledger, adapter and runner through it. This is protocol
+evidence only. **It is not production sandbox, isolation or cleanup evidence.**
+See `docs/development/phase-13-verification.md`.

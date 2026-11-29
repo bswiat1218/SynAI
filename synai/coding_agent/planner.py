@@ -159,15 +159,62 @@ class PlanningWorkspace:
 
 
 @dataclass(frozen=True)
+class SnapshotPlanningWorkspace:
+    """An immutable-snapshot workspace; paths are validated only against its manifest.
+
+    No Core filesystem path is ever inferred for snapshot planning. ``repository``
+    must expose ``query(operation, arguments)`` backed by the supervised worker.
+    """
+
+    manifest_paths: frozenset[str]
+    manifest_digest: str
+    repository: Any | None = None
+    label: str | None = None
+
+    def validate(self) -> None:
+        if (
+            not isinstance(self.manifest_paths, frozenset)
+            or len(self.manifest_paths) > 4096
+            or any(not isinstance(path, str) for path in self.manifest_paths)
+        ):
+            raise ValueError("Snapshot planning manifest is invalid")
+        if not isinstance(self.manifest_digest, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", self.manifest_digest,
+        ):
+            raise ValueError("Snapshot planning manifest digest is invalid")
+        if self.repository is not None and not callable(getattr(self.repository, "query", None)):
+            raise ValueError("Snapshot planning repository must provide bounded queries")
+        if self.label is not None and (
+            not isinstance(self.label, str) or not self.label.strip() or len(self.label) > 128
+        ):
+            raise ValueError("Planning workspace label must be bounded text")
+        for path in self.manifest_paths:
+            _validate_relative_path(path)
+
+    def target_exists(self, relative: str) -> bool:
+        _validate_relative_path(relative)
+        parts = PurePosixPath(relative).parts
+        for index in range(1, len(parts)):
+            if "/".join(parts[:index]) in self.manifest_paths:
+                raise ValueError(f"Plan path parent is not a directory: {relative}")
+        if relative in self.manifest_paths:
+            return True
+        prefix = relative + "/"
+        if any(path.startswith(prefix) for path in self.manifest_paths):
+            raise ValueError(f"Plan target is not a regular file: {relative}")
+        return False
+
+
+@dataclass(frozen=True)
 class PlanningRequest:
     task: str
     context: ContextPackage
     available_capabilities: tuple[PlanOperation, ...]
-    workspace: PlanningWorkspace
+    workspace: PlanningWorkspace | SnapshotPlanningWorkspace
     selected_model: str
     task_metadata: str | None = None
 
-    def validate(self, limits: PlannerLimits) -> Path:
+    def validate(self, limits: PlannerLimits) -> Path | None:
         if not isinstance(self.task, str) or not self.task.strip() or len(self.task) > limits.max_text_length * 4:
             raise ValueError("Planning task must be bounded non-empty text")
         if not isinstance(self.context, ContextPackage):
@@ -203,7 +250,7 @@ class PlanningRequest:
             raise ValueError("Phase 3 context package exceeds configured planner input size")
         if self.context.budget > 1_000_000:
             raise ValueError("Phase 3 context package exceeds planner structural bounds")
-        if not isinstance(self.workspace, PlanningWorkspace):
+        if not isinstance(self.workspace, (PlanningWorkspace, SnapshotPlanningWorkspace)):
             raise ValueError("Planning request requires active workspace metadata")
         root = self.workspace.validate()
         if not isinstance(self.available_capabilities, tuple) or any(
@@ -565,7 +612,11 @@ class Planner:
         root = request.workspace.validate()
         symbol_lookups = 0
         for step in typed[5]:
-            self._validate_step_paths(step, root, errors)
+            self._validate_step_paths(
+                step,
+                request.workspace if isinstance(request.workspace, SnapshotPlanningWorkspace) else root,
+                errors,
+            )
             symbol_lookups = self._validate_symbols(
                 step, request, warnings, symbol_lookups,
             )
@@ -864,13 +915,18 @@ class Planner:
         return values
 
     def _validate_step_paths(
-        self, step: AgentStep, root: Path, errors: list[PlanningIssue],
+        self, step: AgentStep, root: Path | SnapshotPlanningWorkspace,
+        errors: list[PlanningIssue],
     ) -> None:
         create = PlanOperation.CREATE in step.operations
         for path in step.paths:
             try:
                 _validate_relative_path(path)
-                exists = _validate_workspace_target(root, path)
+                exists = (
+                    root.target_exists(path)
+                    if isinstance(root, SnapshotPlanningWorkspace)
+                    else _validate_workspace_target(root, path)
+                )
             except ValueError as exc:
                 errors.append(self._issue(
                     PlanningErrorCode.INVALID_PATH, str(exc), step_id=step.step_id, path=path,
