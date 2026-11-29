@@ -8,7 +8,9 @@ for Core's evidence verification and slot retention, not real-host cleanup evide
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -153,6 +155,177 @@ class SuccessfulRecoveryTests(ReconciliationHarness):
 
 
 class RetainedSlotTests(ReconciliationHarness):
+    def test_worker_custody_blocks_reported_release_even_with_removal_evidence(self):
+        task_id = self.uncertain()
+        removed = self.request(task_id)
+        self.assertTrue(removed["releasable"])
+        self.sql("UPDATE production_tasks SET failure_code = ? WHERE task_id = ?", ("worker_cleanup_unresolved", task_id))
+        view = self.service.inspect(task_id)
+        self.assertIn("worker_cleanup_unresolved", view["remaining_uncertainty"])
+        self.assertIsNone(view["releasable_evidence_id"])
+        self.assertFalse(view["evidence"][-1]["releasable"])
+        with self.assertRaises(DistributedError) as refused:
+            self.decide(task_id, removed["evidence_id"])
+        self.assertEqual(refused.exception.code, "worker_cleanup_unresolved")
+        self.assertEqual(self.slot_holder(), task_id)
+
+    def test_worker_custody_prevents_new_evidence_from_claiming_release(self):
+        task_id = self.uncertain()
+        self.sql("UPDATE production_tasks SET failure_code = ? WHERE task_id = ?", ("restart_execution_unresolved", task_id))
+        removed = self.request(task_id)
+        self.assertFalse(removed["releasable"])
+        self.assertEqual(removed["error_code"], "worker_cleanup_unresolved")
+        self.assertIsNone(self.service.inspect(task_id)["releasable_evidence_id"])
+        self.assertEqual(self.slot_holder(), task_id)
+
+    def test_live_owner_makes_previously_valid_evidence_unreleasable(self):
+        task_id = self.uncertain()
+        removed = self.request(task_id)
+        self.assertTrue(removed["releasable"])
+        self.sql("UPDATE production_tasks SET owner_expires_at = ? WHERE task_id = ?", (int(time.time()) + 60, task_id))
+        view = self.service.inspect(task_id)
+        self.assertIsNone(view["releasable_evidence_id"])
+        self.assertFalse(view["evidence"][-1]["releasable"])
+        self.assertIn("task_owner_conflict", view["remaining_uncertainty"])
+        with self.assertRaises(DistributedError) as refused:
+            self.decide(task_id, removed["evidence_id"])
+        self.assertEqual(refused.exception.code, "task_owner_conflict")
+        self.assertEqual(self.slot_holder(), task_id)
+
+    def test_expiry_is_checked_after_acquiring_the_decision_transaction(self):
+        task_id = self.uncertain()
+        removed = self.request(task_id)
+        transaction = self.tasks.transaction
+
+        @contextlib.contextmanager
+        def delayed_transaction():
+            with transaction() as connection:
+                self.offset = task_reconciliation.DECISION_WINDOW_SECONDS + 1
+                yield connection
+
+        with mock.patch.object(self.tasks, "transaction", side_effect=delayed_transaction):
+            with self.assertRaises(DistributedError) as refused:
+                self.decide(task_id, removed["evidence_id"])
+        self.assertEqual(refused.exception.code, "reconciliation_evidence_expired")
+        self.assertEqual(self.slot_holder(), task_id)
+
+    def test_decision_rechecks_expiry_after_a_real_sqlite_lock_wait(self):
+        task_id = self.uncertain()
+        removed = self.request(task_id)
+        connect = self.database.connect
+        begin_attempted = threading.Event()
+        finished = threading.Event()
+        outcome: list[object] = []
+
+        @contextlib.contextmanager
+        def observable_connection():
+            with connect() as connection:
+                connection.set_trace_callback(
+                    lambda statement: begin_attempted.set() if statement == "BEGIN IMMEDIATE" else None,
+                )
+                yield connection
+
+        def decide():
+            try:
+                outcome.append(self.decide(task_id, removed["evidence_id"]))
+            except DistributedError as exc:
+                outcome.append(exc)
+            finally:
+                finished.set()
+
+        with self.database.connect() as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            with mock.patch.object(self.database, "connect", side_effect=observable_connection):
+                worker = threading.Thread(target=decide)
+                worker.start()
+                try:
+                    self.assertTrue(begin_attempted.wait(5))
+                    self.assertFalse(finished.is_set())
+                    self.offset = task_reconciliation.DECISION_WINDOW_SECONDS + 1
+                finally:
+                    blocker.commit()
+                    worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], DistributedError)
+        self.assertEqual(outcome[0].code, "reconciliation_evidence_expired")
+        self.assertEqual(self.slot_holder(), task_id)
+
+    def test_evidence_age_is_checked_after_acquiring_the_recording_transaction(self):
+        task_id = self.uncertain()
+        transaction = self.tasks.transaction
+        entered = 0
+
+        @contextlib.contextmanager
+        def delayed_recording():
+            nonlocal entered
+            with transaction() as connection:
+                entered += 1
+                if entered == 2:
+                    self.offset = task_reconciliation.MAX_EVIDENCE_AGE_SECONDS + 1
+                yield connection
+
+        with mock.patch.object(self.tasks, "transaction", side_effect=delayed_recording):
+            outcome = self.request(task_id)
+        self.assertFalse(outcome["releasable"])
+        self.assertEqual(outcome["error_code"], "evidence_stale")
+        self.assertEqual(self.slot_holder(), task_id)
+
+    def test_evidence_age_is_rechecked_after_conflict_validation(self):
+        task_id = self.uncertain()
+        conflict = self.service._record_conflict
+
+        def expire_during_conflict(*args):
+            result = conflict(*args)
+            self.offset = task_reconciliation.MAX_EVIDENCE_AGE_SECONDS + 1
+            return result
+
+        with mock.patch.object(self.service, "_record_conflict", side_effect=expire_during_conflict):
+            outcome = self.request(task_id)
+        self.assertFalse(outcome["releasable"])
+        self.assertEqual(outcome["error_code"], "evidence_stale")
+        self.assertEqual(self.slot_holder(), task_id)
+
+    def test_expiry_is_rechecked_after_evidence_validation(self):
+        task_id = self.uncertain()
+        removed = self.request(task_id)
+        validate = self.service._release_refusal
+
+        def expire_during_validation(*args):
+            result = validate(*args)
+            self.offset = task_reconciliation.DECISION_WINDOW_SECONDS + 1
+            return result
+
+        with mock.patch.object(self.service, "_release_refusal", side_effect=expire_during_validation):
+            with self.assertRaises(DistributedError) as refused:
+                self.decide(task_id, removed["evidence_id"])
+        self.assertEqual(refused.exception.code, "reconciliation_evidence_expired")
+        self.assertEqual(self.slot_holder(), task_id)
+
+    def test_inspection_bounds_history_and_does_not_claim_eligibility_when_truncated(self):
+        task_id = self.uncertain()
+        self.request(task_id, mode="inspect")
+        removed = self.request(task_id)
+        self.assertTrue(removed["releasable"])
+        with mock.patch.object(task_reconciliation, "MAX_HISTORY_ROWS", 1):
+            view = self.service.inspect(task_id)
+        self.assertEqual(len(view["requests"]), 1)
+        self.assertEqual(len(view["evidence"]), 1)
+        self.assertTrue(view["history_truncated"]["requests"])
+        self.assertTrue(view["history_truncated"]["evidence"])
+        self.assertIn("reconciliation_history_exceeds_inspection_limit", view["remaining_uncertainty"])
+        self.assertIsNone(view["releasable_evidence_id"])
+        self.assertEqual(self.slot_holder(), task_id)
+
+    def test_pre_admission_unresolved_worker_is_visible_in_inspection(self):
+        task_id = self.create()
+        owner = self.tasks.acquire_owner(task_id, "0b" * 16)
+        self.tasks.mark_pre_admission_worker_unresolved(owner)
+        view = self.service.inspect(task_id)
+        self.assertEqual(view["state"], "created")
+        self.assertIn("worker_cleanup_unresolved", view["remaining_uncertainty"])
+        self.assertIsNone(view["releasable_evidence_id"])
+
     def test_unsuccessful_cleanup_never_releases_the_slot(self):
         task_id = self.uncertain()
         for fault, observed in (
@@ -474,6 +647,7 @@ class OperatorRouteTests(ReconciliationHarness):
 
         view = self.client.get(self.path(task_id))
         self.assertEqual(view.status_code, 200)
+        self.assertEqual(view.headers["cache-control"], "no-store")
         self.assertIn("allocation_removal_unproven", view.json()["remaining_uncertainty"])
         inspected = self.client.post(self.path(task_id, "/evidence"),
                                      json={**body, "mode": "inspect"}, headers=self.headers).json()

@@ -1715,10 +1715,13 @@ def create_app(
     )
     async def inspect_task_reconciliation(
         task_id: str,
+        response: Response,
         _: AuthenticatedSession = Depends(current_session),
         current: WebServices = Depends(services_from),
     ) -> dict[str, Any]:
-        return reconciliation_service(current).inspect(task_id)
+        result = reconciliation_service(current).inspect(task_id)
+        response.headers["Cache-Control"] = "no-store"
+        return result
 
     @router.post(
         "/api/v1/operator/production-tasks/{task_id}/reconciliation/evidence",

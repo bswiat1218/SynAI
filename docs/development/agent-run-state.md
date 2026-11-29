@@ -1,5 +1,48 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Phase 13F-E supervision continuation — 2026-11-29T07:27Z
+
+- **Baseline/scope.** Started from clean local `main` at
+  `583e3edba5208039e982f282ef492fe6f618130e`. Offline changes only; no host,
+  Podman, production or deployment authorization. See
+  [13F-E](../phase-13f-e-agent-tasks.md) and
+  [verification](phase-13-verification.md).
+- **Changes.** Workbench event history now has bounded 200-event pagination,
+  validates task identity and contiguous versions, and disables mutations
+  while the selected page is unavailable. Reconciliation inspection now
+  reports unresolved worker custody and revalidates whether evidence can
+  actually release; new evidence does not claim releaseability when custody is
+  unproven. Inspection GET is no-store. Schema v15 adds history indexes and
+  inspection limits history to 50 records with explicit truncation; eligibility
+  is not evaluated when earlier requests exist. Reconciliation samples and
+  rechecks freshness after lock acquisition and before recording or settlement.
+- **Evidence.** Python 3.12.3 task/API/reconciliation/OpenAPI:
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_task_reconciliation
+  tests.test_production_tasks tests.test_web_production_tasks
+  tests.test_web_openapi tests.test_web_distributed tests.test_web_foundation`:
+  235 passed. Two later lock-contention and query-plan cases passed separately.
+  `cd web && npm run typecheck && npm test -- --reporter=dot && npm run
+  build`: passed, 24 tests. An earlier frontend test failed due to an overly
+  broad mock-request assertion; it was corrected and the complete frontend
+  command reran successfully.
+- **Review and open work.** A focused static security review found the existing
+  operator routes authorize any authenticated session for a known task ID;
+  no project entitlement or separate operator role exists. Global discovery
+  would expand cross-session/project access, so it remains unimplemented.
+  Complete history validation on evidence/decision remains unbounded under a
+  write transaction; the inspection limit is conservative, not a fix for it.
+  The focused review found no new issue in its final recheck; the lock test
+  observes `BEGIN IMMEDIATE` while a separate connection holds the write lock,
+  but cannot prove the SQLite call actually slept. Independent reviewer model
+  identity was not verified.
+  Worker-custody proof and settlement, separately authorized cleanup under
+  target drift, project-isolation review of operator routes, independently
+  verified model review, full discovery and runtime qualification remain open.
+  No live host evidence is implied.
+- **Next action.** Complete the focused review of these reconciliation changes;
+  design a trusted project/operator boundary and independent worker custody
+  before enabling cross-session discovery or production execution.
+
 ## Phase 13F-E profile pin continuation — 2026-11-29T07:16Z
 
 - **Baseline.** Continued from clean local commit

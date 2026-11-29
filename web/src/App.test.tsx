@@ -157,6 +157,66 @@ describe("SynAI web foundation", () => {
     expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes("production-tasks") && options?.method === "POST")).toHaveLength(2);
   });
 
+  it.each([false, true])("paginates bounded event history and rejects a foreign page: %s", async (foreign) => {
+    const project = "a".repeat(32);
+    const task = "b".repeat(32);
+    const snapshot = "c".repeat(32);
+    const pendingPage: { release?: () => void } = {};
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+        schema_version: 1, admission_available: true, execution_available: true, targets: [],
+      });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [{
+        task_id: task, project_id: project, snapshot_id: snapshot, state: "executing", state_version: 201, failure_code: null,
+      }] });
+      if (url.includes("/events?")) {
+        const second = url.includes("after_version=200");
+        const response = {
+          task_id: foreign && second ? "d".repeat(32) : task, project_id: project, state_version: 201,
+          has_more: !second, events: Array.from({ length: second ? 1 : 200 }, (_, i) => ({
+            state_version: second ? 201 : i + 1, to_state: "executing",
+          })),
+        };
+        if (second && !foreign) return new Promise<Response>((resolve) => {
+          pendingPage.release = () => resolve(jsonResponse(response));
+        });
+        return jsonResponse(response);
+      }
+      if (url.endsWith(`/production-tasks/${task}`)) return jsonResponse({
+        task_id: task, project_id: project, snapshot_id: snapshot, state: "executing", state_version: 201,
+        target_id: "target", failure_code: null, plan: null, approval: null, route_models: {}, progress: {}, result: null,
+      });
+      throw new Error(`Unexpected request: ${url} ${init?.method ?? "GET"}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    expect(await screen.findByText("v200 · executing")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Next events" }));
+    if (foreign) {
+      expect(await screen.findByText(/Task response has the wrong identity/)).toBeInTheDocument();
+      expect(screen.queryByText("v201 · executing")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Cancel task" })).toBeDisabled();
+      await userEvent.click(screen.getByRole("button", { name: "Previous events" }));
+      expect(await screen.findByText("v200 · executing")).toBeInTheDocument();
+    } else {
+      await waitFor(() => expect(pendingPage.release).toBeDefined());
+      expect(screen.getByRole("button", { name: "Cancel task" })).toBeDisabled();
+      pendingPage.release?.();
+      expect(await screen.findByText("v201 · executing")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Next events" })).toBeDisabled();
+      await userEvent.click(screen.getByRole("button", { name: "Previous events" }));
+      expect(await screen.findByText("v200 · executing")).toBeInTheDocument();
+    }
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("production-tasks"))
+      .every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
+  });
+
   it.each([
     ["repairing", null, "Repairing"],
     ["failed", "repair_attempts_exhausted", "Verification failed"],

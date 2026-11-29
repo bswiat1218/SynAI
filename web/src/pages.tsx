@@ -1235,7 +1235,8 @@ function taskStateLabel(state: string, failure: string | null) {
 function TaskInspection({ projectId, taskId, enabled, onChange }: { projectId: string; taskId: string; enabled: boolean; onChange: () => void }) {
   const auth = useAuth();
   const [detail, setDetail] = useState<ProductionTaskDetailResponse | null>(null);
-  const [events, setEvents] = useState<ProductionTaskEventsResponse | null>(null);
+  const [eventPage, setEventPage] = useState<{ cursor: number; history: ProductionTaskEventsResponse } | null>(null);
+  const [eventCursor, setEventCursor] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1258,17 +1259,21 @@ function TaskInspection({ projectId, taskId, enabled, onChange }: { projectId: s
         const [next, history] = await Promise.race([
           Promise.all([
             apiRequest<ProductionTaskDetailResponse>(path, { signal: current.signal }),
-            apiRequest<ProductionTaskEventsResponse>(`${path}/events?limit=200`, { signal: current.signal }),
+            apiRequest<ProductionTaskEventsResponse>(`${path}/events?after_version=${eventCursor}&limit=200`, { signal: current.signal }),
           ]),
           timeout,
         ]);
         if (!active) return;
         if (next.task_id !== taskId || next.project_id !== projectId || history.task_id !== taskId || history.project_id !== projectId) throw new Error("Task response has the wrong identity.");
+        const lastVersion = history.events.at(-1)?.state_version ?? eventCursor;
         if ((latest.current && next.state_version < latest.current.state_version) || history.state_version !== next.state_version
-          || history.events.some((event, index) => event.state_version !== index + 1)) throw new Error("A stale or inconsistent task update was rejected.");
+          || history.events.length > 200 || history.events.some((event, index) => event.state_version !== eventCursor + index + 1)
+          || lastVersion > history.state_version || (history.has_more ? history.events.length !== 200 || lastVersion >= history.state_version : lastVersion !== history.state_version)) {
+          throw new Error("A stale or inconsistent task update was rejected.");
+        }
         latest.current = next;
         setDetail(next);
-        setEvents(history);
+        setEventPage({ cursor: eventCursor, history });
         setError(null);
       } catch (cause) {
         if (active) setError(cause instanceof Error ? cause.message : "Task detail could not be loaded.");
@@ -1279,10 +1284,10 @@ function TaskInspection({ projectId, taskId, enabled, onChange }: { projectId: s
     };
     void poll();
     return () => { active = false; controller?.abort(); window.clearTimeout(requestTimer); window.clearTimeout(timer); };
-  }, [path, projectId, taskId, revision]);
+  }, [path, projectId, taskId, revision, eventCursor]);
 
   const action = async (command: "prepare" | "execute" | "cancel" | "approve" | "deny") => {
-    if (!detail || detail.cancellation_requested || detail.failure_code === "worker_cleanup_unresolved" || error || !enabled || !auth.csrfToken || busy) return;
+    if (!detail || eventPage?.cursor !== eventCursor || detail.cancellation_requested || detail.failure_code === "worker_cleanup_unresolved" || error || !enabled || !auth.csrfToken || busy) return;
     const approval = detail.approval;
     if ((command === "approve" || command === "deny") && (!approval || approval.decision !== "pending" || detail.state !== "awaiting_approval" || !detail.plan || approval.expires_at * 1000 <= Date.now())) return;
     if (command === "approve" && (!detail.image_profile_id || approval?.image_profile_id !== detail.image_profile_id)) return;
@@ -1314,7 +1319,8 @@ function TaskInspection({ projectId, taskId, enabled, onChange }: { projectId: s
     && detail.approval.expires_at * 1000 > Date.now() && detail.state === "awaiting_approval" && !!detail.plan;
   const approvalReady = decisionReady && !!detail?.image_profile_id && detail.approval?.image_profile_id === detail.image_profile_id;
   const cancellable = !!detail && ["created", "snapshot_bound", "context_ready", "planned", "awaiting_approval", "approved", "admitted", "executing", "verifying", "repairing", "reviewing", "collecting"].includes(detail.state);
-  const unavailable = !detail || detail.cancellation_requested || detail.failure_code === "worker_cleanup_unresolved"
+  const events = eventPage?.cursor === eventCursor ? eventPage.history : null;
+  const unavailable = !detail || !events || detail.cancellation_requested || detail.failure_code === "worker_cleanup_unresolved"
     || !!error || !enabled || !auth.csrfToken || busy;
   const pendingCancellation = !!detail?.cancellation_requested && !["cancelled", "failed", "timed_out", "completed"].includes(detail.state);
   const statusTitle = detail?.state === "uncertain" ? taskStateLabel(detail.state, detail.failure_code)
@@ -1351,7 +1357,12 @@ function TaskInspection({ projectId, taskId, enabled, onChange }: { projectId: s
       <h3>Progress, verification, repair and review</h3>
       <pre className="task-json">{JSON.stringify(detail.progress, null, 2)}</pre>
       <h3>Durable events</h3>
-      {events && <><ul className="compact-list">{events.events.map((event) => <li key={event.state_version}>v{event.state_version} · {event.to_state}{event.repair_attempt ? ` · repair ${event.repair_attempt}` : ""}</li>)}</ul>{events.has_more && <p className="small-note">Only the first 200 events are shown; the API supports version-cursor pagination.</p>}</>}
+      {!events && <p className="small-note">{error ? "Event page unavailable." : "Loading event page…"}</p>}
+      {events && <ul className="compact-list">{events.events.map((event) => <li key={event.state_version}>v{event.state_version} · {event.to_state}{event.repair_attempt ? ` · repair ${event.repair_attempt}` : ""}</li>)}</ul>}
+      <div className="task-actions">
+        <Button type="button" variant="secondary" disabled={eventCursor === 0} onClick={() => { setEventPage(null); setEventCursor(Math.max(0, eventCursor - 200)); }}>Previous events</Button>
+        <Button type="button" variant="secondary" disabled={!events?.has_more || !!error} onClick={() => { setEventPage(null); setEventCursor(events?.events.at(-1)?.state_version ?? eventCursor); }}>Next events</Button>
+      </div>
       <h3>Final result and bounded diff</h3>
       {detail.state === "completed" && detail.result
         ? <>{detail.result.diff_incomplete !== false && <StatusMessage tone="warning" title="Diff completeness unknown">The diff may not show all changes; a postimage preview is not an applicable patch.</StatusMessage>}{detail.result.diff_truncated === true && <StatusMessage tone="warning" title="Diff truncated">Only bounded output is shown.</StatusMessage>}<pre className="task-json">{JSON.stringify({ ...detail.result, diff: undefined }, null, 2)}</pre><pre className="task-json">{typeof detail.result.diff === "string" ? detail.result.diff : "Diff unavailable."}</pre></>

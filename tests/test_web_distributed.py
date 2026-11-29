@@ -2702,6 +2702,42 @@ class DistributedFoundationTests(unittest.TestCase):
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], MetadataDatabase.SCHEMA_VERSION)
         self.assertLessEqual(reconciliation | {"production_tasks", "production_execution_slot"}, tables)
 
+    def test_v14_database_gains_reconciliation_history_indexes(self) -> None:
+        with self.database.connect() as connection:
+            connection.execute("DROP INDEX production_reconciliation_decisions_task")
+            connection.execute("DROP INDEX production_reconciliation_evidence_task")
+            connection.execute("PRAGMA user_version = 14")
+        self.database.initialize()
+        with self.database.connect() as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], MetadataDatabase.SCHEMA_VERSION)
+            plan = connection.execute(
+                "EXPLAIN QUERY PLAN SELECT evidence_id FROM production_reconciliation_decisions "
+                "WHERE task_id = ? ORDER BY decided_at DESC, rowid DESC LIMIT 51",
+                ("a" * 32,),
+            ).fetchall()
+            evidence_plan = connection.execute(
+                "EXPLAIN QUERY PLAN SELECT e.*, r.lease_generation FROM production_reconciliation_evidence e "
+                "JOIN production_reconciliation_requests r ON r.request_id = e.request_id "
+                "WHERE r.task_id = ? AND r.lease_generation >= ? AND e.task_id = r.task_id "
+                "ORDER BY r.lease_generation DESC LIMIT 50",
+                ("a" * 32, 0),
+            ).fetchall()
+            history_plan = connection.execute(
+                "EXPLAIN QUERY PLAN SELECT evidence_json FROM production_reconciliation_evidence WHERE task_id = ?",
+                ("a" * 32,),
+            ).fetchall()
+        self.assertTrue(any("production_reconciliation_decisions_task" in row["detail"] for row in plan))
+        self.assertFalse(any("USE TEMP B-TREE" in row["detail"] for row in evidence_plan), evidence_plan)
+        self.assertTrue(any(
+            "SEARCH r" in row["detail"] and "task_id=?" in row["detail"] and "lease_generation>?" in row["detail"]
+            for row in evidence_plan
+        ), evidence_plan)
+        self.assertTrue(any(
+            "SEARCH e" in row["detail"] and "request_id=?" in row["detail"]
+            for row in evidence_plan
+        ), evidence_plan)
+        self.assertTrue(any("production_reconciliation_evidence_task" in row["detail"] for row in history_plan))
+
     def test_snapshot_staging_schema_upgrade_preserves_existing_snapshots(self) -> None:
         adapter = self.open_test_snapshot(b"pass")
         snapshot_id = str(adapter.status["snapshot_id"])

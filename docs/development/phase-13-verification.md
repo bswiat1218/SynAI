@@ -6,6 +6,40 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Phase 13F-E supervision continuation — 2026-11-29
+
+The workbench now pages durable events in batches of 200, rejecting foreign or
+inconsistent page versions and disabling actions while a page is unavailable.
+Reconciliation inspection reports unresolved worker custody and revalidates
+release eligibility against current durable state. It no longer presents new
+removal evidence as releasable when worker custody is unproven; the read
+response is `no-store`. Schema v15 adds task-history indexes. Inspection is
+limited to the latest 50 requests and decisions, and corresponding evidence;
+it conservatively does not evaluate releaseability when history is truncated.
+Evidence and decision freshness are checked after lock acquisition and again
+before recording or settlement.
+
+Python 3.12.3 task/API/reconciliation/OpenAPI/distributed/foundation batch:
+235 passed; two later actual SQLite lock-contention and indexed-query-plan
+tests passed separately. The lock test traces `BEGIN IMMEDIATE` while a
+separate write lock is held; scheduling means it does not prove SQLite slept.
+Frontend typecheck, 24 tests and production build passed. An earlier frontend
+run failed on a too-broad test mock assertion; it passed after correction.
+No live Broker or host isolation was tested.
+
+A focused static security review found that existing operator reconciliation
+routes accept known IDs from any authenticated session, without a separate
+operator role or project entitlement. A global discovery endpoint would expand
+cross-session/project exposure and was not added. Independent worker-custody
+proof, exact-allocation cleanup under authority drift, operator project
+isolation, independent-model review and runtime qualification remain open.
+Complete evidence-history validation during recording and decision still
+performs unbounded work under a write transaction and needs a bounded,
+fail-closed design; the inspection limit does not fix that pre-existing risk.
+The focused review found no new issue in its final recheck; independent reviewer
+model identity was not verified.
+Production execution remains **NO-GO**.
+
 ## Phase 13F-E creation-profile pin — 2026-11-29
 
 Schema v14 pins the target image profile at creation; pre-existing tasks

@@ -52,7 +52,13 @@ unresolved worker cleanup. Existing reconciliation routes remain separately
 gated. Target/profile drift after allocation can also prevent normal `remove`;
 it must be treated as uncertain, not as proven containment. A separately
 authorized exact-allocation cleanup path remains required. No original project
-files are modified.
+files are modified. Reconciliation inspection rechecks evidence against the
+current release gates and explicitly reports unresolved worker custody; Broker
+removal evidence alone cannot make such a task releasable. Inspection returns
+the latest 50 requests and decisions, and evidence from those requests, with
+truncation flags. When earlier requests exist, inspection does not evaluate
+release eligibility; an explicit decision still independently validates the
+complete durable evidence history. Metadata schema v15 adds history indexes.
 
 Results and diffs are bounded. A missing captured preimage is explicitly
 marked incomplete, with a bounded postimage preview rather than an applicable
@@ -66,14 +72,18 @@ snapshot and target selection, an unsent local goal draft, validated-plan
 review and supervised controls, durable progress, verification, repair,
 review, result/diff and reconciliation links. It polls sequentially with
 bounded request timeouts, rejects mismatched or stale identities/versions,
-and disables actions during errors or under NO-GO. The events panel currently
-shows the first 200 events and points to API pagination. Chat remains tool-free.
+and disables actions during errors or under NO-GO. The events panel paginates
+in bounded pages of 200 and verifies task identity and version continuity.
+Chat remains tool-free.
 
 Task ownership is bound to the creating browser session. A new login cannot
 discover the earlier session's tasks through the listing, even when the slot
-remains held. The existing reconciliation route accepts a known task ID but
-there is no separately authorized operator discovery surface. Single-operator
-session authentication is not a separate operator role.
+remains held. The existing reconciliation route accepts a known task ID from
+any authenticated session and can expose a richer operator view across
+sessions and projects. There is no separate operator role or trusted project
+entitlement; global discovery would enlarge that access and is not provided.
+The existing operator routes must be reviewed against any project-isolation
+requirements before deployment.
 
 The controlled integration and UI tests are not live-host proof. The unresolved
 worker-custody/settlement and exact-allocation cleanup paths, cross-login operator

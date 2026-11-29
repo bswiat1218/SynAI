@@ -42,6 +42,7 @@ REQUEST_LIFETIME_SECONDS = 60
 # Releasable evidence must be acted on promptly; afterwards a fresh Broker observation is required.
 DECISION_WINDOW_SECONDS = 900
 MAX_AUDIT_ROWS = 50
+MAX_HISTORY_ROWS = 50
 _HASH = re.compile(r"[a-f0-9]{64}\Z")
 _ID = re.compile(r"[a-f0-9]{32}\Z")
 _KEY = re.compile(r"[A-Za-z0-9_-]{16,128}\Z")
@@ -86,9 +87,10 @@ class TaskReconciliationService:
     # -- read-only inspection -------------------------------------------------------------
 
     def inspect(self, task_id: str) -> dict[str, Any]:
-        now = self._now()
         with self.database.connect() as connection:
+            connection.execute("BEGIN")
             row = self.tasks._task(connection, task_id)
+            now = self._now()
             authorization = connection.execute(
                 "SELECT allocation_id, snapshot_digest, image_digest, resource_profile_id, revoked_at "
                 "FROM broker_task_authorizations WHERE task_id = ?",
@@ -104,40 +106,76 @@ class TaskReconciliationService:
                 "ORDER BY issued_at, rowid",
                 (task_id,),
             )]
-            requests = [dict(item) for item in connection.execute(
+            request_rows = connection.execute(
                 "SELECT request_id, mode, lease_generation, state, error_code, requested_by, created_at, updated_at "
-                "FROM production_reconciliation_requests WHERE task_id = ? ORDER BY lease_generation",
-                (task_id,),
-            )]
-            evidence = [self._evidence_summary(item) for item in connection.execute(
+                "FROM production_reconciliation_requests WHERE task_id = ? ORDER BY lease_generation DESC LIMIT ?",
+                (task_id, MAX_HISTORY_ROWS + 1),
+            ).fetchall()
+            requests = [dict(item) for item in reversed(request_rows[:MAX_HISTORY_ROWS])]
+            requests_truncated = len(request_rows) > MAX_HISTORY_ROWS
+            earliest_generation = requests[0]["lease_generation"] if requests else 0
+            evidence_page = connection.execute(
                 "SELECT e.*, r.lease_generation FROM production_reconciliation_evidence e "
                 "JOIN production_reconciliation_requests r ON r.request_id = e.request_id "
-                "WHERE e.task_id = ? ORDER BY r.lease_generation",
-                (task_id,),
-            )]
-            decisions = [dict(item) for item in connection.execute(
+                "WHERE r.task_id = ? AND r.lease_generation >= ? AND e.task_id = r.task_id "
+                "ORDER BY r.lease_generation DESC LIMIT ?",
+                (task_id, earliest_generation, MAX_HISTORY_ROWS),
+            ).fetchall()
+            evidence_rows = list(reversed(evidence_page))
+            refusals: dict[str, str] = {}
+            for item in evidence_rows:
+                refusal = None
+                if item["releasable"]:
+                    if not requests or item["request_id"] != requests[-1]["request_id"]:
+                        refusal = "reconciliation_evidence_superseded"
+                    elif requests_truncated:
+                        refusal = "reconciliation_history_exceeds_inspection_limit"
+                    elif self.broker_identity is None:
+                        refusal = "broker_identity_unpinned"
+                    elif not hmac.compare_digest(item["peer_identity"], self.broker_identity):
+                        refusal = "broker_identity_mismatch"
+                    else:
+                        refusal = self._release_refusal(connection, row, item, self._now())
+                        if refusal is None and not 0 <= self._now() - item["received_at"] <= DECISION_WINDOW_SECONDS:
+                            refusal = "reconciliation_evidence_expired"
+                if refusal is not None:
+                    refusals[item["evidence_id"]] = refusal
+            decision_rows = connection.execute(
                 "SELECT evidence_id, decision, decided_by, decided_at FROM production_reconciliation_decisions "
-                "WHERE task_id = ? ORDER BY decided_at, rowid",
-                (task_id,),
-            )]
-            audit = [
-                {**dict(item), "detail": json.loads(item["detail_json"])}
-                for item in connection.execute(
-                    "SELECT audit_id, actor, action, detail_json, created_at FROM production_reconciliation_audit "
-                    "WHERE task_id = ? ORDER BY audit_id DESC LIMIT ?",
-                    (task_id, MAX_AUDIT_ROWS),
-                )
-            ]
+                "WHERE task_id = ? ORDER BY decided_at DESC, rowid DESC LIMIT ?",
+                (task_id, MAX_HISTORY_ROWS + 1),
+            ).fetchall()
+            audit_rows = connection.execute(
+                "SELECT audit_id, actor, action, detail_json, created_at FROM production_reconciliation_audit "
+                "WHERE task_id = ? ORDER BY audit_id DESC LIMIT ?",
+                (task_id, MAX_AUDIT_ROWS),
+            ).fetchall()
             slot = connection.execute(
                 "SELECT task_id FROM production_execution_slot WHERE slot = 1",
             ).fetchone()
+        evidence = []
+        for item in evidence_rows:
+            summary = self._evidence_summary(item)
+            if item["evidence_id"] in refusals:
+                summary["releasable"] = False
+                summary["refusal_code"] = refusals[item["evidence_id"]]
+            evidence.append(summary)
+        decisions = [dict(item) for item in reversed(decision_rows[:MAX_HISTORY_ROWS])]
+        audit = [{**dict(item), "detail": json.loads(item["detail_json"])} for item in audit_rows]
         for item in audit:
             item.pop("detail_json")
+        now = self._now()
+        for item in evidence:
+            if item["releasable"] and not 0 <= now - item["received_at"] <= DECISION_WINDOW_SECONDS:
+                item["releasable"] = False
+                item["refusal_code"] = "reconciliation_evidence_expired"
         latest = requests[-1] if requests else None
         live_owner = row["owner_expires_at"] is not None and row["owner_expires_at"] > now
         unresolved = [item for item in operations if item["state"] in _UNRESOLVED_OPERATION_STATES]
         releasable = None
         remaining: list[str] = []
+        if row["failure_code"] in {"worker_cleanup_unresolved", "restart_execution_unresolved"}:
+            remaining.append("worker_cleanup_unresolved")
         if row["state"] == "uncertain":
             if slot is not None and slot["task_id"] == task_id:
                 remaining.append("execution_slot_held")
@@ -154,7 +192,9 @@ class TaskReconciliationService:
             if candidate is None:
                 remaining.append("allocation_removal_unproven")
             elif not candidate["releasable"]:
-                remaining.append(candidate["refusal_code"] or "allocation_removal_unproven")
+                reason = candidate["refusal_code"] or "allocation_removal_unproven"
+                if reason not in remaining:
+                    remaining.append(reason)
             elif now - candidate["received_at"] > DECISION_WINDOW_SECONDS:
                 remaining.append("reconciliation_evidence_expired")
             elif self.broker_identity is None:
@@ -183,6 +223,11 @@ class TaskReconciliationService:
             "requests": requests,
             "evidence": evidence,
             "decisions": decisions,
+            "history_truncated": {
+                "requests": requests_truncated,
+                "evidence": requests_truncated,
+                "decisions": len(decision_rows) > MAX_HISTORY_ROWS,
+            },
             "audit": audit,
             "remaining_uncertainty": remaining,
             "releasable_evidence_id": releasable,
@@ -232,8 +277,8 @@ class TaskReconciliationService:
         return self._record_evidence(request, operator, reply, peer)
 
     def _write_ahead(self, task_id: str, mode: str, operator: str) -> tuple[ReconciliationRequest, str]:
-        now = self._now()
         with self.tasks.transaction() as connection:
+            now = self._now()
             row = self.tasks._task(connection, task_id)
             if row["state"] != "uncertain":
                 raise DistributedError("task_not_uncertain", "Only an uncertain task can be reconciled.", 409)
@@ -292,8 +337,8 @@ class TaskReconciliationService:
         return request, signature
 
     def _fail_request(self, request: ReconciliationRequest, operator: str, code: str) -> dict[str, Any]:
-        now = self._now()
         with self.tasks.transaction() as connection:
+            now = self._now()
             connection.execute(
                 "UPDATE production_reconciliation_requests SET state = 'failed', error_code = ?, updated_at = ? "
                 "WHERE request_id = ? AND state = 'sent'",
@@ -320,8 +365,8 @@ class TaskReconciliationService:
             return self._fail_request(request, operator, "reconciliation_evidence_invalid")
         if not isinstance(peer, str) or not _HASH.fullmatch(peer):
             return self._fail_request(request, operator, "broker_identity_unobserved")
-        now = self._now()
         with self.tasks.transaction() as connection:
+            now = self._now()
             current = connection.execute(
                 "SELECT state FROM production_reconciliation_requests WHERE request_id = ?",
                 (request.request_id,),
@@ -329,6 +374,9 @@ class TaskReconciliationService:
             if current is None or current["state"] != "sent":
                 raise DistributedError("reconciliation_request_closed", "Reconciliation request is closed.", 409)
             refusal = self._refusal(connection, request, evidence, peer, now)
+            now = self._now()
+            if refusal is None and not self._evidence_current(request, evidence, now):
+                refusal = "evidence_stale"
             try:
                 connection.execute(
                     "INSERT INTO production_reconciliation_evidence(evidence_id, request_id, task_id, evidence_json, "
@@ -376,11 +424,7 @@ class TaskReconciliationService:
             and hmac.compare_digest(evidence["broker_identity"], peer)
         ):
             return "broker_identity_mismatch"
-        observed_at = evidence["observed_at"]
-        if not (
-            request.issued_at - MAX_CLOCK_SKEW_SECONDS <= observed_at <= now + MAX_CLOCK_SKEW_SECONDS
-            and now - observed_at <= MAX_EVIDENCE_AGE_SECONDS
-        ):
+        if not self._evidence_current(request, evidence, now):
             return "evidence_stale"
         if request.mode != "remove":
             return "inspection_only"
@@ -390,7 +434,18 @@ class TaskReconciliationService:
             evidence["fencing_token_hash"], reconciliation_fence(request.request_id),
         ):
             return "evidence_fence_mismatch"
+        row = self.tasks._task(connection, request.task_id)
+        if row["failure_code"] in {"worker_cleanup_unresolved", "restart_execution_unresolved"}:
+            return "worker_cleanup_unresolved"
         return self._record_conflict(connection, request.task_id, evidence)
+
+    @staticmethod
+    def _evidence_current(request: ReconciliationRequest, evidence: dict[str, Any], now: int) -> bool:
+        observed_at = evidence["observed_at"]
+        return (
+            request.issued_at - MAX_CLOCK_SKEW_SECONDS <= observed_at <= now + MAX_CLOCK_SKEW_SECONDS
+            and now - observed_at <= MAX_EVIDENCE_AGE_SECONDS
+        )
 
     def _record_conflict(
         self, connection: sqlite3.Connection, task_id: str, evidence: dict[str, Any],
@@ -455,9 +510,9 @@ class TaskReconciliationService:
         digest = hashlib.sha256(canonical_json({
             "task_id": task_id, "evidence_id": evidence_id, "decision": decision,
         })).hexdigest()
-        now = self._now()
         refusal: str | None = None
         with self.tasks.transaction() as connection:
+            now = self._now()
             existing = connection.execute(
                 "SELECT task_id, request_digest, outcome_json FROM production_reconciliation_decisions "
                 "WHERE idempotency_key = ?",
@@ -479,12 +534,17 @@ class TaskReconciliationService:
             if stored is None:
                 raise DistributedError("evidence_not_found", "Reconciliation evidence was not found.", 404)
             if decision == "release":
+                now = self._now()
                 refusal = self._release_refusal(connection, row, stored, now)
                 if refusal is None:
-                    self.tasks.release_after_verified_removal(connection, task_id, {
-                        "reconciled": True, "failure_code": row["failure_code"], "evidence_id": evidence_id,
-                        "request_id": stored["request_id"], "decided_by": operator,
-                    }, now)
+                    now = self._now()
+                    if not 0 <= now - stored["received_at"] <= DECISION_WINDOW_SECONDS:
+                        refusal = "reconciliation_evidence_expired"
+                    else:
+                        self.tasks.release_after_verified_removal(connection, task_id, {
+                            "reconciled": True, "failure_code": row["failure_code"], "evidence_id": evidence_id,
+                            "request_id": stored["request_id"], "decided_by": operator,
+                        }, now)
             if refusal is None:
                 outcome = {
                     "task_id": task_id, "evidence_id": evidence_id, "decision": decision,
