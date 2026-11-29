@@ -40,6 +40,9 @@ isolation, independent-model review and runtime qualification remain open.
 Complete evidence-history validation during recording and decision still
 performs unbounded work under a write transaction and needs a bounded,
 fail-closed design; the inspection limit does not fix that pre-existing risk.
+An exploratory Python 3.12/SQLite probe confirmed `json.loads` takes the last
+duplicate object key while `json_extract` takes the first. An expression-index
+replacement must not silently change the current historical tamper checks.
 The focused review found no new issue in its final recheck; independent reviewer
 model identity was not verified.
 Production execution remains **NO-GO**.
