@@ -272,10 +272,16 @@
             "minLength": 32,
             "title": "Csrf Token",
             "type": "string"
+          },
+          "session_binding": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Session Binding",
+            "type": "string"
           }
         },
         "required": [
-          "csrf_token"
+          "csrf_token",
+          "session_binding"
         ],
         "title": "CsrfResponse",
         "type": "object"
@@ -791,12 +797,18 @@
           "expires_at": {
             "title": "Expires At",
             "type": "integer"
+          },
+          "session_binding": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Session Binding",
+            "type": "string"
           }
         },
         "required": [
           "authenticated",
           "csrf_token",
-          "expires_at"
+          "expires_at",
+          "session_binding"
         ],
         "title": "LoginResponse",
         "type": "object"
@@ -1909,6 +1921,18 @@
           "expires_at": {
             "title": "Expires At",
             "type": "integer"
+          },
+          "session_binding": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Binding"
           }
         },
         "required": [
@@ -4674,6 +4698,15 @@
               "title": "Project Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-SynAI-Session-Binding",
+            "required": true,
+            "schema": {
+              "title": "X-Synai-Session-Binding",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -4724,6 +4757,15 @@
             "required": true,
             "schema": {
               "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-SynAI-Session-Binding",
+            "required": true,
+            "schema": {
+              "title": "X-Synai-Session-Binding",
               "type": "string"
             }
           }
@@ -4810,6 +4852,15 @@
             "required": true,
             "schema": {
               "title": "Task Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-SynAI-Session-Binding",
+            "required": true,
+            "schema": {
+              "title": "X-Synai-Session-Binding",
               "type": "string"
             }
           }
@@ -5039,6 +5090,15 @@
               "minimum": 1,
               "title": "Limit",
               "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-SynAI-Session-Binding",
+            "required": true,
+            "schema": {
+              "title": "X-Synai-Session-Binding",
+              "type": "string"
             }
           }
         ],

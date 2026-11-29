@@ -920,6 +920,8 @@ export interface components {
         CsrfResponse: {
             /** Csrf Token */
             csrf_token: string;
+            /** Session Binding */
+            session_binding: string;
         };
         /** DeviceCredentialResponse */
         DeviceCredentialResponse: {
@@ -1099,6 +1101,8 @@ export interface components {
             csrf_token: string;
             /** Expires At */
             expires_at: number;
+            /** Session Binding */
+            session_binding: string;
         };
         /** MemoryAssociationPreviewRequest */
         MemoryAssociationPreviewRequest: {
@@ -1490,6 +1494,8 @@ export interface components {
             authenticated: boolean;
             /** Expires At */
             expires_at: number;
+            /** Session Binding */
+            session_binding?: string | null;
         };
         /** SnapshotChunkResponse */
         SnapshotChunkResponse: {
@@ -3173,7 +3179,9 @@ export interface operations {
     list_production_tasks_api_v1_logical_projects__project_id__production_tasks_get: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
             path: {
                 project_id: string;
             };
@@ -3213,7 +3221,9 @@ export interface operations {
     create_production_task_api_v1_logical_projects__project_id__production_tasks_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
             path: {
                 project_id: string;
             };
@@ -3266,7 +3276,9 @@ export interface operations {
     get_production_task_api_v1_logical_projects__project_id__production_tasks__task_id__get: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
             path: {
                 project_id: string;
                 task_id: string;
@@ -3391,7 +3403,9 @@ export interface operations {
                 after_version?: number;
                 limit?: number;
             };
-            header?: never;
+            header: {
+                "X-SynAI-Session-Binding": string;
+            };
             path: {
                 project_id: string;
                 task_id: string;

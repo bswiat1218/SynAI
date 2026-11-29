@@ -26,12 +26,20 @@ class AuthenticatedSession:
     token_hash: str
     expires_at: int
 
+    @property
+    def binding(self) -> str:
+        return _session_binding(self.token_hash)
+
 
 @dataclass(frozen=True)
 class IssuedSession:
     token: str
     csrf_token: str
     expires_at: int
+
+    @property
+    def binding(self) -> str:
+        return _session_binding(_digest(self.token))
 
 
 class AuthenticationService:
@@ -245,3 +253,7 @@ class AuthenticationService:
 
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("ascii")).hexdigest()
+
+
+def _session_binding(token_hash: str) -> str:
+    return hashlib.sha256(b"synai-web-session-binding:v1:" + token_hash.encode("ascii")).hexdigest()

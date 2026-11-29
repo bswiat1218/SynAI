@@ -1,8 +1,21 @@
 import type { ErrorResponse } from "./contracts";
+import { clearChatDrafts } from "../chat/drafts";
 
 export const SESSION_EXPIRED_EVENT = "synai:session-expired";
 
+let sessionGeneration = 0;
+
+export function currentSessionGeneration() {
+  return sessionGeneration;
+}
+
+export function advanceSessionGeneration() {
+  sessionGeneration += 1;
+  clearChatDrafts();
+}
+
 export function notifySessionExpired() {
+  advanceSessionGeneration();
   window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
 }
 
@@ -22,6 +35,7 @@ export async function apiRequest<T>(
   options: RequestInit = {},
   csrfToken?: string,
 ): Promise<T> {
+  const requestGeneration = sessionGeneration;
   const headers = new Headers(options.headers);
   if (options.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
@@ -34,7 +48,7 @@ export async function apiRequest<T>(
     headers,
     credentials: "include",
   });
-  if (response.status === 401 && path !== "/api/v1/auth/login") {
+  if (response.status === 401 && path !== "/api/v1/auth/login" && requestGeneration === sessionGeneration) {
     notifySessionExpired();
   }
   if (!response.ok) {
@@ -43,6 +57,9 @@ export async function apiRequest<T>(
       error = (await response.json()) as ErrorResponse;
     } catch {
       throw new ApiError("invalid_response", "The service returned an invalid response.", response.status);
+    }
+    if (error.error.code === "session_changed" && requestGeneration === sessionGeneration) {
+      notifySessionExpired();
     }
     throw new ApiError(
       error.error.code,

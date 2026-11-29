@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextvars
+import hmac
 import json
 import logging
 import sqlite3
@@ -12,7 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyCookie, APIKeyHeader
@@ -504,6 +505,7 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         return LoginResponse(
             authenticated=True, csrf_token=issued.csrf_token, expires_at=issued.expires_at,
+            session_binding=issued.binding,
         )
 
     @router.get(
@@ -516,7 +518,7 @@ def create_app(
         session: AuthenticatedSession = Depends(current_session),
     ) -> SessionResponse:
         response.headers["Cache-Control"] = "no-store"
-        return SessionResponse(authenticated=True, expires_at=session.expires_at)
+        return SessionResponse(authenticated=True, expires_at=session.expires_at, session_binding=session.binding)
 
     @router.post(
         "/api/v1/auth/csrf",
@@ -532,7 +534,7 @@ def create_app(
         require_origin(request)
         assert current.auth is not None
         response.headers["Cache-Control"] = "no-store"
-        return CsrfResponse(csrf_token=current.auth.rotate_csrf(session))
+        return CsrfResponse(csrf_token=current.auth.rotate_csrf(session), session_binding=session.binding)
 
     @router.post(
         "/api/v1/auth/logout",
@@ -1496,6 +1498,11 @@ def create_app(
             ],
         )
 
+    def require_task_session_binding(session: AuthenticatedSession, expected: str) -> None:
+        if (len(expected) != 64 or any(char not in "0123456789abcdef" for char in expected)
+                or not hmac.compare_digest(expected, session.binding)):
+            raise AuthenticationError("session_changed", 409, "Browser session changed; task request was refused.")
+
     @router.get(
         "/api/v1/logical-projects/{project_id}/production-tasks",
         response_model=ProductionTaskListResponse,
@@ -1506,7 +1513,9 @@ def create_app(
         response: Response,
         session: AuthenticatedSession = Depends(current_session),
         current: WebServices = Depends(services_from),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
     ) -> ProductionTaskListResponse:
+        require_task_session_binding(session, expected_session_binding)
         assert current.distributed is not None
         current.distributed.get_project(project_id)
         with current.database.connect() as connection:
@@ -1528,7 +1537,9 @@ def create_app(
         project_id: str, task_id: str, response: Response,
         session: AuthenticatedSession = Depends(current_session),
         current: WebServices = Depends(services_from),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
     ) -> ProductionTaskDetailResponse:
+        require_task_session_binding(session, expected_session_binding)
         detail = task_detail(current.database, project_id, task_id, session.token_hash)
         response.headers["Cache-Control"] = "no-store"
         return ProductionTaskDetailResponse(**detail)
@@ -1544,7 +1555,9 @@ def create_app(
         limit: int = Query(default=100, ge=1, le=200),
         session: AuthenticatedSession = Depends(current_session),
         current: WebServices = Depends(services_from),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
     ) -> ProductionTaskEventsResponse:
+        require_task_session_binding(session, expected_session_binding)
         events = task_events(
             current.database, project_id, task_id, session.token_hash, after_version=after_version, limit=limit,
         )
@@ -1580,9 +1593,11 @@ def create_app(
         session: AuthenticatedSession = Depends(current_session),
         current: WebServices = Depends(services_from),
         csrf_token: str | None = Depends(_csrf_header),
+        expected_session_binding: str = Header(alias="X-SynAI-Session-Binding"),
         controller: ProductionTaskController | None = Depends(production_task_controller),
     ) -> ProductionTaskSummaryResponse:
         require_csrf(request, session, current, csrf_token)
+        require_task_session_binding(session, expected_session_binding)
         runner = qualified_controller(controller, current)
         task_id = runner.tasks.create_task(
             principal_token_hash=session.token_hash, project_id=project_id, snapshot_id=body.snapshot_id,

@@ -281,6 +281,25 @@ class AuthorizationTests(ProductionTaskHarness):
         self.assertEqual((task["target_id"], task["image_digest"], task["resource_profile"]), (TARGET_ID, IMAGE, "small"))
         self.assertNotIn(self.web_principal, json.dumps(task))
 
+    def test_project_task_capacity_refuses_new_tasks_but_allows_creation_replay(self):
+        task_id = self.create()
+        other_ids = [f"{number:032x}" for number in range(1, 257) if f"{number:032x}" != task_id][:255]
+        with self.database.connect() as connection:
+            connection.executemany(
+                "INSERT INTO distributed_tasks(task_id, schema_version, project_id, snapshot_id, device_id, binding_id, "
+                "state, execution_target, required_capabilities_json, execution_claim, fencing_generation, "
+                "approval_reference, result_reference, error_reference, created_at, updated_at) "
+                "SELECT ?, schema_version, project_id, snapshot_id, device_id, binding_id, state, execution_target, "
+                "required_capabilities_json, execution_claim, fencing_generation, approval_reference, result_reference, "
+                "error_reference, created_at, updated_at FROM distributed_tasks WHERE task_id = ?",
+                [(other_id, task_id) for other_id in other_ids],
+            )
+            connection.commit()
+        with self.assertRaises(DistributedError) as refused:
+            self.create(key="capacity-creation-key")
+        self.assertEqual(refused.exception.code, "task_capacity")
+        self.assertEqual(self.create(), task_id)
+
     def test_cross_project_snapshot_cannot_be_bound(self):
         other = self.registry.create_project("Other project", "project-key-000002")
         with self.assertRaises(DistributedError) as refused:

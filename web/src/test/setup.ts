@@ -8,4 +8,5 @@ document.documentElement.dataset.theme = "slate-dark";
 
 afterEach(() => {
   cleanup();
+  sessionStorage.clear();
 });

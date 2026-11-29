@@ -29,7 +29,6 @@ import { Separator } from "./components/ui/separator";
 import {
   AgentTasksPage,
   ChatPage,
-  clearChatDrafts,
   CommandCenter,
   DevicesPage,
   ProjectsPage,
@@ -99,7 +98,6 @@ function ApplicationShell() {
   const logout = async () => {
     try {
       await auth.logout();
-      clearChatDrafts();
     } catch {
       setLogoutError("Could not end the session. Try again.");
     }
@@ -202,6 +200,7 @@ function LoginPage() {
         <span className="eyebrow">Secure browser access</span>
         <CardTitle>Sign in</CardTitle>
         <p className="muted-copy">Use the credential configured by your SynAI operator.</p>
+        {auth.notice && <p role="status" className="resource-error">{auth.notice}</p>}
         <form className="login-form" onSubmit={(event) => void submit(event)}>
           <label htmlFor="password">Password</label>
           <input

@@ -11,8 +11,15 @@ Independent host qualification and deployment authorization are still required.
 All routes require an authenticated browser session. Read responses are
 `Cache-Control: no-store`; task records are scoped to their creating session
 and logical project. Mutations additionally require the existing same-origin
-and CSRF checks and an idempotency key. With ordinary initialization they
-return `503 production_broker_not_qualified`.
+and CSRF checks and an idempotency key. With ordinary initialization,
+otherwise valid mutations return `503 production_broker_not_qualified`.
+
+Creation and task list, detail and event reads also require
+`X-SynAI-Session-Binding`, matching the current
+authenticated session. Login, session and CSRF responses expose this
+domain-separated session identifier; it is not a bearer credential and does
+not replace authentication, CSRF or task authorization. A mismatch refuses
+the request; for creation it occurs before the controller is activated.
 
 | Route | Purpose |
 | --- | --- |
@@ -72,9 +79,43 @@ snapshot and target selection, an unsent local goal draft, validated-plan
 review and supervised controls, durable progress, verification, repair,
 review, result/diff and reconciliation links. It polls sequentially with
 bounded request timeouts, rejects mismatched or stale identities/versions,
-and disables actions during errors or under NO-GO. The events panel paginates
-in bounded pages of 200 and verifies task identity and version continuity.
-Chat remains tool-free.
+and disables actions during errors or under NO-GO. The project-scoped list,
+detail and events share a version high-water mark; older views are marked
+updating and stale task results and controls are not presented as current.
+The events panel paginates in bounded pages of 200 and verifies task identity
+and version continuity. Chat remains tool-free.
+
+A missing previously listed task or a selected-task 404 clears the task
+workbench and requires sign-in again. Browser tabs that support
+`BroadcastChannel` also invalidate their local authentication view on a
+login or logout in another tab; messages carry no credentials and grant no
+authority. Ambiguous auth responses invalidate the local view and broadcast
+where supported; session invalidation also clears unsent Chat drafts.
+Broadcast delivery is not guaranteed. Task list, detail and event reads
+include the expected session binding and invalidate the workbench on a
+mismatch. This checks the cookie used by each request, not the current browser
+cookie after an in-flight response; other application views and operator
+links are not covered. It does not prove complete cross-tab isolation.
+
+An ambiguous task-creation response is reported as unknown rather than
+failed. Before dispatch, the workbench stores the bounded request and its
+idempotency key in tab-local `sessionStorage`; it restores them after navigation
+or reload and blocks another creation until a same-key result is received.
+Failed retries retain the original request, including if the target is no
+longer listed. If the recovery record disappeared while the page still holds
+the original request, retry first restores it; it then verifies the exact
+record before dispatch. Malformed successful responses do not clear it. If
+the browser session changes, the new session cannot retry or view the old
+request through the workbench; the tab remains blocked pending operator
+reconciliation. Storage failure refuses dispatch; if restoration fails, the
+workbench warns not to reload and to reconcile the original request.
+
+The stored goal can be read by same-origin scripts and local browser users;
+`sessionStorage` is not a principal-isolation boundary or crash-durable
+storage. If a record is lost before a reload, its unresolved request cannot be
+recovered by this workbench, and the warning cannot enforce reconciliation
+after reload. Other tabs can submit different keys, so this is not cross-tab
+deduplication. No browser storage replaces server authorization or evidence.
 
 Task ownership is bound to the creating browser session. A new login cannot
 discover the earlier session's tasks through the listing, even when the slot

@@ -1,5 +1,61 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Phase 13F-E task-view freshness — 2026-11-29T08:15Z
+
+- **Baseline/scope.** Started from clean local `main` at
+  `751cc7b993ce27efe6e55dab0adaf5ce72b4cd05`. Offline work only; host and
+  production operations remain unauthorized.
+- **Changes.** A static reviewer found independently polled list, detail and
+  events could disagree on task versions. The workbench now tracks
+  project-scoped high-water marks and immutable bindings, observes validated
+  event/detail responses independently, marks stale views and disables stale
+  controls. Missing previously listed tasks and task 404s clear the workspace;
+  supported tabs broadcast local session invalidation without credentials.
+  Auth initialization and successful logins are fenced against delayed
+  cross-tab changes, old 401s cannot invalidate a newer local session, and
+  late creation responses cannot select tasks after a project switch and
+  report their originating project. Ambiguous creation persists the bounded
+  original request/key before dispatch in tab-local session storage; login,
+  session and CSRF expose a non-bearer server session binding; task reads
+  and creation check it, creation before any controller action. The same session can recover after
+  reload; a different session is blocked pending reconciliation. Ambiguous
+  auth responses invalidate the local view and notify supported tabs; chat
+  drafts are cleared and late draft writes are fenced. Session storage is
+  neither principal isolation nor cross-tab deduplication or crash-proof.
+- **Evidence.** A mocked latest-256 cutoff experiment initially appeared to
+  reproduce an eviction, but review established the current authority caps
+  all distributed tasks per project at 256; the experiment was removed.
+  Python 3.12
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_production_tasks.AuthorizationTests.test_project_task_capacity_refuses_new_tasks_but_allows_creation_replay`:
+  one passed. A focused frontend test first reproduced both list/detail
+  ordering races. `cd web && npm run typecheck && npm test -- --reporter=dot
+  && npm run build` passed with 58 tests (earlier fixture failures were
+  corrected before the successful rerun). Python 3.12
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_production_tasks
+  tests.test_web_production_tasks tests.test_task_reconciliation
+  tests.test_web_openapi tests.test_web_distributed tests.test_web_foundation
+  tests.test_web_chat tests.test_broker_transport tests.test_index_worker`
+  passed 300 tests before the session-binding change. After it,
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_web_production_tasks
+  tests.test_web_foundation tests.test_web_openapi` passed 35 tests.
+  A later task/authority/reconciliation/foundation/OpenAPI batch passed 146,
+  followed by 21 production API tests after task-read binding; the final same
+  five-module batch passed 147. A static
+  reviewer identified missed-session-change reads, unverified retry storage
+  and incomplete response validation; these were repaired. A narrow recheck
+  found missing storage could permit a new key after reload; retry now
+  restores missing state before dispatch while the original is still held in
+  memory. A further narrow recheck found a failed restoration still permits
+  loss before reload; the UI now warns against reload and requires
+  reconciliation, but cannot enforce it after loss. Reviewer model
+  independence has not been verified.
+- **Open work/next action.** Design authoritative recovery after lost browser
+  storage and reliable cross-tab identity isolation before offline
+  acceptance. The binding is not authentication and cannot prove complete
+  isolation; worker custody, exact cleanup, operator authorization, complete
+  bounded history and host qualification remain open. No host operations are
+  authorized.
+
 ## Phase 13F-E stale-page regression — 2026-11-29T07:37Z
 
 - **Baseline/scope.** Started from clean local `main` at

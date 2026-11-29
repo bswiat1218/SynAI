@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
@@ -7,7 +7,13 @@ import { AuthProvider } from "./auth/AuthContext";
 import { Button } from "./components/ui/button";
 import { MessageContent } from "./components/MessageContent";
 
+const sessionBinding = "1".repeat(64);
+
 function jsonResponse(body: unknown, status = 200) {
+  if (body && typeof body === "object" && !("session_binding" in body)
+    && (("authenticated" in body && body.authenticated === true) || "csrf_token" in body)) {
+    body = { ...body, session_binding: sessionBinding };
+  }
   return new Response(JSON.stringify(body), {
     status,
     headers: { "Content-Type": "application/json" },
@@ -119,7 +125,7 @@ describe("SynAI web foundation", () => {
         expect(body.approve).toBe(true);
         state = "approved";
         version += 1;
-        return jsonResponse({ task_id: task, state });
+        return jsonResponse({ task_id: task, state, state_version: version, decision: "approved" });
       }
       if (url.endsWith("/execute") && init?.method === "POST") {
         state = "uncertain";
@@ -265,16 +271,20 @@ describe("SynAI web foundation", () => {
   });
 
   it.each([
-    ["awaiting_approval", "Deny plan", "decision", "python-dev"],
-    ["awaiting_approval", "Deny plan", "decision", null],
-    ["executing", "Cancel task", "cancel", "python-dev"],
-  ])("sends a deliberate %s action with the existing task authority", async (initialState, button, endpoint, profile) => {
+    ["awaiting_approval", "Deny plan", "decision", "python-dev", false],
+    ["awaiting_approval", "Deny plan", "decision", null, false],
+    ["executing", "Cancel task", "cancel", "python-dev", false],
+    ["awaiting_approval", "Approve plan", "decision", "python-dev", true],
+  ])("handles a deliberate %s action with the existing task authority", async (initialState, button, endpoint, profile, expireDuringConfirmation) => {
     const project = "a".repeat(32);
     const task = "b".repeat(32);
     const snapshot = "c".repeat(32);
     let state = initialState;
     let version = 1;
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.spyOn(window, "confirm").mockImplementation(() => {
+      if (expireDuringConfirmation) vi.spyOn(Date, "now").mockReturnValue(4_000_000_001_000);
+      return true;
+    });
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
@@ -315,6 +325,11 @@ describe("SynAI web foundation", () => {
     expect(action).toBeEnabled();
     if (profile === null) expect(screen.getByRole("button", { name: "Approve plan" })).toBeDisabled();
     await userEvent.click(action);
+    if (expireDuringConfirmation) {
+      expect(await screen.findByText(/approval changed while confirming/)).toBeInTheDocument();
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).endsWith(`/${endpoint}`) && options?.method === "POST")).toHaveLength(0);
+      return;
+    }
     await waitFor(() => expect(action).toBeDisabled());
     expect(fetchMock.mock.calls.filter(([url, options]) => String(url).endsWith(`/${endpoint}`) && options?.method === "POST")).toHaveLength(1);
   });
@@ -337,6 +352,661 @@ describe("SynAI web foundation", () => {
     renderRoute(`/projects/${project}/agent-tasks`);
     expect(await screen.findByText("Task response belongs to another project.")).toBeInTheDocument();
     expect(screen.queryByText("completed")).not.toBeInTheDocument();
+  });
+
+  it("rejects a task list larger than the server contract", async () => {
+    const project = "a".repeat(32);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: false, execution_available: false });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: Array.from({ length: 257 }, (_, i) => ({
+        task_id: i.toString(16).padStart(32, "0"), project_id: project, state: "completed", state_version: 1,
+      })) });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    expect(await screen.findByText("Task response exceeds the list limit.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Inspect task/ })).not.toBeInTheDocument();
+  });
+
+  it.each(["list", "detail", "events", "list-completed"])("marks the older task projection stale when %s advances first", async (first) => {
+    const project = "a".repeat(32);
+    const task = "b".repeat(32);
+    const snapshot = "c".repeat(32);
+    const pending: { list?: () => void; detail?: () => void; events?: () => void } = {};
+    let lists = 0;
+    let details = 0;
+    let eventRequests = 0;
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 10_000 ? 100 : timeout, ...args));
+    const summary = (version: number) => ({
+      task_id: task, project_id: project, snapshot_id: snapshot,
+      state: version === 1 ? (first === "list-completed" ? "completed" : "approved") : "uncertain",
+      state_version: version, failure_code: null, created_at: 1, updated_at: 1,
+    });
+    const detail = (version: number) => ({
+      ...summary(version), target_id: "target", plan: null, approval: null,
+      route_models: {}, progress: {}, result: first === "list-completed" && version === 1
+        ? { diff: "+old", diff_incomplete: false, diff_truncated: false } : null,
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+        schema_version: 1, admission_available: true, execution_available: true, targets: [],
+      });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) {
+        lists += 1;
+        if (lists === 1) return jsonResponse({ tasks: [summary(1)] });
+        if (lists === 2) return new Promise<Response>((resolve) => {
+          pending.list = () => resolve(jsonResponse({ tasks: [summary(first === "detail" ? 1 : 2)] }));
+        });
+        return new Promise<Response>(() => {});
+      }
+      if (url.includes("/events?")) {
+        eventRequests += 1;
+        const events = (version: number) => ({
+          task_id: task, project_id: project, state_version: version, has_more: false,
+          events: Array.from({ length: version }, (_, i) => ({ state_version: i + 1, to_state: "approved" })),
+        });
+        if (eventRequests === 1) return jsonResponse(events(1));
+        if (eventRequests === 2) return new Promise<Response>((resolve) => {
+          pending.events = () => resolve(jsonResponse(events(2)));
+        });
+        return new Promise<Response>(() => {});
+      }
+      if (url.endsWith(`/production-tasks/${task}`)) {
+        details += 1;
+        if (details === 1) return jsonResponse(detail(1));
+        if (details === 2) return new Promise<Response>((resolve) => {
+          pending.detail = () => resolve(jsonResponse(detail(2)));
+        });
+        return new Promise<Response>(() => {});
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    if (first === "list-completed") expect(await screen.findByText("+old")).toBeInTheDocument();
+    else expect(await screen.findByRole("button", { name: "Execute approved task" })).toBeEnabled();
+    await waitFor(() => {
+      expect(pending.list).toBeDefined();
+      expect(pending.detail).toBeDefined();
+      expect(pending.events).toBeDefined();
+    });
+    if (first === "events") {
+      pending.events?.();
+      expect(await screen.findByText(/Task detail is older than the latest observed version/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Execute approved task" })).toBeDisabled();
+      expect(screen.getByText(/Task list is older than the latest observed version/)).toBeInTheDocument();
+    } else if (first !== "detail") {
+      pending.list?.();
+      expect(await screen.findByText(/Task detail is older than the latest observed version/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Execute approved task" })).toBeDisabled();
+      if (first === "list-completed") {
+        expect(screen.queryByText("+old")).not.toBeInTheDocument();
+        expect(screen.queryByText("completed", { selector: ".status-message strong" })).not.toBeInTheDocument();
+      }
+      pending.detail?.();
+      pending.events?.();
+      expect(await screen.findByText(/execution slot remains held/)).toBeInTheDocument();
+    } else {
+      pending.detail?.();
+      expect(await screen.findByText(/Task list is older than the latest observed version/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Execute approved task" })).toBeDisabled();
+      pending.events?.();
+      pending.list?.();
+      expect(await screen.findByText(/A stale task update was rejected/)).toBeInTheDocument();
+    }
+  });
+
+  it("ignores an old project's pending task detail after changing projects", async () => {
+    const first = "a".repeat(32);
+    const second = "d".repeat(32);
+    const task = "b".repeat(32);
+    const snapshot = "c".repeat(32);
+    const pending: { release?: () => void } = {};
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({
+        projects: [{ id: first, name: "First" }, { id: second, name: "Second" }],
+      });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: false, execution_available: false });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith(`/logical-projects/${first}/production-tasks`)) return jsonResponse({ tasks: [{
+        task_id: task, project_id: first, snapshot_id: snapshot, state: "completed", state_version: 1,
+      }] });
+      if (url.endsWith(`/logical-projects/${second}/production-tasks`)) return jsonResponse({ tasks: [] });
+      if (url.includes("/events?")) return jsonResponse({
+        task_id: task, project_id: first, state_version: 1, has_more: false, events: [{ state_version: 1 }],
+      });
+      if (url.endsWith(`/production-tasks/${task}`)) return new Promise<Response>((resolve) => {
+        pending.release = () => resolve(jsonResponse({
+          task_id: task, project_id: first, snapshot_id: snapshot, state: "completed", state_version: 1,
+          result: { diff: "+wrong-project" },
+        }));
+      });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${first}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    await waitFor(() => expect(pending.release).toBeDefined());
+    await userEvent.selectOptions(screen.getByLabelText("Project"), second);
+    expect(await screen.findByText("No production task records for this session.")).toBeInTheDocument();
+    await act(async () => { pending.release?.(); await Promise.resolve(); });
+    expect(screen.queryByText("+wrong-project")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Task supervision" })).not.toBeInTheDocument();
+  });
+
+  it.each(["mixed", "changed-snapshot"])("rejects a %s task list without hiding newer observations", async (kind) => {
+    const project = "a".repeat(32);
+    const taskA = "b".repeat(32);
+    const taskB = "d".repeat(32);
+    const snapshot = "c".repeat(32);
+    const summary = (task: string, version: number, snap = snapshot) => ({
+      task_id: task, project_id: project, snapshot_id: snap, state: "approved", state_version: version,
+      failure_code: null, created_at: 1, updated_at: 1,
+    });
+    const pending: { release?: () => void } = {};
+    let requests = 0;
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 10_000 ? 100 : timeout, ...args));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: false, execution_available: false });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) {
+        requests += 1;
+        if (requests === 1) return jsonResponse({ tasks: [summary(taskA, 2), summary(taskB, 1)] });
+        if (requests === 2) return new Promise<Response>((resolve) => {
+          pending.release = () => resolve(jsonResponse({ tasks: kind === "mixed"
+            ? [summary(taskA, 1), summary(taskB, 2)] : [summary(taskA, 3, "e".repeat(32)), summary(taskB, 1)] }));
+        });
+        return new Promise<Response>(() => {});
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    expect(await screen.findAllByRole("button", { name: /Inspect task/ })).toHaveLength(2);
+    await waitFor(() => expect(pending.release).toBeDefined());
+    pending.release?.();
+    expect(await screen.findByText(/A stale task update was rejected/)).toBeInTheDocument();
+    if (kind === "mixed") expect(screen.getByText("Updating — task status is stale")).toBeInTheDocument();
+  });
+
+  it.each(["omission", "detail-404", "broadcast"])("clears retained task data on %s session invalidation", async (trigger) => {
+    const project = "a".repeat(32);
+    const task = "b".repeat(32);
+    const pending: { list?: () => void; detail?: () => void } = {};
+    const channel: { onmessage: ((event: MessageEvent) => void) | null; close: () => void; postMessage: () => void } = {
+      onmessage: null, close: vi.fn(), postMessage: vi.fn(),
+    };
+    vi.stubGlobal("BroadcastChannel", vi.fn(function () { return channel; }));
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 10_000 ? 100 : timeout, ...args));
+    let requests = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: false, execution_available: false });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) {
+        requests += 1;
+        if (requests === 1) return jsonResponse({ tasks: [{
+          task_id: task, project_id: project, snapshot_id: "c".repeat(32), state: "completed", state_version: 1,
+        }] });
+        if (requests === 2) return new Promise<Response>((resolve) => {
+          pending.list = () => resolve(jsonResponse({ tasks: [] }));
+        });
+        return new Promise<Response>(() => {});
+      }
+      if (url.includes("/events?")) return jsonResponse({
+        task_id: task, project_id: project, state_version: 1, has_more: false, events: [{ state_version: 1 }],
+      });
+      if (url.endsWith(`/production-tasks/${task}`)) return new Promise<Response>((resolve) => {
+        pending.detail = () => resolve(trigger === "detail-404"
+          ? jsonResponse({ error: { code: "task_not_found", message: "Not found", request_id: "a".repeat(32) } }, 404)
+          : jsonResponse({ task_id: task, project_id: project, state_version: 1, snapshot_id: "c".repeat(32),
+            state: "completed", progress: {}, result: { diff: "+stale-session" } }));
+      });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await userEvent.click(await screen.findByRole("button", { name: /Inspect task/ }));
+    await waitFor(() => expect(pending.detail).toBeDefined());
+    if (trigger === "omission") {
+      await waitFor(() => expect(pending.list).toBeDefined());
+      pending.list?.();
+    } else if (trigger === "detail-404") pending.detail?.();
+    else act(() => channel.onmessage?.(new MessageEvent("message", { data: "changed" })));
+    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeInTheDocument();
+    if (trigger !== "detail-404") await act(async () => { pending.detail?.(); await Promise.resolve(); });
+    expect(screen.queryByText("+stale-session")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Task supervision" })).not.toBeInTheDocument();
+    vi.unstubAllGlobals();
+  });
+
+  it("does not restore a session from initialization after a cross-tab change", async () => {
+    const channel: { onmessage: ((event: MessageEvent) => void) | null; close: () => void; postMessage: () => void } = {
+      onmessage: null, close: vi.fn(), postMessage: vi.fn(),
+    };
+    const pending: { release?: () => void } = {};
+    vi.stubGlobal("BroadcastChannel", vi.fn(function () { return channel; }));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return new Promise<Response>((resolve) => {
+        pending.release = () => resolve(jsonResponse({ authenticated: true, expires_at: 1_900_000_000 }));
+      });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute("/agent-tasks");
+    await waitFor(() => expect(pending.release).toBeDefined());
+    act(() => channel.onmessage?.(new MessageEvent("message", { data: "changed" })));
+    await act(async () => { pending.release?.(); await Promise.resolve(); });
+    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeInTheDocument();
+    vi.unstubAllGlobals();
+  });
+
+  it("rejects a session and CSRF response bound to different logins", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({
+        authenticated: true, expires_at: 1_900_000_000, session_binding: "a".repeat(64),
+      });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({
+        csrf_token: "test-csrf-token", session_binding: "b".repeat(64),
+      });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute("/agent-tasks");
+    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Sign out" })).not.toBeInTheDocument();
+  });
+
+  it("broadcasts a successful login even if another tab changed the session while it was pending", async () => {
+    const channel: { onmessage: ((event: MessageEvent) => void) | null; close: () => void; postMessage: ReturnType<typeof vi.fn> } = {
+      onmessage: null, close: vi.fn(), postMessage: vi.fn(),
+    };
+    const pending: { release?: () => void } = {};
+    vi.stubGlobal("BroadcastChannel", vi.fn(function () { return channel; }));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({
+        error: { code: "unauthenticated", message: "Authentication required.", request_id: "a".repeat(32) },
+      }, 401);
+      if (url.endsWith("/api/v1/auth/login")) return new Promise<Response>((resolve) => {
+        pending.release = () => resolve(jsonResponse({ authenticated: true, csrf_token: "test-csrf-token", expires_at: 1_900_000_000 }));
+      });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute("/agent-tasks");
+    await userEvent.type(await screen.findByLabelText("Password"), "password-for-test");
+    await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(pending.release).toBeDefined());
+    act(() => channel.onmessage?.(new MessageEvent("message", { data: "changed" })));
+    await act(async () => { pending.release?.(); await Promise.resolve(); });
+    expect(await screen.findByText(/Browser session changed while signing in/)).toBeInTheDocument();
+    expect(channel.postMessage).toHaveBeenCalledWith("changed");
+    expect(screen.queryByRole("button", { name: "Sign out" })).not.toBeInTheDocument();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(["login", "logout"])("invalidates other tabs when a %s response body is unreadable", async (operation) => {
+    const channel: { onmessage: ((event: MessageEvent) => void) | null; close: () => void; postMessage: ReturnType<typeof vi.fn> } = {
+      onmessage: null, close: vi.fn(), postMessage: vi.fn(),
+    };
+    vi.stubGlobal("BroadcastChannel", vi.fn(function () { return channel; }));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return operation === "login"
+        ? jsonResponse({ error: { code: "unauthenticated", message: "Authentication required.", request_id: "a".repeat(32) } }, 401)
+        : jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith(`/api/v1/auth/${operation}`)) return new Response("{", { status: 200 });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: false, execution_available: false });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute("/agent-tasks");
+    if (operation === "login") {
+      await userEvent.type(await screen.findByLabelText("Password"), "password-for-test");
+      await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      expect(await screen.findByRole("alert")).toBeInTheDocument();
+    } else {
+      await userEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+      expect(await screen.findByRole("heading", { name: "Sign in" })).toBeInTheDocument();
+    }
+    expect(channel.postMessage).toHaveBeenCalledWith("changed");
+    vi.unstubAllGlobals();
+  });
+
+  it("clears chat drafts and ignores late writes after an uncertain sign-out", async () => {
+    const pending: { release?: () => void } = {};
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "old-csrf-token" });
+      if (url.endsWith("/api/v1/auth/logout")) return new Response("{", { status: 200 });
+      if (url.endsWith("/api/v1/auth/login")) return jsonResponse({ authenticated: true, csrf_token: "new-csrf-token", expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/models")) return jsonResponse({ models: [{ name: "test-model" }] });
+      if (url.endsWith("/api/v1/chat/sessions") && init?.method === "POST") return new Promise<Response>((resolve) => {
+        pending.release = () => resolve(jsonResponse({ id: "c".repeat(32) }));
+      });
+      if (url.includes("/api/v1/chat/sessions?")) return jsonResponse({ conversations: [] });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [] });
+      if (url.endsWith("/api/v1/projects")) return jsonResponse({ projects: [] });
+      if (url.endsWith("/api/v1/devices")) return jsonResponse({ devices: [] });
+      if (url.endsWith("/api/v1/execution-targets")) return jsonResponse({ targets: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute("/chat");
+    const composer = await screen.findByLabelText("Message");
+    await screen.findByRole("option", { name: "test-model" });
+    await userEvent.type(composer, "Private draft");
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(pending.release).toBeDefined());
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByText(/Sign-out could not be confirmed by the server/)).toBeInTheDocument();
+    await act(async () => { pending.release?.(); await Promise.resolve(); });
+    await userEvent.type(screen.getByLabelText("Password"), "password-for-test");
+    await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await userEvent.click((await screen.findAllByRole("link", { name: "Chat" }))[0]);
+    expect(await screen.findByLabelText("Message")).toHaveValue("");
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/turns"))).toBe(false);
+  });
+
+  it("ignores an old session's delayed 401 after signing in again", async () => {
+    const project = "a".repeat(32);
+    const pending: { release?: () => void } = {};
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "old-csrf-token" });
+      if (url.endsWith("/api/v1/auth/logout")) return jsonResponse({ authenticated: false, expires_at: 1 });
+      if (url.endsWith("/api/v1/auth/login")) return jsonResponse({ authenticated: true, csrf_token: "new-csrf-token", expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: false, execution_available: false });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return new Promise<Response>((resolve) => {
+        pending.release = () => resolve(jsonResponse({
+          error: { code: "unauthenticated", message: "Authentication required.", request_id: "a".repeat(32) },
+        }, 401));
+      });
+      if (url.endsWith("/api/v1/projects")) return jsonResponse({ projects: [] });
+      if (url.endsWith("/api/v1/devices")) return jsonResponse({ devices: [] });
+      if (url.endsWith("/api/v1/models")) return jsonResponse({ models: [] });
+      if (url.includes("/api/v1/chat/sessions")) return jsonResponse({ conversations: [] });
+      if (url.endsWith("/api/v1/execution-targets")) return jsonResponse({ targets: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    await waitFor(() => expect(pending.release).toBeDefined());
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await userEvent.type(await screen.findByLabelText("Password"), "password-for-test");
+    await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("button", { name: "Sign out" })).toBeInTheDocument();
+    await act(async () => { pending.release?.(); await Promise.resolve(); });
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
+  });
+
+  it.each(["success", "refused", "ambiguous", "ambiguous-403", "storage-failure", "storage-removed", "storage-denied", "restore-denied", "storage-mismatch", "malformed-success"])("handles %s creation after switching projects", async (outcome) => {
+    const first = "a".repeat(32);
+    const second = "d".repeat(32);
+    const snapshot = "c".repeat(32);
+    const task = "b".repeat(32);
+    const target = "e".repeat(32);
+    const pending: { release?: () => void } = {};
+    let creates = 0;
+    const bodies: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: first, name: "First" }, { id: second, name: "Second" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+        admission_available: true, execution_available: true,
+        targets: [{ target_id: target, image_digest: "f".repeat(64), image_profile_id: "test", resource_profile: "small" }],
+      });
+      if (url.endsWith(`/logical-projects/${first}/snapshots`)) return jsonResponse({ snapshots: [{ snapshot_id: snapshot, state: "available", created_at: 1 }] });
+      if (url.endsWith(`/logical-projects/${second}/snapshots`)) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks") && init?.method === "POST") {
+        creates += 1;
+        bodies.push(String(init.body));
+        if (outcome === "storage-removed" && creates === 2) {
+          expect(sessionStorage.getItem("synai:pending-task-creation:v1")).toContain(JSON.parse(bodies[0]).idempotency_key);
+        }
+        if (creates === 1) return new Promise<Response>((resolve, reject) => {
+          pending.release = () => outcome === "success"
+            ? resolve(jsonResponse({ task_id: task, project_id: first, snapshot_id: snapshot, state: "created", state_version: 1, failure_code: null, created_at: 1, updated_at: 1 }))
+            : outcome === "malformed-success"
+              ? resolve(jsonResponse({ project_id: first, snapshot_id: snapshot }))
+            : outcome === "refused"
+              ? resolve(jsonResponse({ error: { code: "csrf_rejected", message: "Request could not be verified.", request_id: "a".repeat(32) } }, 403))
+            : reject(new Error("Connection lost"));
+        });
+        if (outcome === "ambiguous-403" && creates === 2) return jsonResponse({
+          error: { code: "csrf_rejected", message: "Request could not be verified.", request_id: "a".repeat(32) },
+        }, 403);
+        return jsonResponse({ task_id: task, project_id: first, snapshot_id: snapshot, state: "created", state_version: 1, failure_code: null, created_at: 1, updated_at: 1 });
+      }
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute(`/projects/${first}/agent-tasks`);
+    await waitFor(() => expect(screen.getByLabelText("Immutable snapshot")).toHaveTextContent(snapshot.slice(0, 12)));
+    await userEvent.selectOptions(await screen.findByLabelText("Immutable snapshot"), snapshot);
+    await userEvent.type(screen.getByLabelText("Goal"), "Fix the calculation");
+    if (outcome === "storage-failure") {
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Storage denied", "SecurityError"); });
+    }
+    await userEvent.click(screen.getByRole("button", { name: "Create supervised task" }));
+    if (outcome === "storage-failure") {
+      expect(await screen.findByText(/Task creation was not sent because recovery state could not be saved or verified/)).toBeInTheDocument();
+      expect(bodies).toHaveLength(0);
+      return;
+    }
+    await waitFor(() => expect(pending.release).toBeDefined());
+    await userEvent.selectOptions(screen.getByLabelText("Project"), second);
+    await act(async () => { pending.release?.(); await Promise.resolve(); });
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
+    if (outcome === "refused") {
+      expect(await screen.findByText(/Task creation .* failed/)).toBeInTheDocument();
+      expect(sessionStorage.getItem("synai:pending-task-creation:v1")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Retry original creation" })).not.toBeInTheDocument();
+      return;
+    }
+    if (outcome !== "success") {
+      expect(await screen.findByText(/Creation outcome .* is unknown/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Create supervised task" })).toBeDisabled();
+      await userEvent.selectOptions(screen.getByLabelText("Project"), first);
+      if (outcome === "storage-removed" || outcome === "restore-denied") sessionStorage.removeItem("synai:pending-task-creation:v1");
+      if (outcome === "storage-mismatch") sessionStorage.setItem("synai:pending-task-creation:v1", JSON.stringify({
+        binding: "f".repeat(64), attempt: { goal: "another session" },
+      }));
+      if (outcome === "restore-denied") {
+        vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Storage denied", "SecurityError"); });
+      }
+      if (outcome === "storage-denied") {
+        vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new DOMException("Storage denied", "SecurityError"); });
+      }
+      await userEvent.click(screen.getByRole("button", { name: "Retry original creation" }));
+      if (outcome === "storage-denied" || outcome === "restore-denied" || outcome === "storage-mismatch") {
+        expect(await screen.findByText(/recovery state could not be saved or verified/)).toBeInTheDocument();
+        expect(screen.getByText(/original task creation outcome remains unknown/)).toBeInTheDocument();
+        expect(screen.getByText(/Do not reload or close this tab/)).toBeInTheDocument();
+        expect(bodies).toHaveLength(1);
+        return;
+      }
+      await waitFor(() => expect(bodies).toHaveLength(2));
+      expect(JSON.parse(bodies[1])).toEqual(JSON.parse(bodies[0]));
+      if (outcome === "ambiguous-403") {
+        expect(await screen.findByText(/Creation outcome .* is unknown/)).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Create supervised task" })).toBeDisabled();
+        await userEvent.click(screen.getByRole("button", { name: "Retry original creation" }));
+        await waitFor(() => expect(bodies).toHaveLength(3));
+        expect(JSON.parse(bodies[2])).toEqual(JSON.parse(bodies[0]));
+      }
+      return;
+    }
+    expect(await screen.findByText(`Task ${task.slice(0, 12)} was created for project ${first}. Select that project to inspect it.`)).toBeInTheDocument();
+    await userEvent.selectOptions(screen.getByLabelText("Project"), first);
+    expect(screen.getByText(`Task ${task.slice(0, 12)} was created for project ${first}. Select that project to inspect it.`)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Task supervision" })).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes(`/logical-projects/${second}/production-tasks/${task}`))).toBe(false);
+  });
+
+  it("restores a pending creation after reload and retries its key even when the target was removed", async () => {
+    const project = "a".repeat(32);
+    const other = "d".repeat(32);
+    const snapshot = "c".repeat(32);
+    const task = "b".repeat(32);
+    const target = "e".repeat(32);
+    const pending: { release?: () => void; retryRelease?: () => void } = {};
+    const bodies: string[] = [];
+    const bindings: (string | null)[] = [];
+    let capabilities = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "First" }, { id: other, name: "Second" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({
+        admission_available: true, execution_available: true, targets: ++capabilities === 1
+          ? [{ target_id: target, image_digest: "f".repeat(64), image_profile_id: "test", resource_profile: "small" }] : [],
+      });
+      if (url.endsWith(`/logical-projects/${project}/snapshots`)) return jsonResponse({ snapshots: [{ snapshot_id: snapshot, state: "available", created_at: 1 }] });
+      if (url.endsWith(`/logical-projects/${other}/snapshots`)) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks") && init?.method === "POST") {
+        bodies.push(String(init.body));
+        bindings.push(new Headers(init.headers).get("X-SynAI-Session-Binding"));
+        if (bodies.length === 1) return new Promise<Response>((resolve) => {
+          pending.release = () => resolve(jsonResponse({ task_id: task, project_id: project, snapshot_id: snapshot, state: "created", state_version: 1, failure_code: null, created_at: 1, updated_at: 1 }));
+        });
+        if (bodies.length === 2) return new Promise<Response>((resolve) => {
+          pending.retryRelease = () => resolve(jsonResponse({ task_id: task, project_id: project, snapshot_id: snapshot, state: "created", state_version: 1, failure_code: null, created_at: 1, updated_at: 1 }));
+        });
+        return jsonResponse({ task_id: task, project_id: project, snapshot_id: snapshot, state: "created", state_version: 1, failure_code: null, created_at: 1, updated_at: 1 });
+      }
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    const first = renderRoute(`/projects/${project}/agent-tasks`);
+    await waitFor(() => expect(screen.getByLabelText("Immutable snapshot")).toHaveTextContent(snapshot.slice(0, 12)));
+    await userEvent.selectOptions(screen.getByLabelText("Immutable snapshot"), snapshot);
+    await userEvent.type(screen.getByLabelText("Goal"), "Fix the calculation");
+    await userEvent.click(screen.getByRole("button", { name: "Create supervised task" }));
+    await waitFor(() => expect(pending.release).toBeDefined());
+    expect(sessionStorage.getItem("synai:pending-task-creation:v1")).toContain(JSON.parse(bodies[0]).idempotency_key);
+    first.unmount();
+    const second = renderRoute(`/projects/${project}/agent-tasks`);
+    expect(await screen.findByText(/task creation .* may be unresolved/i)).toBeInTheDocument();
+    await userEvent.selectOptions(await screen.findByLabelText("Project"), other);
+    sessionStorage.removeItem("synai:pending-task-creation:v1");
+    const retry = screen.getByRole("button", { name: "Retry original creation" });
+    await waitFor(() => expect(retry).toBeEnabled());
+    await userEvent.click(retry);
+    await waitFor(() => expect(pending.retryRelease).toBeDefined());
+    expect(sessionStorage.getItem("synai:pending-task-creation:v1")).toContain(JSON.parse(bodies[0]).idempotency_key);
+    second.unmount();
+    renderRoute(`/projects/${project}/agent-tasks`);
+    expect(await screen.findByText(/task creation .* may be unresolved/i)).toBeInTheDocument();
+    await userEvent.selectOptions(await screen.findByLabelText("Project"), other);
+    const retryAgain = screen.getByRole("button", { name: "Retry original creation" });
+    await waitFor(() => expect(retryAgain).toBeEnabled());
+    await userEvent.click(retryAgain);
+    expect(await screen.findByText(`Task ${task.slice(0, 12)} was created for project ${project}. Select that project to inspect it.`)).toBeInTheDocument();
+    expect(JSON.parse(bodies[1])).toEqual(JSON.parse(bodies[0]));
+    expect(JSON.parse(bodies[2])).toEqual(JSON.parse(bodies[0]));
+    expect(bindings).toEqual([sessionBinding, sessionBinding, sessionBinding]);
+    expect(sessionStorage.getItem("synai:pending-task-creation:v1")).toBeNull();
+    await act(async () => { pending.release?.(); pending.retryRelease?.(); await Promise.resolve(); });
+    expect(sessionStorage.getItem("synai:pending-task-creation:v1")).toBeNull();
+  });
+
+  it("blocks creation without revealing a previous session's pending goal", async () => {
+    const project = "a".repeat(32);
+    sessionStorage.setItem("synai:pending-task-creation:v1", JSON.stringify({
+      binding: "f".repeat(64), attempt: { goal: "private previous goal" },
+    }));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    expect(await screen.findByText(/previous browser session has an unresolved task creation/)).toBeInTheDocument();
+    expect(screen.queryByText("private previous goal")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Create (supervised task|task — execution unavailable)/ })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Retry original creation" })).not.toBeInTheDocument();
+  });
+
+  it("blocks creation when the stored recovery record is malformed", async () => {
+    const project = "a".repeat(32);
+    sessionStorage.setItem("synai:pending-task-creation:v1", "{");
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: true, execution_available: true, targets: [] });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) return jsonResponse({ tasks: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    expect(await screen.findByText(/Task creation is disabled/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Create (supervised task|task — execution unavailable)/ })).toBeDisabled();
+  });
+
+  it("invalidates an empty task list when the server detects a missed session change", async () => {
+    const project = "a".repeat(32);
+    const originalTimeout = window.setTimeout.bind(window);
+    vi.spyOn(window, "setTimeout").mockImplementation((handler, timeout, ...args) =>
+      originalTimeout(handler, timeout === 10_000 ? 50 : timeout, ...args));
+    let taskRequests = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/session")) return jsonResponse({ authenticated: true, expires_at: 1_900_000_000 });
+      if (url.endsWith("/api/v1/auth/csrf")) return jsonResponse({ csrf_token: "test-csrf-token" });
+      if (url.endsWith("/api/v1/logical-projects")) return jsonResponse({ projects: [{ id: project, name: "Example" }] });
+      if (url.endsWith("/api/v1/production-tasks/capability")) return jsonResponse({ admission_available: false, execution_available: false });
+      if (url.endsWith("/snapshots")) return jsonResponse({ snapshots: [] });
+      if (url.endsWith("/production-tasks")) {
+        expect(new Headers(init?.headers).get("X-SynAI-Session-Binding")).toBe(sessionBinding);
+        return ++taskRequests === 1 ? jsonResponse({ tasks: [] }) : jsonResponse({
+          error: { code: "session_changed", message: "Browser session changed.", request_id: "a".repeat(32) },
+        }, 409);
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    renderRoute(`/projects/${project}/agent-tasks`);
+    expect(await screen.findByText("No production task records for this session.")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeInTheDocument();
   });
 
   it("marks a hung task poll stale and retries", async () => {

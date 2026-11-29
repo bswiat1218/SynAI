@@ -10,6 +10,37 @@ The latest workbench stale-version event-page regression also passed with
 frontend typecheck, 25 tests and production build on 2026-11-29. It verifies
 that a stale page is rejected and task controls remain disabled.
 
+The task-view freshness continuation uses shared per-project version and
+binding checks across list, detail and events. Delayed or incomplete pairs
+cannot keep an older result or actions current after a newer version is
+observed. Disappearance/404 and supported cross-tab invalidation clear local
+task views. Task list, detail and event reads now require a matching
+server session binding; this checks each request, not a later cookie change
+after dispatch, and does not cover every application view. A static review
+identified the races and session limitation, concurrent login and
+project-switch races. A mocked list-cutoff
+eviction experiment was removed after review confirmed the current admission
+cap. Python 3.12's focused 256-task capacity/replay test passed.
+`cd web && npm run typecheck && npm test -- --reporter=dot && npm run build`
+passed with 58 tests after correcting initial test-fixture failures.
+Ambiguous creation is written before dispatch to tab-local session storage and
+can be retried under the same non-bearer server session binding after reload;
+this is not cross-tab deduplication, principal-isolated storage or crash-proof
+durability. Python 3.12 task, API, reconciliation, OpenAPI,
+distributed, foundation, Chat, Broker transport and index-worker batch passed
+300 tests before the binding change. Afterward, the production-task API,
+foundation and OpenAPI batch passed 35 tests, and a task/authority/
+reconciliation/foundation/OpenAPI batch passed 146, then 147 after bound
+reads were added. Static review found and prompted fixes for missed
+session-change reads, missing retry-record checks and incomplete creation
+response validation. On recheck, a missing recovery record is now restored
+before retry while the original remains in memory. A further narrow review
+found that failed restoration can leave an unknown outcome lost after reload;
+the UI now warns against reloading and asks for reconciliation, but cannot
+enforce that after loss. In-flight old-session responses and lost recovery
+state remain open risks. Reviewer model independence was not verified. No
+production Broker runtime was exercised.
+
 ## Phase 13F-E supervision continuation — 2026-11-29
 
 The workbench now pages durable events in batches of 200, rejecting foreign or

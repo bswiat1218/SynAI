@@ -32,7 +32,11 @@ class ProductionTaskApiHarness(ProductionTaskHarness):
             "/api/v1/auth/login", json={"password": PASSWORD}, headers={"Origin": ORIGIN},
         )
         self.assertEqual(response.status_code, 200)
-        self.headers = {"Origin": ORIGIN, "X-CSRF-Token": response.json()["csrf_token"]}
+        self.headers = {
+            "Origin": ORIGIN, "X-CSRF-Token": response.json()["csrf_token"],
+            "X-SynAI-Session-Binding": response.json()["session_binding"],
+        }
+        self.client.headers["X-SynAI-Session-Binding"] = response.json()["session_binding"]
         self.web_principal = self.app.state.services.auth.session(
             self.client.cookies["synai_session"],
         ).token_hash
@@ -76,9 +80,11 @@ class ProductionTaskReadRoutesTests(ProductionTaskApiHarness):
         self.assertEqual(self.client.get("/api/v1/logical-projects/" + "f" * 32 + "/production-tasks").status_code, 404)
         # A separate authenticated session cannot read the creator's task.
         other = TestClient(self.app)
-        self.assertEqual(other.post(
+        login = other.post(
             "/api/v1/auth/login", json={"password": PASSWORD}, headers={"Origin": ORIGIN},
-        ).status_code, 200)
+        )
+        self.assertEqual(login.status_code, 200)
+        other.headers["X-SynAI-Session-Binding"] = login.json()["session_binding"]
         self.assertEqual(other.get(path).json(), {"tasks": []})
 
     def test_details_plan_events_and_result_are_bound_and_bounded(self) -> None:
@@ -129,9 +135,11 @@ class ProductionTaskReadRoutesTests(ProductionTaskApiHarness):
         self.assertEqual(self.client.get(foreign).status_code, 404)
         self.assertEqual(self.client.get(foreign + "/events").status_code, 404)
         other = TestClient(self.app)
-        self.assertEqual(other.post(
+        login = other.post(
             "/api/v1/auth/login", json={"password": PASSWORD}, headers={"Origin": ORIGIN},
-        ).status_code, 200)
+        )
+        self.assertEqual(login.status_code, 200)
+        other.headers["X-SynAI-Session-Binding"] = login.json()["session_binding"]
         self.assertEqual(other.get(path).status_code, 404)
         task = self.tasks.task(task_id)
         plan = json.loads(task["plan_json"])
@@ -152,6 +160,20 @@ class ProductionTaskReadRoutesTests(ProductionTaskApiHarness):
                  (serialized, digest, task_id))
         path = f"/api/v1/logical-projects/{self.project_id}/production-tasks/{task_id}"
         self.assertIsNone(self.client.get(path).json()["result"]["diff_incomplete"])
+
+    def test_reads_refuse_missing_or_replaced_session_binding(self) -> None:
+        task_id = self.create()
+        base = f"/api/v1/logical-projects/{self.project_id}/production-tasks"
+        other = TestClient(self.app)
+        login = other.post("/api/v1/auth/login", json={"password": PASSWORD}, headers={"Origin": ORIGIN})
+        binding = login.json()["session_binding"]
+        for path in (base, f"{base}/{task_id}", f"{base}/{task_id}/events"):
+            self.assertEqual(other.get(path).status_code, 422)
+            mismatch = other.get(path, headers={"X-SynAI-Session-Binding": self.headers["X-SynAI-Session-Binding"]})
+            self.assertEqual(mismatch.status_code, 409)
+            self.assertEqual(mismatch.json()["error"]["code"], "session_changed")
+            correct = other.get(path, headers={"X-SynAI-Session-Binding": binding})
+            self.assertEqual(correct.status_code, 200 if path == base else 404)
 
 
 class ProductionTaskApiIntegrationTests(ProductionTaskApiHarness):
@@ -200,7 +222,9 @@ class ProductionTaskApiIntegrationTests(ProductionTaskApiHarness):
 
     def test_auth_csrf_snapshot_and_idempotent_creation(self):
         self.assertEqual(TestClient(self.app).post(self.path, json=self.body(), headers=self.headers).status_code, 401)
-        self.assertEqual(self.client.post(self.path, json=self.body(), headers={"Origin": ORIGIN}).status_code, 403)
+        self.assertEqual(self.client.post(self.path, json=self.body(), headers={
+            "Origin": ORIGIN, "X-SynAI-Session-Binding": self.headers["X-SynAI-Session-Binding"],
+        }).status_code, 403)
         self.assertEqual(self.client.post(self.path, json=self.body(), headers={**self.headers, "Origin": "https://evil.invalid"}).status_code, 403)
         task_id = self.create_api()
         self.assertEqual(self.create_api(), task_id)
@@ -214,6 +238,36 @@ class ProductionTaskApiIntegrationTests(ProductionTaskApiHarness):
         self.assertEqual(self.client.post(
             self.path, json={**self.body("autonomous-key"), "autonomy_mode": "autonomous"}, headers=self.headers,
         ).status_code, 422)
+
+    def test_creation_requires_the_current_session_binding(self):
+        binding = self.headers["X-SynAI-Session-Binding"]
+        session = self.client.get("/api/v1/auth/session")
+        self.assertEqual(session.json()["session_binding"], binding)
+        self.assertNotIn(self.client.cookies["synai_session"], session.text)
+        self.assertNotIn(self.web_principal, session.text)
+        csrf = self.client.post("/api/v1/auth/csrf", headers={"Origin": ORIGIN})
+        self.assertEqual(csrf.json()["session_binding"], binding)
+        self.headers["X-CSRF-Token"] = csrf.json()["csrf_token"]
+        without_binding = TestClient(self.app, cookies=self.client.cookies)
+        missing = without_binding.post(self.path, json=self.body(), headers={
+            "Origin": ORIGIN, "X-CSRF-Token": self.headers["X-CSRF-Token"],
+        })
+        self.assertEqual(missing.status_code, 422, missing.text)
+        for invalid in ("", "f" * 64, "Z" * 64):
+            refused = self.client.post(
+                self.path, json=self.body(), headers={**self.headers, "X-SynAI-Session-Binding": invalid},
+            )
+            self.assertEqual(refused.status_code, 409, refused.text)
+            self.assertEqual(refused.json()["error"]["code"], "session_changed")
+        other = TestClient(self.app)
+        login = other.post("/api/v1/auth/login", json={"password": PASSWORD}, headers={"Origin": ORIGIN})
+        self.assertNotEqual(login.json()["session_binding"], binding)
+        refused = other.post(self.path, json=self.body(), headers={
+            "Origin": ORIGIN, "X-CSRF-Token": login.json()["csrf_token"], "X-SynAI-Session-Binding": binding,
+        })
+        self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertEqual(self.client.get(self.path).json(), {"tasks": []})
+        self.create_api()
 
     def test_complete_plan_approval_execution_and_replay(self):
         task_id = self.create_api()

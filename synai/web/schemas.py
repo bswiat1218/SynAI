@@ -31,15 +31,18 @@ class LoginResponse(StrictSchema):
     authenticated: bool
     csrf_token: str = Field(min_length=32, max_length=128)
     expires_at: int
+    session_binding: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class SessionResponse(StrictSchema):
     authenticated: bool
     expires_at: int
+    session_binding: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class CsrfResponse(StrictSchema):
     csrf_token: str = Field(min_length=32, max_length=128)
+    session_binding: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class PasswordChangeRequest(StrictSchema):
