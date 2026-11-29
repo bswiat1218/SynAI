@@ -1,5 +1,29 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Phase 13F-E regression continuation — 2026-11-29T08:16Z
+
+- **Baseline/scope.** Clean `main` at
+  `f8c78ca6d1375426aa412a52241c4e394ec2e633`; offline verification only.
+- **Scratch limitation.** A Python 3.12 `tempfile.TemporaryDirectory()` under
+  `/tmp` failed `Directory(path)` with `filesystem_ownership_invalid`:
+  filesystem ancestor untrusted. Full discovery previously failed with many
+  Broker fixture errors, so it was not rerun with the same unsuitable scratch
+  ancestry. No permission, host or Broker checks were changed.
+- **Session limitation.** The current sandbox denied reading the Copilot
+  session-state recovery checkpoint outside the checkout; a sandbox policy
+  change is required to access it. Repository checkpoint and verification
+  documents were available.
+- **Evidence.** Python 3.12.3:
+  `.venv-3.12-ubuntu/bin/python -m unittest tests.test_production_tasks
+  tests.test_web_production_tasks tests.test_task_reconciliation
+  tests.test_web_openapi tests.test_web_distributed tests.test_web_foundation
+  tests.test_web_chat tests.test_broker_transport tests.test_index_worker`
+  passed 302 tests. Expected fault-injection warnings appeared. The worker
+  observation is local test evidence, not production isolation evidence.
+- **Next action.** Resolve offline recovery/authorization and independent
+  review gaps, then obtain separately authorized host qualification; no
+  production or host operation is authorized here.
+
 ## Phase 13F-E task-view freshness — 2026-11-29T08:15Z
 
 - **Baseline/scope.** Started from clean local `main` at

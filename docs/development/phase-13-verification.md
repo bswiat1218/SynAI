@@ -28,7 +28,13 @@ can be retried under the same non-bearer server session binding after reload;
 this is not cross-tab deduplication, principal-isolated storage or crash-proof
 durability. Python 3.12 task, API, reconciliation, OpenAPI,
 distributed, foundation, Chat, Broker transport and index-worker batch passed
-300 tests before the binding change. Afterward, the production-task API,
+300 tests before the binding change and 302 after it:
+`.venv-3.12-ubuntu/bin/python -m unittest tests.test_production_tasks
+tests.test_web_production_tasks tests.test_task_reconciliation
+tests.test_web_openapi tests.test_web_distributed tests.test_web_foundation
+tests.test_web_chat tests.test_broker_transport tests.test_index_worker`.
+Expected fault-injection warnings appeared; the worker observation is not
+production isolation evidence. Separately, the production-task API,
 foundation and OpenAPI batch passed 35 tests, and a task/authority/
 reconciliation/foundation/OpenAPI batch passed 146, then 147 after bound
 reads were added. Static review found and prompted fixes for missed
