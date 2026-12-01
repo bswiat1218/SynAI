@@ -84,8 +84,18 @@ needs explicit approval of a private scratch directory outside the checkout
 with verified ancestry; alternatively run the committed diff in trusted CI.
 The new frontend Actions job has not run on GitHub for this diff.
 
-The latest bounded reviewer follow-up could not be retrieved: the retained
-reviewer ID returned `No agent found`. It is not a completed review. Earlier
+The retained reviewer ID returned `No agent found`. A fresh bounded, static
+SynAI Security Reviewer pass of commit `026fe117ec3a3fd4233fc52436816e0a1ee863bf`
+then reported **no high-confidence findings** in reconciliation settlement,
+exact release, removed-container verification, cleanup/completion custody
+checks or the read-only owner RPCs. It executed no tests and identified
+itself only as Claude by Anthropic, without an exact version; it explicitly
+was **not** independent of other runs using that model family. It noted
+fail-closed limitations: a discarded post-cleanup inspector result, request
+records that can strand a freed slot after an inconclusive inspection or
+post-commit evidence failure, and missing negative tests for owner-RPC
+round trips and mid-operation authorization revocation. These are recorded
+review gaps, not offline acceptance. Earlier
 SynAI Security Reviewer reports supplied neither model identity nor verifiable
 independent-model status and executed no tests. The reproduced findings and
 repairs are recorded above; these tests do not close the fresh-review gate.
