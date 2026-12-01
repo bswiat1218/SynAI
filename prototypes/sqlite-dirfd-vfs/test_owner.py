@@ -33,6 +33,7 @@ from synai.broker.registry import BrokerRegistry, RegistryTrust
 
 
 HERE = Path(__file__).resolve().parent
+CLAIM_TIME = 1_800_000_000
 PRIVATE_KEY = bytes(range(32))
 PUBLIC_KEY = Ed25519PrivateKey.from_private_bytes(PRIVATE_KEY).public_key().public_bytes(
     serialization.Encoding.Raw, serialization.PublicFormat.Raw,
@@ -119,12 +120,12 @@ class MemorySemantics(BrokerRegistry):
             schema_version=1, task_id=f"{task_number:032x}",
             project_id="2" * 32, snapshot_id="3" * 32,
             snapshot_digest="b" * 64, operation_id=identity,
-            arguments_digest="b" * 64, deadline=120, target_id="4" * 32,
+            arguments_digest="b" * 64, deadline=CLAIM_TIME + 120, target_id="4" * 32,
             profile=self.config.profile.name, tool_kind=kind, plan_digest="5" * 64,
             policy_decision_id="6" * 32, policy_version=1, approval_id="7" * 32,
             lease_generation=1, fencing_token="f" * 48,
             image_digest=self.config.image_digest.removeprefix("sha256:"),
-            resource_profile=self.config.profile.name, issued_at=1,
+            resource_profile=self.config.profile.name, issued_at=CLAIM_TIME,
             claim_id=identity, issuer="synai-core:" + "9" * 32,
             audience="synai-broker:" + allocation, allocation_id=allocation,
             plan_id="b" * 32, policy_id="c" * 32, decision_digest="d" * 64,
@@ -133,16 +134,16 @@ class MemorySemantics(BrokerRegistry):
 
     def prepare_task(self, number: int = 1) -> TaskClaim:
         claim = self.request("prepare", number)
-        self.authorize(claim, sign_claim(claim, PRIVATE_KEY), now=2)
+        self.authorize(claim, sign_claim(claim, PRIVATE_KEY))
         self.complete_operation(claim.operation_id, "completed")
-        self.transition(claim.task_id, "ready", now=2)
+        self.transition(claim.task_id, "ready")
         self.ready_task = claim
         return claim
 
     def operation(self, state: str = "running") -> str:
         task = self.ready_task or self.prepare_task()
         claim = self.request("status", int(task.task_id, 16))
-        self.authorize(claim, sign_claim(claim, PRIVATE_KEY), now=2)
+        self.authorize(claim, sign_claim(claim, PRIVATE_KEY))
         self.begin_operation(claim.operation_id)
         if state == "uncertain":
             self.complete_operation(claim.operation_id, state)
@@ -150,23 +151,25 @@ class MemorySemantics(BrokerRegistry):
 
     def container(self) -> str:
         task = self.ready_task or self.prepare_task()
-        self.reserve_container(task.task_id, task.allocation_id, now=2)
+        self.reserve_container(task.task_id, task.allocation_id)
         self.bind_container(task.task_id, task.allocation_id, f"{int(task.task_id, 16):064x}")
         return task.task_id
 
     def retire_task(self, task: TaskClaim) -> None:
         # Registry-level lifecycle model, not runtime termination evidence.
         removal = self.request("remove", int(task.task_id, 16))
-        self.authorize(removal, sign_claim(removal, PRIVATE_KEY), now=2)
+        self.authorize(removal, sign_claim(removal, PRIVATE_KEY))
         self.begin_operation(removal.operation_id)
-        self.transition(task.task_id, "cleaning_up", now=2)
+        self.transition(task.task_id, "cleaning_up")
         self.mark_container(task.task_id, "removed", cleanup="offline-model-only")
-        self.transition(task.task_id, "removed", now=2)
+        self.transition(task.task_id, "removed")
         self.mark_slot_release_pending(
             task.task_id, removal.operation_id, "offline-model-only",
         )
-        self.complete_operation(removal.operation_id, "completed")
-        self.release_slot(task.task_id, "offline-model-only")
+        self.release_slot(
+            task.task_id, "offline-model-only", operation_id=removal.operation_id,
+            result_json='{"state":"removed"}', deadline=removal.deadline,
+        )
         self.ready_task = None
         self._verify_ownership(self.memory)
         if self.memory.execute("PRAGMA foreign_key_check").fetchone() is not None:
@@ -175,6 +178,7 @@ class MemorySemantics(BrokerRegistry):
 
 class OwnerContractFeasibilityTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.clock = self.enterContext(patch("synai.broker.registry.time.time", return_value=CLAIM_TIME))
         self.registry = MemorySemantics()
         self.addCleanup(self.registry.close)
 
@@ -183,6 +187,15 @@ class OwnerContractFeasibilityTests(unittest.TestCase):
         self.assertIsNone(
             self.registry.memory.execute("PRAGMA foreign_key_check").fetchone(),
         )
+
+    def test_stale_caller_time_cannot_authorize_an_expired_claim(self):
+        claim = self.registry.request("prepare", 1)
+        self.clock.return_value = claim.deadline
+        with self.assertRaises(BrokerError) as refused:
+            self.registry.authorize(claim, sign_claim(claim, PRIVATE_KEY), now=claim.issued_at)
+        self.assertEqual(refused.exception.code, "claim_invalid")
+        self.assertEqual(self.registry.slot_configurations()[0]["state"], "free")
+        self.assertEqual(self.registry.memory.execute("SELECT COUNT(*) FROM broker_operations").fetchone()[0], 0)
 
     def test_existing_completion_accepts_result_larger_than_broker_request_ceiling(self):
         operation_id = self.registry.operation()

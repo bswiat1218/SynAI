@@ -1,5 +1,23 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Current-HEAD CI remediation — 2026-12-01T07:59Z
+
+- **Starting state:** clean `main` at `59f0c47dc31c4d120bff320d8d973e0d2b587405`.
+  The authenticated failure logs for runs `46600344748` and `46314002396`
+  show the same three Python and four native owner fixture failures. Both
+  frontend and diagnostic jobs passed. See the [CI verification entry](phase-13-verification.md#phase-13f-e-ci-fixture-remediation--2026-12-01).
+- **Changes:** aligned four test files with claim-time, atomic slot release,
+  cancellation-aware finalization, inspection custody and restart quarantine.
+  No production or workflow changes; no previous commit rewritten.
+- **Evidence:** Python 3.12.3: four native owner failures reproduced before
+  edits; owner discovery 8/8 and related custody/task suites 267/267 after.
+  The four filesystem-backed cases still require trusted CI: local `/tmp`
+  fails ancestry validation before the assertions. Native header and inventory
+  prerequisites also differ here; exact local results are in the report.
+- **Next action:** operator pushes the local fixture-remediation commit and
+  checks all four jobs on that exact SHA. No automatic push or host action.
+  Offline acceptance not established; production execution remains NO-GO.
+
 ## Fresh bounded review — 2026-12-01
 
 - **Scope/state.** `main` at `026fe117ec3a3fd4233fc52436816e0a1ee863bf`,

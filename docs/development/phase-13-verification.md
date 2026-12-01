@@ -6,6 +6,70 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Phase 13F-E CI fixture remediation — 2026-12-01
+
+The [source test log](https://github.com/bswiat1218/SynAI/actions/runs/46600344748/job/142479704477)
+at `59f0c47dc31c4d120bff320d8d973e0d2b587405` reports **1,346 run,
+1 failure, 2 errors, 31 skipped**. The [native job](https://github.com/bswiat1218/SynAI/actions/runs/46600344748/job/142479704593)
+passed the Rust checks and the SQLite VFS suites (20 and 8 tests), then failed
+4 of 7 owner feasibility tests with `claim_invalid`. Both logs were checked
+against [run 46314002396](https://github.com/bswiat1218/SynAI/actions/runs/46314002396)
+at `1fd830f`: the same failures, with 1,344 Python tests in the earlier run.
+Frontend typecheck, Vitest, build and the toolcache diagnostic passed in both
+runs. There were no additional reported failures at `59f0c47`; native steps
+after the failed owner step did not run.
+
+All seven failures were **fixture defects**, not evidence of broken production
+guards. Only tests and these records changed:
+
+| Fixture | Correction and refusal checked |
+| --- | --- |
+| [Native owner semantics](../../prototypes/sqlite-dirfd-vfs/test_owner.py) (4 errors) | Issue signed 120-second claims on the same controlled wall clock used inside the transaction. An expired claim with a stale caller time leaves the slot free and writes no operation. The history fixture now completes the running removal and releases its slot in the same transaction, using its operation ID and deadline. Original assertions for opaque results, oversized evidence and 513 sequential allocations are retained. |
+| [Snapshot finalization](../../tests/test_broker.py) | Forward the cancellation argument through the real recursive immutability routine. Expire the monotonic clock at the deadline **after the snapshot root** is immutable; assert `snapshot_deadline`, mode `0500`, and no published workspace. |
+| [Reconciliation](../../tests/test_broker_reconciliation.py) | Exercise trust loss during both inspect and remove on independent allocations. An inconclusive inspection fences the subsequent removal even after trust returns: no second absence probe, runtime mutation or release. |
+| [Owner restart](../../tests/test_broker_registry_owner.py) | `release_pending` is a pre-restart state, not permission to resume cleanup. After restart the original allocation is quarantined, ordinary slot access is refused, custody is unresolved and the pending-release queue is empty. |
+
+**Local evidence (Python 3.12.3, SQLite 3.46.1).** On the baseline the native
+owner class reproduced the four CI errors at the post-lock time check. After
+the fixture changes its five focused cases passed. Full owner discovery using
+the existing local VFS extension passed **8/8**:
+
+```sh
+.venv-3.12-ubuntu/bin/python -B -m unittest discover \
+  -s prototypes/sqlite-dirfd-vfs -p test_owner.py -v
+PYTHONPATH=tests .venv-3.12-ubuntu/bin/python -B -m unittest -q \
+  tests.test_broker_reconciliation.BrokerReconciliationDeadlineIsolationTests \
+  tests.test_broker_prepare_workers.BrokerLeaseFenceIsolationTests \
+  tests.test_broker_registry_owner.RegistryOwnerProxyCompatibilityTests \
+  tests.test_broker_registry_owner.RegistryOwnerUntrustedEvidenceTests \
+  tests.test_production_tasks tests.test_task_reconciliation tests.test_broker_transport
+```
+
+The second command passed **267/267**. An earlier run including
+`tests.test_broker.BrokerProtocolTests` had 269 passes and one
+`filesystem_ownership_invalid` setup error. The four targeted filesystem-backed
+cases (snapshot finalization, inspect/follow-up removal, independent removal,
+owner restart) also stopped at that ancestry check, before their assertions.
+`TMPDIR` was unset and `/tmp` was `nobody:nogroup`, mode `1777`. **This is
+not the cause of the GitHub failures.** No scratch redirection or ancestry
+override was used to make these cases pass.
+
+The local native job could not be replicated in full. With installed Rust
+1.99.0, the fixture and protocol crates passed debug/release tests and builds,
+fmt and Clippy. The ABI crate passed 25 unit tests but its header-layout check
+lacked C development headers; the native crate had 54 passes and four
+`InventoryAuthorityUnavailable` failures in temporary inventory fixtures.
+`make -C prototypes/sqlite-dirfd-vfs -B PYTHON=/home/luser/synai/.venv-3.12-ubuntu/bin/python test`
+and GCC `-fanalyzer` stopped at missing `sqlite3ext.h`. No rebuilt or sanitized
+VFS is claimed. The existing native/Python golden refusal test passed. The
+CI-pinned SQLite version is 3.45.1. Frontend was not rerun locally because
+its code and shared contracts are unchanged.
+
+**Decision:** ready for an operator push and trusted full CI rerun, **not**
+a green-run or offline acceptance claim. Production Broker and Agent Task
+execution remain **NO-GO**. No workflow, production source, host configuration
+or deployment readiness changed; no Podman execution.
+
 ## Phase 13F-E final custody repairs and regression — 2026-12-01
 
 **Offline acceptance: NOT ACCEPTED. Production execution: NO-GO.**

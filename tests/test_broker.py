@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 import asyncio
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -1188,20 +1189,21 @@ class SnapshotStagingTests(unittest.TestCase):
             task_root_path = Path(directory) / "task"
             task_root_path.mkdir(mode=0o700)
             real_immutable = snapshots_module._make_immutable
-            real_clock = time.monotonic
-            offset = 0
 
-            def expire_after_immutability(root: Directory, deadline: float) -> None:
-                nonlocal offset
-                real_immutable(root, deadline)
-                offset = 120
+            def expire_after_immutability(
+                root: Directory, deadline: float, cancelled: Callable[[], bool] | None,
+            ) -> None:
+                real_immutable(root, deadline, cancelled)
+                if root.path == task_root_path / "snapshot":
+                    clock.return_value = deadline
 
             with Directory(task_root_path) as task_root, patch.object(
                 snapshots_module, "_make_immutable", side_effect=expire_after_immutability,
-            ), patch.object(snapshots_module.time, "monotonic", side_effect=lambda: real_clock() + offset):
+            ), patch.object(snapshots_module.time, "monotonic", return_value=1.0) as clock:
                 with self.assertRaises(BrokerError) as error:
                     stage_snapshot(task_root, self.manifest, {"src/module.py": self.content}, self.provenance)
             self.assertEqual(error.exception.code, "snapshot_deadline")
+            self.assertEqual(stat.S_IMODE((task_root_path / "snapshot").stat().st_mode), 0o500)
             self.assertFalse((task_root_path / "workspace").exists())
 
     def test_combined_additions_and_deletions_respect_core_entry_limit(self) -> None:

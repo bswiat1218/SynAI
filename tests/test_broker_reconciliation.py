@@ -1854,7 +1854,7 @@ class BrokerReconciliationTests(unittest.IsolatedAsyncioTestCase):
         self._assert_retained(evidence)
         self.assertTrue(task_root.exists())
 
-    async def test_trust_lost_during_absence_probe_is_not_absence(self) -> None:
+    async def _assert_untrusted_absence_probe_retained(self, mode: str) -> None:
         self._uncertain_task()
         runtime = self.service.runtime
         runtime.inspect_recorded = AsyncMock(side_effect=OSError("podman crashed"))
@@ -1864,14 +1864,24 @@ class BrokerReconciliationTests(unittest.IsolatedAsyncioTestCase):
             return False
 
         runtime._container_exists = AsyncMock(side_effect=missing_while_storage_changes)
-        for mode, generation in (("inspect", 3), ("remove", 4)):
-            self.service.quota_manager.runtime_containment_available = True
-            evidence = (await self.service.reconcile(
-                payload(reconciliation_request(mode=mode, generation=generation)),
-            ))["evidence"]
-            self.assertEqual(evidence["observed_state"], "runtime_unavailable", mode)
-            self._assert_retained(evidence)
-        self.assertNotIn("rm", [call.args[0] for call in runtime._run.await_args_list])
+        evidence = (await self.service.reconcile(payload(reconciliation_request(mode=mode))))["evidence"]
+        self.assertEqual(evidence["observed_state"], "runtime_unavailable")
+        self._assert_retained(evidence)
+        runtime._container_exists.assert_awaited_once_with(CONTAINER)
+        runtime._run.assert_not_awaited()
+
+    async def test_trust_lost_during_absence_probe_is_not_absence(self) -> None:
+        await self._assert_untrusted_absence_probe_retained("inspect")
+        self.service.quota_manager.runtime_containment_available = True
+        with self.assertRaises(BrokerError) as refused:
+            await self.service.reconcile(payload(reconciliation_request(mode="remove", generation=3)))
+        self.assertEqual(refused.exception.code, "reconciliation_custody_unresolved")
+        self.service.runtime._container_exists.assert_awaited_once_with(CONTAINER)
+        self.service.runtime._run.assert_not_awaited()
+        self.assertEqual(self._slot_state(), "quarantined")
+
+    async def test_removal_cannot_use_absence_if_trust_is_lost_during_probe(self) -> None:
+        await self._assert_untrusted_absence_probe_retained("remove")
 
     async def test_active_operation_or_held_task_lock_refuses_reconciliation(self) -> None:
         # A start operation is still in flight when Core's lease is revoked.

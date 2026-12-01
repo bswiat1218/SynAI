@@ -419,7 +419,13 @@ class RegistryOwnerProtocolTests(RegistryOwnerTestCase):
         self.addCleanup(restarted.close)
         restarted.initialize(storage_verified=True)
         self.assertEqual(restarted.task(TASK)["state"], "removed")
-        self.assertEqual(restarted.slot_configurations()[0]["state"], "release_pending")
+        slot = restarted.task_slot(TASK, allow_quarantined=True)
+        self.assertEqual((slot["state"], slot["allocation_id"]), ("quarantined", ALLOCATION))
+        with self.assertRaises(BrokerError) as quarantined:
+            restarted.task_slot(TASK)
+        self.assertEqual(quarantined.exception.code, "workspace_slot_mismatch")
+        self.assertTrue(restarted.task_has_unresolved_operations(TASK))
+        self.assertEqual(restarted.pending_slot_releases(), ())
 
     def test_complete_historical_collection_is_chunked_and_reassembled_intact(self):
         client = self.harness.client()
