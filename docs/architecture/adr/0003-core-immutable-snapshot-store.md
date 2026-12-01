@@ -48,3 +48,11 @@ integrity-bound Core/Broker protocol remain unimplemented.
 
 The checked-in Phase 13C/13E documents provide the available design input.
 The original approved realignment plan was not in the repository.
+
+## Status note (2026-12-01)
+
+The decision is unchanged. Broker retrieval of the exact authorized snapshot
+through Core's control listener is now implemented and verified offline
+(Phases 13F-A to 13F-C); it has no real-host evidence. See
+[protocols](../protocols.md#broker-snapshot-retrieval-contract) and
+[project status](../../overview/project-status.md).

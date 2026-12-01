@@ -1,5 +1,13 @@
 # Install SynAI's VS Code Copilot customizations
 
+> **Note.** The customizations this guide installs are already checked in
+> under `.github/` (instructions, agents, the `synai-goal-loop` skill) and
+> `.vscode/settings.json`. The ZIP overlay steps below are kept as the
+> original installation record and for setting up a fresh machine. This file
+> was `COPILOT_SETUP.md` at the repository root until 2026-12-01. How agents
+> should read the documentation is described in
+> [contributing](contributing.md#before-you-change-anything).
+
 This overlay is based on the public `bswiat1218/SynAI` repository at commit `ed928a31545aaad4119bedb2ad92066b506c9f80` (2026-10-14). It does not modify your local workspace or GitHub repository until you extract the files into the checkout.
 
 ## Safe install (Linux)

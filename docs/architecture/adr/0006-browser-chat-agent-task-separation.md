@@ -45,3 +45,14 @@ Representative tests: `tests/test_web_chat.py`,
 
 Phase 13D documents tool-disabled chat and disabled execution. Superseded
 Phase 13A source-plan copies are not included in the active documentation set.
+
+## Status note (2026-12-01)
+
+The decision is unchanged, and Browser Chat still executes no tools. The
+consequence "no task create or execute route exists" is superseded: Phase
+13F-E added separate production-task routes and an Agent Tasks workbench,
+which refuse every mutation with ordinary initialization. They remain a
+distinct surface from Chat. `tests/test_conversation_browser.py`, cited
+above, was removed in Phase 13F-0. See
+[Phase 13F-E](../../milestones/phase-13/phase-13f-e-agent-tasks.md) and
+[project status](../../overview/project-status.md).

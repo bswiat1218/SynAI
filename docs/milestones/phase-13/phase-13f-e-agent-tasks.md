@@ -6,10 +6,21 @@ transport. This is a fixed refusal, not a feature flag or a host-readiness
 measurement. Only controlled tests inject a controller and fake Broker.
 Independent host qualification and deployment authorization are still required.
 
-The latest [verification record](development/phase-13-verification.md) classifies
+The latest [verification record](../../history/verification/phase-13-verification.md) classifies
 Phase 13F-E as **not offline accepted**. Focused offline regressions and the new
 frontend CI job do not replace trusted full current-commit discovery/native CI,
 protected reconciliation-history anchoring or independently supervised custody.
+
+**Update, 2026-12-01.** GitHub Actions
+[run 46603698148](https://github.com/bswiat1218/SynAI/actions/runs/46603698148)
+at `02c1ffa` was observed, through the Actions API, to have completed with
+all four jobs successful (Python discovery: 1,347 tests, 31 skipped; native;
+frontend; diagnostic). That is the full CI named above for that commit only;
+changes made after `02c1ffa` have not been run. It is offline evidence.
+Phase 13F-E remains **not offline accepted**: a verifiably independent
+review, protected reconciliation-history anchoring, independently supervised
+custody and stream-bound mTLS pinning are still open. See the
+[verification record](../../history/verification/phase-13-verification.md#ci-observation-at-02c1ffa-and-documentation-restructuring--2026-12-01).
 
 ## API contract
 
@@ -299,7 +310,7 @@ The controlled integration and UI tests are not live-host proof. The unresolved
 restart/execution-stage worker custody, exact-allocation cleanup under drift,
 cross-login operator discovery, pre-dispatch mTLS reconciliation pinning,
 full local discovery and independently verified review remain open; see
-[verification](development/phase-13-verification.md).
+[verification](../../history/verification/phase-13-verification.md).
 
 ## First real task
 
@@ -309,5 +320,5 @@ of Broker isolation, storage, identity, mTLS and exact-allocation cleanup.
 Only after independent acceptance and separate authorization may a disposable
 end-to-end coding task be attempted. See the
 [first-task prerequisites](phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites)
-and [single-host plan](development/single-host-phase-13.md). No host,
+and [single-host plan](single-host-phase-13.md). No host,
 Podman, production or client patch operation is authorized here.

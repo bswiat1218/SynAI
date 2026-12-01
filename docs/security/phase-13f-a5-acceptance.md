@@ -72,7 +72,7 @@ query alone, requested termination or review opinion.
 
 Baseline: `1e929aa0aedef6520f0d56d89f120593b7b7bdae`, clean before this program.
 Architecture and existing corrections are documented in
-[Phase 13F-A](../phase-13f-a-sandbox-broker.md). This document does not authorize
+[Phase 13F-A](../milestones/phase-13/phase-13f-a-sandbox-broker.md). This document does not authorize
 live quota, runtime, service, privilege, VM or storage operations.
 
 Current integration baseline: `91aed9174347ced528afb1e8088ac02e571f6a15`
@@ -136,7 +136,7 @@ exclusive instance ownership or live acceptance.
 Current-run classifications below refer to the 2026-11-28 Class A continuation;
 earlier OFFLINE_VERIFIED descriptions remain historical evidence unless
 explicitly rerun. Every live column is still LIVE_EVIDENCE_REQUIRED /
-EXTERNAL_APPROVAL_REQUIRED. The [consolidated verification report](../development/phase-13-verification.md)
+EXTERNAL_APPROVAL_REQUIRED. The [consolidated verification report](../history/verification/phase-13-verification.md)
 records exact tests, failed attempts, review and blockers without another A.5
 ledger. No row is production accepted.
 
@@ -737,7 +737,7 @@ ASan/UBSan. The GCC analyzer, Rust build/test and pinned-owner compatibility
 steps succeeded. The native job did not run the 26 Python-to-Rust cases
 skipped by the Python jobs. Authenticated logs and step conclusions were
 checked; see the
-[verification report](../development/phase-13-verification.md#latest-ci-reconciliation--run-46099909816-2026-11-28)
+[verification report](../history/verification/phase-13-verification.md#latest-ci-reconciliation--run-46099909816-2026-11-28)
 for exact job IDs and all 31 Python skips. This supersedes the earlier
 `IMPLEMENTED_UNTESTED` CI status, not the local missing-header limitation or
 the live identity, isolation, quota and recovery gates.
@@ -761,7 +761,7 @@ SQLite 3.46.1, `TMPDIR=/home/luser/synai`, `-B`, Bubblewrap.
 - Mutation check: loading the unsealed source instead of the memfd fails the
   child test.
 - Grouped full discovery results are in the
-  [verification report](../development/phase-13-verification.md).
+  [verification report](../history/verification/phase-13-verification.md).
 
 **Review.** Two `SynAI Security Reviewer` rounds (read-only, same model family;
 the reviewer ran no commands).
@@ -960,23 +960,6 @@ VFS callback/locking/fsync/crash traces, runtime effective storage/mounted-sourc
 evidence, cleanup/reconciliation results and independent review. Any required
 missing row is NO-GO. Actual-host deployment, Broker enablement and Phase13F-B
 remain separate later approvals even if the isolated campaign succeeds.
-
-### Exact next operator decision
-
-To begin qualification, the operator must first choose and supply the exact
-isolated VM target: host/hypervisor identity and VM UUID (or explicit authority
-to create a new one), guest image/kernel/boot digests, scratch-disk serial,
-capacity and disposal target, evidence destination, and host-side independent
-supervisor. The operator must then explicitly approve **Campaign 1 only**,
-enumerating guest creation, disk attachment, any guest package/media import,
-filesystem formatting/mounting, guest-only identities and confinement changes.
-Until those values and operations are recorded, no provisioning command is
-authorized. Campaigns 2-7 require separate approvals after the preceding
-campaign's evidence is independently reviewed; in particular Campaign 3
-authorizes quota writes/destructive exhaustion, Campaign 4 authorizes rootless
-Podman lifecycle execution, and Campaign 6 authorizes disposable registry
-crash/power-loss tests. No campaign approval implies production Broker
-readiness, Phase 13G application or Phase 13F-B.
 
 ### Exact next operator decision
 

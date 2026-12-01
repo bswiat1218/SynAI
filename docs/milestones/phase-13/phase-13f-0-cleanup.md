@@ -1,5 +1,7 @@
 # Phase 13F-0 Cleanup Acceptance Record
 
+> **Acceptance record (Phase 13F-0, 2026-10).** Historical. Test counts, supported Python versions and the Broker's Unix-socket health check describe the repository at that time; SynAI now supports Python 3.12.x only and the Broker listens on loopback mTLS. Current state: [project status](../../overview/project-status.md).
+
 This record covers PR #1 on `cleanup/remove-legacy-tui-neovim`. It completes
 the retired local UI/editor cleanup and does not begin Phase 13F-B.
 

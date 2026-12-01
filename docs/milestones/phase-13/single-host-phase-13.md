@@ -1,21 +1,23 @@
 # Phase 13: single-host reassessment and completion path
 
+> **Proposed completion path** for the single-host target, and the plan current work follows. Its status remains "proposed target": no owner decision adopting it is recorded. It is a plan and an assessment, not an acceptance record, and it does not amend the [A.5 matrix](../../security/phase-13f-a5-acceptance.md). See also the [roadmap](../../overview/roadmap.md#two-phase-13-targets) and [project status](../../overview/project-status.md).
+
 **Status: proposed target; execution remains unavailable.** This document
 reassesses the existing architecture for the personal `home-server`
 deployment. It does not amend the historical
-[A.5 acceptance matrix](../security/phase-13f-a5-acceptance.md), authorize
+[A.5 acceptance matrix](../../security/phase-13f-a5-acceptance.md), authorize
 host changes, or establish that a sandbox works. The
-[trust boundaries](../architecture/trust-boundaries.md), existing readiness
+[trust boundaries](../../architecture/trust-boundaries.md), existing readiness
 refusals and explicit approvals continue to apply.
 
 ## What exists
 
 | Component | Current state and the remaining gap |
 | --- | --- |
-| Core and web | Authenticated single-user Chat, project/device metadata and snapshot storage work; Agent Tasks and Sandboxes are informational, with execution explicitly unavailable. Chat has no tools. |
+| Core and web | Authenticated single-user Chat, project/device metadata and snapshot storage work. The Sandboxes page is informational. Since Phase 13F-E the Agent Tasks page is a supervised workbench backed by production-task routes, but with ordinary initialization no task controller exists, every mutation returns `503 production_broker_not_qualified` and the controls are disabled; see [Phase 13F-E](phase-13f-e-agent-tasks.md). Execution is explicitly unavailable. Chat has no tools. |
 | Client Agent | Linux pairing, local binding, preview and per-upload consent exist. There is no patch receipt, preview, application or local write authority. |
 | Planning and agent | `Planner`, `ModelRouter`, `VerificationEngine`, the repair classifier and `ReviewEngine` are reused by the offline Phase 13F-B `ProductionTaskRunner` (`synai/web/task_lifecycle.py`). Repository intelligence goes only through `SnapshotWorker`, and the plan goes through `SnapshotPlanningWorkspace`. The runner is a Core service API with no web route, Chat path or UI control. |
-| Core–Broker | Offline Phase 13F-B implemented: durable SUPERVISED task/approval authority (`synai/web/task_authority.py`, schema v12), production claim hooks in `CoreBrokerAuthority`, and the `BrokerExecutionAdapter` (`synai/web/broker_adapter.py`). These are verified only against a deterministic Broker double. Phase 13F-C adds the offline Core→Broker mTLS transport (`synai/web/broker_transport.py`) and wires production authority into the Core control app; it is tested only offline over loopback with test PKI and is not wired to any route or UI. Phase 13F-D adds offline exact-allocation cleanup evidence, a signed Broker reconciliation exchange over the same mTLS boundary, and an authenticated operator reconciliation API that releases the slot only on verified exact removal. The operator routes are wired into the Core launcher through the Broker control composition. While Broker readiness is NO-GO they serve authenticated read-only inspection and audit-only `retain` decisions; every release is refused: no Broker transport is injected, fresh evidence is refused as unqualified, and removal needs a separate default-off authorization. There is no host cleanup evidence. See [Phase 13F-B](../phase-13f-b-production-task-authority.md), [Phase 13F-C](../phase-13f-c-broker-transport.md) and [Phase 13F-D](../phase-13f-d-reconciliation.md). |
+| Core–Broker | Offline Phase 13F-B implemented: durable SUPERVISED task/approval authority (`synai/web/task_authority.py`, schema v12), production claim hooks in `CoreBrokerAuthority`, and the `BrokerExecutionAdapter` (`synai/web/broker_adapter.py`). These are verified only against a deterministic Broker double. Phase 13F-C adds the offline Core→Broker mTLS transport (`synai/web/broker_transport.py`) and wires production authority into the Core control app; it is tested only offline over loopback with test PKI and is not wired to any route or UI. Phase 13F-D adds offline exact-allocation cleanup evidence, a signed Broker reconciliation exchange over the same mTLS boundary, and an authenticated operator reconciliation API that releases the slot only on verified exact removal. The operator routes are wired into the Core launcher through the Broker control composition. While Broker readiness is NO-GO they serve authenticated read-only inspection and audit-only `retain` decisions; every release is refused: no Broker transport is injected, fresh evidence is refused as unqualified, and removal needs a separate default-off authorization. There is no host cleanup evidence. See [Phase 13F-B](phase-13f-b-production-task-authority.md), [Phase 13F-C](phase-13f-c-broker-transport.md) and [Phase 13F-D](phase-13f-d-reconciliation.md). |
 | Broker | A restricted service, staged snapshot handling, result validation, operation ledger and rootless Podman adapter exist. Readiness is deliberately refused and the identity-preserving workspace/runtime adapter is unfinished. No verified sandbox has been activated. |
 | Host | This session saw hostname `home-server`, Podman and snap LXD/LXC executables, but the command sandbox hides `/run/user`, cgroup controllers and snap sockets. Version probes failed; the effective host runtime, service identities, LSM, images and storage are **not freshly verified**. Previous host observations are historical. |
 
@@ -24,7 +26,7 @@ backend/session identity and, for verification, the `terminal` tool. Broker
 operations instead require separately signed claims and structured, restricted
 arguments. A path or local checkpoint is not a distributed authorization.
 The snapshot index retains manifest-verified bytes and pins its view. The
-[supervised index/context worker](index-context-worker.md) now performs the
+[supervised index/context worker](../../architecture/components/index-context-worker.md) now performs the
 entire source materialization, capture, indexing and context operation in a
 preemptible child with kernel limits. The synchronous adapter remains for
 trusted tests/development only and is not an untrusted-task fallback.
@@ -170,7 +172,7 @@ existing runtime, stop rather than fall back to host execution or LXD.
    cleanup reconciliation (13F-D) are implemented and deterministically tested.
    Real-host handshake, real cleanup proof and host acceptance are
    outstanding; see the
-   [first-task prerequisites](../phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites).*
+   [first-task prerequisites](phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites).*
    Add a production Core task
    lifecycle and durable approval record bound to project, device/binding,
    exact snapshot/digest, plan/digest, policy, selected model/route, image,
@@ -206,7 +208,9 @@ existing runtime, stop rather than fall back to host execution or LXD.
    at most **two** repair attempts for eligible code failures, mandatory
    reverification and the existing bounded review. Unsupported or unavailable
    checks must be reported as such, never as passed.
-5. **Task UI and results.** Add an Agent Task workflow, separate from Chat,
+5. **Task UI and results.** *Offline API and workbench implemented in
+   [Phase 13F-E](phase-13f-e-agent-tasks.md); not offline accepted, and refused
+   by default.* Add an Agent Task workflow, separate from Chat,
    showing snapshot, model/plan, approval, progress, verification, repair,
    review, bounded diff and terminal/uncertain outcomes. Creation and
    approval require authenticated, CSRF-protected requests; availability

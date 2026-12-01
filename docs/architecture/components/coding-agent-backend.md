@@ -1,7 +1,17 @@
 # SynAI Coding-Agent Backend Architecture
 
-The authoritative SynAI 2.0 system baseline is
-[docs/architecture/synai-2.0.md](architecture/synai-2.0.md). This document
+> **Component design record for Phases 0–12.** It describes the library in
+> `synai/agent.py`, `synai/tools.py` and `synai/coding_agent/`. In the web
+> platform, Browser Chat uses `Agent` with tools disabled, and the planner,
+> router, verifier, repair classifier and reviewer are reused by the offline
+> Phase 13F-B task runner, which an ordinary launch does not construct. The
+> local `CodingAgentRuntime` has no supported entry point since the terminal
+> interface was retired. Test counts and interpreter versions quoted below
+> are historical. See the [system overview](../system-overview.md) and
+> [project status](../../overview/project-status.md).
+
+The SynAI 2.0 system baseline is
+[docs/architecture/synai-2.0.md](../synai-2.0.md). This document
 describes retained agent and coding-agent backend components. It does not
 describe a supported local UI and is not a replacement for the distributed
 trust boundaries, protocol contracts, or Phase 13F-A prerequisites in the
@@ -764,7 +774,7 @@ flow with tool execution disabled; it does not invoke the local
 files. Only the web service may acquire the shared data-root lock; prior owner
 labels remain readable for lock-conflict reporting. Workspace lease/fencing
 primitives are not connected to web mutation routes. See
-[phase-13b-web.md](./phase-13b-web.md) for API, deployment, authentication,
+[phase-13b-web.md](../../milestones/phase-13/phase-13b-web.md) for API, deployment, authentication,
 recovery and Phase 12 compatibility details.
 
 ## Distributed architecture foundation (Phase 13C)
@@ -776,6 +786,6 @@ contents. The path-based Phase 13B registry, Phase 12 memory identity,
 `CodingAgentRuntime`, approval system, and existing execution backends remain
 separate from distributed project processing. Phase 13C does not
 include a production Client Agent, Sandbox Broker, distributed task execution,
-or project mutation. See [phase-13c-distributed.md](./phase-13c-distributed.md)
+or project mutation. See [phase-13c-distributed.md](../../milestones/phase-13/phase-13c-distributed.md)
 for protocol versions, storage bounds, privacy rules, API contracts, and
 deferred decisions.

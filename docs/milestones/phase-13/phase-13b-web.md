@@ -1,5 +1,7 @@
 # Phase 13B web foundation
 
+> **Milestone record (Phase 13B, 2026-10).** It describes the web foundation as delivered. Later phases added distributed identities and snapshots (13C), Browser Chat and event streams (13D), the Client Agent (13E) and gated Agent Task routes (13F-E), so the phase-boundary statements near the end describe 13B at completion, not today. The service configuration and deployment guidance remains valid and is summarized in [configuration](../../operations/configuration.md) and [deployment](../../operations/deployment.md). Current state: [project status](../../overview/project-status.md).
+
 Phase 13B established the read-only browser/API foundation. Phase 13D added
 authenticated browser chat and project activity streaming; those capabilities
 are documented in [Phase 13D browser chat](phase-13d-web-chat.md). Browser

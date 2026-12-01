@@ -1,5 +1,7 @@
 # Phase 13E — Linux Client Agent
 
+> **Milestone record and current user guide (Phase 13E).** This remains the operating guide for `synai-client`. Current state: [project status](../../overview/project-status.md).
+
 Phase 13E adds an unprivileged Linux Client Agent for explicitly authorized,
 read-only project snapshots. The Core keeps the existing Phase 13C Ed25519
 pairing, signed device HTTP authentication, workspace-binding identities,

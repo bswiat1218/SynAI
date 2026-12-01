@@ -377,7 +377,7 @@ this session.
 Same-UID namespace mutation and mapped-SHM truncation remain HIGH production
 blockers. `fallocate` does not solve identity separation, complete owner IPC,
 quota enforcement, or crash/power-loss acceptance. No production adapter was
-activated. See [the consolidated run report](../../docs/development/phase-13-verification.md)
+activated. See [the consolidated run report](../../docs/history/verification/phase-13-verification.md)
 and [the original acceptance matrix](../../docs/security/phase-13f-a5-acceptance.md).
 
 ## Protected-owner feasibility assessment (offline, 2026-11-27)

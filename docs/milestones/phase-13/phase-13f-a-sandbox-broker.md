@@ -1,5 +1,7 @@
 # Phase 13F-A — Isolated Sandbox Broker
 
+> **Milestone record and A.5 engineering narrative (Phase 13F-A, 2026-10 to 2026-11).** Statements that Core task records are disabled, or that the only authorization source is the test-only integration grant, predate Phases 13F-B to 13F-E: an offline production task authority, Broker adapter, mTLS transport, reconciliation and task API now exist, all refused by default. Nothing here is host qualified. Acceptance status for A.5 is held only in the [A.5 matrix](../../security/phase-13f-a5-acceptance.md). Current state: [project status](../../overview/project-status.md).
+
 Phase 13F-A adds a separately launchable `synai-broker` process and its
 standalone package under `synai/broker/`. It does **not** connect the Broker
 to browser tasks, model-generated tool calls, or `CodingAgentRuntime`. The
@@ -122,7 +124,7 @@ Broker identity, so it cannot pass Broker runtime readiness.
 
 ## Phase 13F-A.5 — quota-aware task workspace slots
 
-The [authoritative A.5 acceptance inventory](security/phase-13f-a5-acceptance.md)
+The [authoritative A.5 acceptance inventory](../../security/phase-13f-a5-acceptance.md)
 tracks the coordinated offline program, existing components, independently
 pending kernel/runtime evidence and production blockers. Passing a model or
 candidate check does not promote any live acceptance row.
@@ -694,7 +696,7 @@ This is a fail-closed implementation, not proof of production enforcement.
 No host quota, identity, service, image, or policy was provisioned by this
 change. Unit tests use deterministic inspectors and do not count as kernel
 quota acceptance. An explicitly opt-in write harness is available at
-[`scripts/verify_broker_quota_lab.py`](../scripts/verify_broker_quota_lab.py);
+[`scripts/verify_broker_quota_lab.py`](../../../scripts/verify_broker_quota_lab.py);
 it requires `--confirm-write-test`, only writes below an empty operator-
 selected quota slot, and deliberately leaves its generated evidence in
 place. The prior loopback lab result remains development evidence only.
@@ -807,7 +809,7 @@ and broader serving-loop I/O isolation remains deployment qualification work.
 
 ### Phase 13F-A.5.1b: offline Rust inspector prototype
 
-The standalone [quota-inspector prototype](../prototypes/quota-inspector/README.md)
+The standalone [quota-inspector prototype](../../../prototypes/quota-inspector/README.md)
 is a bounded ordinary-user fixture harness, not an installed inspector, daemon
 or privileged kernel backend. It compiles independently of the Python Broker.
 The existing Python v1 client remains unchanged. Shared synthetic golden
@@ -881,9 +883,9 @@ acceptance gates remain active. No native backend or A.5.1c work is introduced.
 
 #### Phase 13F-A.5.1c.0: offline native inspector foundation
 
-The [native library](../prototypes/quota-inspector-native/README.md) is physically
+The [native library](../../../prototypes/quota-inspector-native/README.md) is physically
 and build-separated from the fixture server. Both reuse only the unchanged
-[v1 role/canonical identity library](../prototypes/quota-inspector-protocol/README.md).
+[v1 role/canonical identity library](../../../prototypes/quota-inspector-protocol/README.md).
 No daemon, listener, service configuration, production fixture switch, installed
 inventory loader or kernel query is introduced. Synthetic adapters are compiled
 only in Rust unit-test builds; integration tests link the non-test native library
@@ -915,7 +917,7 @@ SQLite native VFS, external bind-source acceptance and Phase 13F-B remain gated.
 
 #### Phase 13F-A.5.1c.2: minimal offline quota ABI contract
 
-The separate [ABI library](../prototypes/quota-inspector-abi/README.md) models only
+The separate [ABI library](../../../prototypes/quota-inspector-abi/README.md) models only
 x86_64 Linux GNU LP64 project GETQUOTA/GETINFO commands, initialized fixed layouts,
 checked units, validity masks, errno classes and decoded **untrusted candidates**.
 It is dependency-free and now includes an intentionally narrow callable
@@ -1016,7 +1018,7 @@ custody require deployment-specific least-privilege review.
 Phase 13F-A.2 host findings, storage design, mTLS handshake evidence,
 operator provisioning/rollback procedure, and reviewer package are recorded
 in the
-[Phase 13F-A.2 qualification package](./security/phase-13f-a2-qualification.md).
+[Phase 13F-A.2 qualification package](../../security/phase-13f-a2-qualification.md).
 That package is not an independent security review or runtime acceptance.
 
 | Invariant | Enforcement | Test/evidence | Result |

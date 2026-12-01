@@ -1,5 +1,7 @@
 # Phase 13C distributed foundation
 
+> **Milestone record (Phase 13C, 2026-10).** Statements that no Client Agent, Broker, task-creation or execution endpoint exists describe 13C at completion. The Client Agent arrived in 13E, the Broker in 13F-A, and Phase 13F-E added production-task routes that refuse by default. The identity, pairing and snapshot contracts here remain in force. Current state: [project status](../../overview/project-status.md).
+
 Phase 13C adds server-owned logical project identity, paired-device enrollment
 contracts, bounded immutable source snapshots, and a read-only adapter into
 the existing repository intelligence. At that phase it did not include a Linux

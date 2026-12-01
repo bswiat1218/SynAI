@@ -1,5 +1,7 @@
 # Phase 13F-C: production Core-to-Broker mTLS transport
 
+> **Milestone record (Phase 13F-C, 2026-11).** Current state: [project status](../../overview/project-status.md).
+
 **Status: offline protocol integration implemented and deterministically
 tested. Not wired to any route, UI, CLI or app factory. Host isolation is not
 accepted, no real-host handshake evidence exists, and production Agent Tasks

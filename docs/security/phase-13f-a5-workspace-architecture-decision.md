@@ -15,7 +15,7 @@ lease/result ambiguity keeps the existing ledger uncertain/quarantined.
 Publication in private Broker storage is not durable readiness. Owned workers
 retain descriptors until physical completion, and no copied workspace or test
 result authorizes Podman start. Current evidence and remaining review/native
-gates are in [the consolidated report](../development/phase-13-verification.md).
+gates are in [the consolidated report](../history/verification/phase-13-verification.md).
 
 This design extends the existing Phase 13F-A.5 architecture and 13-row
 [acceptance matrix](phase-13f-a5-acceptance.md). It does not create a second

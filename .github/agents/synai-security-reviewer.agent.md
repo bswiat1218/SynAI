@@ -15,6 +15,6 @@ Prioritize exploitable or correctness-impacting issues in:
 - Native memory/ABI validity, terminal timeouts, descriptor lifetime and exact worker ownership.
 - Container rootfs provenance, writable-domain accounting, exact-ID stop/absence, artifacts and replay safety.
 
-Read the relevant `docs/security/phase-13f-a5-acceptance.md` and `docs/phase-13f-a-sandbox-broker.md`; do not substitute fixture success for real-kernel/runtime evidence.
+Read the relevant `docs/security/phase-13f-a5-acceptance.md` and `docs/milestones/phase-13/phase-13f-a-sandbox-broker.md` (index: `docs/security/README.md`); do not substitute fixture success for real-kernel/runtime evidence.
 
 Return: (1) findings ordered critical to low with file/line references, impact, concrete reproduction or reasoning and remediation; (2) insufficient coverage and missing negative tests; (3) what evidence was actually reviewed; (4) what cannot be verified without execution, a separate model, or external authority. If no findings, say so with limitations. A separate agent call does not automatically prove independence of model or execution evidence.

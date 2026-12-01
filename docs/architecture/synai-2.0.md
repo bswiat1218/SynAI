@@ -1,12 +1,31 @@
 # SynAI 2.0 Architecture Baseline
 
+> **Baseline as of 2026-10-10, the Phase 13F-A entry.** The goals, non-goals,
+> identity model, authorization layering, failure rules and gates in this
+> document remain in force. Its statements about what is implemented predate
+> Phases 13F-B to 13F-E. For the system as it is now, read the
+> [system overview](./system-overview.md) and
+> [project status](../overview/project-status.md). The text below is kept as
+> written, as the record of the approved baseline and its alignment
+> assessment.
+>
+> | Statement in this baseline | What changed later |
+> |---|---|
+> | §2: Core has no "Core claim service, Broker client" | A production task authority, claim ledger, Broker adapter and mTLS transport exist, verified offline only (13F-B, 13F-C). A default launch constructs none of them; with `SYNAI_CORE_BROKER_CONTROL=1` Core constructs the claim authority and, given execution targets, the task authority and reconciliation service. The adapter, runner, controller and mTLS transport are never constructed outside tests. |
+> | §5: the Broker "is a future, separate trust domain … not a current implementation" | The Broker service is implemented (13F-A). It cannot start without unprovisioned storage, its readiness is false on every path, and it is not host qualified. |
+> | §8: the task "state machine and claim API are not implemented" | A supervised production-task state machine, API and workbench exist offline (13F-B, 13F-E). Every mutation is refused with ordinary initialization. `/api/v1/execution-targets` still reports no targets and `execution_available: false`. |
+> | §9 and §16 (A2, A7): no task route; no Core-authoritative claim integration | Routes exist and refuse; Core-authoritative claims are integrated offline. Host acceptance is still missing. |
+> | §12: reconciliation is "required future behavior" | Exact-allocation reconciliation is implemented offline (13F-D); release is refused under NO-GO. |
+> | §11: no client patch application | Unchanged. |
+> | §14: no production Core image or deployment manifest | Unchanged. |
+
 **Status:** Phase 13F-A architecture/design approved by operator on
 2026-10-10; restricted Broker code is present, while Core integration and
 runtime security acceptance remain pending.
 See [the alignment assessment](#16-phase-13b13e-alignment-assessment)
 and [Phase 13F-A entry and 13F-B acceptance gates](#17-phase-13f-a-entry-and-13f-b-acceptance-gates).
 
-This is the primary architecture reference for SynAI 2.0. It consolidates the
+This was the primary architecture reference at the Phase 13F-A entry. It consolidates the
 checked-in Phase 13B–13E implementation notes, the existing agent architecture,
 and code inspected in this repository. It distinguishes implemented behavior
 from intended future behavior; source code and tests, not UI labels or plans,
@@ -122,7 +141,7 @@ endpoint, nor a device credential on a browser endpoint.
 
 Core receives only individual bounded snapshot objects, validates them and
 stores them separately from conversation history and Phase 12 project memory.
-Its [supervised worker](../development/index-context-worker.md) verifies content
+Its [supervised worker](components/index-context-worker.md) verifies content
 and performs source capture, read-only indexing/context selection in a
 resource-limited, preemptible child; no untrusted source parsing occurs in the
 supervisor. This same-UID child is an availability boundary, not the separate
@@ -533,9 +552,9 @@ implementation beyond its separately reviewed scope.
 
 ## 18. Source and test evidence
 
-Architecture and phase documentation: [agent architecture](../agent-architecture.md),
-[13B](../phase-13b-web.md), [13C](../phase-13c-distributed.md),
-[13D](../phase-13d-web-chat.md), [13E](../phase-13e-client-agent.md).
+Architecture and phase documentation: [agent architecture](components/coding-agent-backend.md),
+[13B](../milestones/phase-13/phase-13b-web.md), [13C](../milestones/phase-13/phase-13c-distributed.md),
+[13D](../milestones/phase-13/phase-13d-web-chat.md), [13E](../milestones/phase-13/phase-13e-client-agent.md).
 
 Representative tests: `tests/test_web_foundation.py`,
 `tests/test_web_distributed.py`, `tests/test_client_agent.py`,

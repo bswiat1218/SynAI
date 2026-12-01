@@ -58,3 +58,15 @@ The original Phase 13A plan copies are not included in the active documentation
 tree. This record reflects the explicit trust invariants and checked-in Phase
 13B/13C runner-boundary notes; it does not claim to reproduce a missing
 historical approval.
+
+## Status note (2026-12-01)
+
+The decision is unchanged. Since this record was written, Core-side task
+authority, a claim ledger, a Broker adapter and an mTLS transport were
+implemented and verified offline (Phases 13F-B to 13F-E). A default launch
+constructs none of them. With the opt-in Broker control listener Core
+constructs the claim authority and, given execution targets, the task
+authority and reconciliation service; the adapter, task runner and mTLS
+transport are never constructed outside tests. No host or runtime acceptance
+exists.
+See [project status](../../overview/project-status.md).

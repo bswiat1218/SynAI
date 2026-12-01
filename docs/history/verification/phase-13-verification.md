@@ -6,6 +6,77 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## CI observation at `02c1ffa` and documentation restructuring — 2026-12-01
+
+**CI (observed, not executed locally).** The fixture-remediation commit
+`02c1ffa3d08c3bbf42b32226369fdd2a2dbce513` is `main` and matches
+`origin/main`. GitHub Actions
+[run 46603698148](https://github.com/bswiat1218/SynAI/actions/runs/46603698148)
+for that SHA was read through the Actions API during a documentation audit:
+
+| Job | Conclusion | Observed detail |
+| --- | --- | --- |
+| `tests` | success | Log tail: `Ran 1347 tests in 298.437s` / `OK (skipped=31)` |
+| `deterministic-native` | success | Every step succeeded, including "Test protected-owner compatibility prerequisites", which failed at `59f0c47`, and the analyzer and sanitizer steps that had not run then |
+| `frontend` | success | Typecheck, Test and Build steps succeeded |
+| `toolcache-trust-diagnostic` | success | Diagnostic only |
+
+Not read: native and frontend test counts, and the composition of the 31
+skips (an earlier run with the same count recorded 26 Rust/native-harness,
+4 opt-in container/Ollama and 1 unbuilt-VFS skip). No log is retained in the
+repository. In short: CI was observed green at `02c1ffa`, which is the
+"trusted full CI rerun" requested in the entry below, for that commit only.
+It is hosted-runner offline evidence, read by an agent and not independently
+re-checked. The change set described next has **not** been run in CI.
+
+**Unchanged decisions.** Phase 13F-E offline acceptance: **NOT ACCEPTED**.
+A verifiably independent review, protected reconciliation-history anchoring,
+independent physical supervision and stream-bound mTLS pinning remain open.
+Production Broker and Agent Task execution: **NO-GO**. No A.5 matrix row
+changed.
+
+**Documentation restructuring (this entry's change set).** Documentation was
+reorganized by purpose; this record moved from `docs/development/` to
+`docs/history/verification/`. Clickable links in this record were retargeted.
+Earlier entries are otherwise unchanged, and their plain-text path mentions
+keep the locations of the time; see the
+[relocation table](../README.md#relocated-documents). No production source,
+workflow, readiness control or acceptance requirement was changed. The change
+set is not documentation-only: one read-only tool and one test were added,
+`scripts/check_docs.py` and `tests/test_docs_links.py`.
+
+**Executed validation (this session, Python 3.12.3, working tree on top of
+`02c1ffa`, uncommitted).**
+
+| Command | Result |
+| --- | --- |
+| `.venv-3.12-ubuntu/bin/python -B scripts/check_docs.py` before any move | 44 Markdown files, 207 internal links, 0 problems (baseline) |
+| Same command after the restructuring | 60 Markdown files, 520 internal links (96 with heading anchors) and 51 code-font path mentions in `README.md` and `.github/`; **0 problems** |
+| `PYTHONPATH=tests .venv-3.12-ubuntu/bin/python -B -m unittest -q tests.test_docs_links tests.test_web_openapi tests.test_web_foundation` | **17 passed** |
+| `git diff --check` and `git diff --cached --check` | Clean |
+| Search for the former document paths outside the relocation table | None remaining |
+| `git status --short -- synai web .github/workflows pyproject.toml` | No changes |
+
+The link check found three broken links immediately after the automated
+retargeting (link text in code font was skipped); they were corrected and the
+check rerun. Moved historical files were compared with `HEAD` after
+normalizing link targets: this record and the archived checkpoint differ only
+by link targets, the archive banner and this entry.
+
+A read-only SynAI Security Reviewer pass over the new and changed pages
+reported one high and six medium wording findings, among them that
+`synai-broker` cannot start without provisioned storage, that only one of
+three readiness reasons is unconditional, and that the single-host path is a
+proposed target. Each was checked against source and the pages were
+corrected. The reviewer ran no tests, could not diff against `HEAD`, and its
+model independence is not established; this is not an independent acceptance
+review.
+
+**Not run:** full Python discovery (the default `/tmp` fails the Broker
+fixtures' ancestry check, as recorded below), the native job, the frontend
+scripts and Playwright (no frontend or shared contract changed). Mermaid
+diagrams were not rendered. CI has not run on this change set.
+
 ## Phase 13F-E CI fixture remediation — 2026-12-01
 
 The [source test log](https://github.com/bswiat1218/SynAI/actions/runs/46600344748/job/142479704477)
@@ -24,10 +95,10 @@ guards. Only tests and these records changed:
 
 | Fixture | Correction and refusal checked |
 | --- | --- |
-| [Native owner semantics](../../prototypes/sqlite-dirfd-vfs/test_owner.py) (4 errors) | Issue signed 120-second claims on the same controlled wall clock used inside the transaction. An expired claim with a stale caller time leaves the slot free and writes no operation. The history fixture now completes the running removal and releases its slot in the same transaction, using its operation ID and deadline. Original assertions for opaque results, oversized evidence and 513 sequential allocations are retained. |
-| [Snapshot finalization](../../tests/test_broker.py) | Forward the cancellation argument through the real recursive immutability routine. Expire the monotonic clock at the deadline **after the snapshot root** is immutable; assert `snapshot_deadline`, mode `0500`, and no published workspace. |
-| [Reconciliation](../../tests/test_broker_reconciliation.py) | Exercise trust loss during both inspect and remove on independent allocations. An inconclusive inspection fences the subsequent removal even after trust returns: no second absence probe, runtime mutation or release. |
-| [Owner restart](../../tests/test_broker_registry_owner.py) | `release_pending` is a pre-restart state, not permission to resume cleanup. After restart the original allocation is quarantined, ordinary slot access is refused, custody is unresolved and the pending-release queue is empty. |
+| [Native owner semantics](../../../prototypes/sqlite-dirfd-vfs/test_owner.py) (4 errors) | Issue signed 120-second claims on the same controlled wall clock used inside the transaction. An expired claim with a stale caller time leaves the slot free and writes no operation. The history fixture now completes the running removal and releases its slot in the same transaction, using its operation ID and deadline. Original assertions for opaque results, oversized evidence and 513 sequential allocations are retained. |
+| [Snapshot finalization](../../../tests/test_broker.py) | Forward the cancellation argument through the real recursive immutability routine. Expire the monotonic clock at the deadline **after the snapshot root** is immutable; assert `snapshot_deadline`, mode `0500`, and no published workspace. |
+| [Reconciliation](../../../tests/test_broker_reconciliation.py) | Exercise trust loss during both inspect and remove on independent allocations. An inconclusive inspection fences the subsequent removal even after trust returns: no second absence probe, runtime mutation or release. |
+| [Owner restart](../../../tests/test_broker_registry_owner.py) | `release_pending` is a pre-restart state, not permission to resume cleanup. After restart the original allocation is quarantined, ordinary slot access is refused, custody is unresolved and the pending-release queue is empty. |
 
 **Local evidence (Python 3.12.3, SQLite 3.46.1).** On the baseline the native
 owner class reproduced the four CI errors at the post-lock time check. After
@@ -170,7 +241,7 @@ documented protected-storage and supervision dependencies before offline
 acceptance. The minimum host-qualification prerequisite remains recovery
 and review of the original P1A command set, followed only by separately
 authorized exact-host read-only inventory; see the
-[A.5 ledger](../security/phase-13f-a5-acceptance.md). That prerequisite does
+[A.5 ledger](../../security/phase-13f-a5-acceptance.md). That prerequisite does
 not authorize a real disposable coding task.
 
 ## Phase 13F-E slot-domain custody follow-up — 2026-11-29
@@ -610,7 +681,7 @@ Pre-v16 tasks belonging to the current session are conservatively surfaced
 for acknowledgment before a new creation; exact legacy-key replay remains
 valid. The migration test covers multiple legacy tasks, another session,
 replayed acknowledgment and delayed creation.
-See the [API/design note](../phase-13f-e-agent-tasks.md) for the precise
+See the [API/design note](../../milestones/phase-13/phase-13f-e-agent-tasks.md) for the precise
 contract and fail-closed limitations.
 
 Local adversarial tests first reproduced an unindexed claim join, a missing
@@ -763,7 +834,7 @@ Production execution remains **NO-GO**.
 
 Schema v14 pins the target image profile at creation; pre-existing tasks
 without that pin fail closed rather than inheriting current configuration.
-The [API/design note](../phase-13f-e-agent-tasks.md) describes the migration
+The [API/design note](../../milestones/phase-13/phase-13f-e-agent-tasks.md) describes the migration
 and limitations. Python 3.12.3 task/API/reconciliation/OpenAPI batch: 107
 passed; distributed/foundation batch: 104 passed; planner: 40 passed.
 The final task/API/reconciliation/OpenAPI/planner/reviewer batch passed 192:
@@ -804,7 +875,7 @@ adversarial UI/API coverage and independently verified review were outstanding.
 The later profile-pin increment above resolves creation-time pinning.
 Production Broker and real task execution remain **NO-GO**.
 
-The [API/design notes](../phase-13f-e-agent-tasks.md) describe the
+The [API/design notes](../../milestones/phase-13/phase-13f-e-agent-tasks.md) describe the
 session-scoped lifecycle endpoints, approval, events and bounded workbench.
 Tests inject the existing runner and a fake Broker; ordinary Core composition
 returns a fixed unavailable capability and never creates that controller or
@@ -843,7 +914,7 @@ model and real host isolation were not verified.
 ## Phase 13F-E read-only increment — 2026-11-29
 
 **PARTIALLY COMPLETE — offline control plane unfinished; production NO-GO.**
-See [design and API notes](../phase-13f-e-agent-tasks.md). This increment
+See [design and API notes](../../milestones/phase-13/phase-13f-e-agent-tasks.md). This increment
 adds authenticated capability and session-scoped production-task summaries,
 an unsent workbench draft, and no execution route or Broker transport. It also
 fixes a reproduced approval defect: changing the image profile previously
@@ -876,7 +947,7 @@ This was static review, not real-host or independently verified model evidence.
 | Operator routes | **Wired** into the running Core through `create_broker_control_app`, which shares the control listener's task authority. Under NO-GO, authenticated inspection, audit and `retain` decisions are live. Every `release` is refused, because no Broker identity is pinned. Fresh Broker evidence is refused (`503 production_broker_not_qualified`) because the launcher injects no transport, and removal needs a separate default-off authorization. See the wiring addendum below. |
 | Production Broker and Agent Tasks | **NO-GO.** |
 
-Design and contract: [Phase 13F-D](../phase-13f-d-reconciliation.md).
+Design and contract: [Phase 13F-D](../../milestones/phase-13/phase-13f-d-reconciliation.md).
 The starting commit was `15636ec` (CI run 46217236916, user-reported green;
 1,063 tests, 31 skips).
 
@@ -1040,7 +1111,7 @@ routes, the CLI or `broker_control.py`) is preserved.
 | Host isolation | **Not accepted.** |
 | Production Agent Tasks | **Not enabled.** Nothing constructs the transport outside tests. Production Broker remains **NO-GO**. |
 
-Design and contract: [Phase 13F-C](../phase-13f-c-broker-transport.md).
+Design and contract: [Phase 13F-C](../../milestones/phase-13/phase-13f-c-broker-transport.md).
 The starting commit was `f4b103f` (CI run 46209359062, user-reported green).
 
 ### What was implemented
@@ -1141,7 +1212,7 @@ loopback exercised only as configuration.
 | Host isolation | **Not accepted.** |
 | Production Agent Tasks | **Not enabled.** Production Broker remains **NO-GO**. |
 
-Design: [Phase 13F-B](../phase-13f-b-production-task-authority.md).
+Design: [Phase 13F-B](../../milestones/phase-13/phase-13f-b-production-task-authority.md).
 
 ### Commit and CI
 
@@ -1247,7 +1318,7 @@ The closeout checks also found:
 
 Production Broker stays **NO-GO**. The prerequisites for the first real
 disposable task are listed in
-[the design document](../phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites).
+[the design document](../../milestones/phase-13/phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites).
 
 ## Hard-bounded index/context worker — 2026-11-28
 
@@ -1390,7 +1461,7 @@ Executed after the repair:
 
 ### Implementation and resource observations
 
-See [the worker contract](index-context-worker.md) for lifecycle, IPC, limits,
+See [the worker contract](../../architecture/components/index-context-worker.md) for lifecycle, IPC, limits,
 ownership/recovery, synchronous-adapter restrictions and integration boundaries.
 New worker modules run all snapshot object reads, view materialization and
 verification, index construction/tokenization/AST processing, queries and
@@ -1561,7 +1632,7 @@ ran 954 Python tests with one failure and 31 skips, and passed
 deterministic-native. Those remote logs were not retrieved during this run.
 No push, host change, Broker activation, readiness change or index-worker work.
 
-In [snapshot recovery](../../synai/web/snapshots.py),
+In [snapshot recovery](../../../synai/web/snapshots.py),
 `_check_commit_contents()` previously allowed any shorter recorded file
 without reading its bytes; it applied that staging allowance even in
 `sealed` and `published`. `_owned_storage_entries()` checked entries present
@@ -1580,7 +1651,7 @@ recovery and bounded unrelated admission.
 
 ### Correction and adversarial review
 
-- [Recovery](../../synai/web/snapshots.py) requires exact complete inventory,
+- [Recovery](../../../synai/web/snapshots.py) requires exact complete inventory,
   lengths and SHA-256 for sealed/published content, including a tree already
   sealed before its phase update. Journal content totals, upload manifest and
   project/device/binding provenance must agree.
@@ -1589,7 +1660,7 @@ recovery and bounded unrelated admission.
   the identity-verified, full-length, digest-verified upload (or the canonical
   manifest). Unknown entries, even empty expected names, are now quarantined:
   emptiness and a known parent do not establish descendant ownership.
-- [Schema v11](../../synai/web/database.py) adds nullable
+- [Schema v11](../../../synai/web/database.py) adds nullable
   `recovery_contents_json`. Before the first deletion, recovery durably records
   validated file lengths/digests without changing the commit phase. This
   distinguishes crash-interrupted deletion from an unexpectedly incomplete
@@ -1688,7 +1759,7 @@ durable marker, unlink, rmdir and root-removal-before-retirement boundaries.
 ### Handoff and remaining gates
 
 The local correction commit also contains this report and the
-[checkpoint](agent-run-state.md); its exact SHA is supplied in the handoff.
+[checkpoint](../archive/agent-run-state-through-2026-12-01.md); its exact SHA is supplied in the handoff.
 The deterministic-native workflow is unchanged and was not rerun locally.
 The operator must push the correction and obtain passing Python and
 deterministic-native jobs before calling the snapshot milestone
@@ -1794,7 +1865,7 @@ was withdrawn after review because valid configuration bounds slots to four.
 Growing historical records and opaque value admission still need bounded
 domain-response contracts, and policy identity must be separated from physical
 registry owner identity/sealing. No competing partial authority was installed.
-See [the prototype assessment](../../prototypes/sqlite-dirfd-vfs/README.md).
+See [the prototype assessment](../../../prototypes/sqlite-dirfd-vfs/README.md).
 
 ### Test infrastructure
 
@@ -1810,7 +1881,7 @@ the environment is restored afterward. Browser tests passed with the same
 loopback-only environment. Production HTTP clients, network policy, seccomp and
 Bubblewrap were not changed or bypassed.
 
-[CI](../../.github/workflows/ci.yml) adds pinned Rust 1.99.0, an explicit SQLite
+[CI](../../../.github/workflows/ci.yml) adds pinned Rust 1.99.0, an explicit SQLite
 3.45.1 header/runtime version gate on Ubuntu 24.04, debug/release tests/builds for
 all four crates, fmt, warnings-denied Clippy, forced C builds, GCC analysis,
 ASan/UBSan and owner tests with project dependencies. Runner package versions are
@@ -1877,18 +1948,18 @@ warning-clean full suite is made.
 ## Phase inventory and completion classification
 
 This inventory is not another A.5 matrix. The original
-[13-row matrix](../security/phase-13f-a5-acceptance.md) remains authoritative.
+[13-row matrix](../../security/phase-13f-a5-acceptance.md) remains authoritative.
 
 | Documented milestone | Classification / remaining acceptance |
 | --- | --- |
 | Architecture baseline / former 13A | Design/history inspected; no new implementation authority inferred |
-| [13B](../phase-13b-web.md) | COMPLETE_VERIFIED for current offline authentication, bounded metadata, ownership/coordinator tests; production deployment not qualified |
-| [13C](../phase-13c-distributed.md) | COMPLETE_VERIFIED for current offline identities, pairing/auth separation, immutable snapshots and adapter tests |
-| [13D](../phase-13d-web-chat.md) | COMPLETE_VERIFIED for tested API/components/typecheck/build and six browser tests; LIVE_EVIDENCE_REQUIRED for configured Ollama |
-| [13E](../phase-13e-client-agent.md) | COMPLETE_VERIFIED for tested private state/binding/consent and actual local pairing/presence/upload/restart/revocation; deployed client/server qualification not inferred |
-| [13F-0](../phase-13f-0-cleanup.md) | COMPLETE_VERIFIED source/wheel retirement, installed-wheel app-factory health/readiness/login and client parser help; production service launch not qualified |
-| [13F-A/A.1](../phase-13f-a-sandbox-broker.md) | Restricted source/contract regressions present; LIVE_EVIDENCE_REQUIRED for runtime/security acceptance |
-| [13F-A.2](../security/phase-13f-a2-qualification.md) | Historical qualification package remains NOT READY; exact identity/storage/runtime acceptance requires external approval |
+| [13B](../../milestones/phase-13/phase-13b-web.md) | COMPLETE_VERIFIED for current offline authentication, bounded metadata, ownership/coordinator tests; production deployment not qualified |
+| [13C](../../milestones/phase-13/phase-13c-distributed.md) | COMPLETE_VERIFIED for current offline identities, pairing/auth separation, immutable snapshots and adapter tests |
+| [13D](../../milestones/phase-13/phase-13d-web-chat.md) | COMPLETE_VERIFIED for tested API/components/typecheck/build and six browser tests; LIVE_EVIDENCE_REQUIRED for configured Ollama |
+| [13E](../../milestones/phase-13/phase-13e-client-agent.md) | COMPLETE_VERIFIED for tested private state/binding/consent and actual local pairing/presence/upload/restart/revocation; deployed client/server qualification not inferred |
+| [13F-0](../../milestones/phase-13/phase-13f-0-cleanup.md) | COMPLETE_VERIFIED source/wheel retirement, installed-wheel app-factory health/readiness/login and client parser help; production service launch not qualified |
+| [13F-A/A.1](../../milestones/phase-13/phase-13f-a-sandbox-broker.md) | Restricted source/contract regressions present; LIVE_EVIDENCE_REQUIRED for runtime/security acceptance |
+| [13F-A.2](../../security/phase-13f-a2-qualification.md) | Historical qualification package remains NOT READY; exact identity/storage/runtime acceptance requires external approval |
 | A.5 safety/lifetime/R1–R6/native continuations | Deterministic corrections retested where environment permits; native root-owned loader fixtures and current-C gates BLOCKED |
 | A.5 complete engineering/acceptance | IMPLEMENTED_UNTESTED C repairs; OFFLINE_VERIFIED, not activated, protected-owner domain IPC and crash-surviving supervisor (see addendum below; earlier status was IMPLEMENTATION_MISSING); LIVE_EVIDENCE_REQUIRED / EXTERNAL_APPROVAL_REQUIRED for owner UID/custody, cgroup containment and all live rows |
 | F-B, G, H and unspecified future features | Not authorized implementation; retain task execution/patch application disabled |
@@ -2087,10 +2158,10 @@ The previous draft left two Class A workstreams as IMPLEMENTATION_MISSING.
 That draft was rejected, and this continuation implements both as non-activated
 components:
 
-- [`registry_owner.py`](../../synai/broker/registry_owner.py) with
-  [tests](../../tests/test_broker_registry_owner.py), 27 tests.
-- [`supervision.py`](../../synai/broker/supervision.py) with
-  [tests](../../tests/test_broker_supervision.py), 21 tests.
+- [`registry_owner.py`](../../../synai/broker/registry_owner.py) with
+  [tests](../../../tests/test_broker_registry_owner.py), 27 tests.
+- [`supervision.py`](../../../synai/broker/supervision.py) with
+  [tests](../../../tests/test_broker_supervision.py), 21 tests.
 
 Two existing files were also changed:
 - `registry.py`: storage-owner custody split, and a domain method moved out of
@@ -2098,7 +2169,7 @@ Two existing files were also changed:
 - `app.py`: now delegates to that domain method.
 
 Design, scope limits and review dispositions are in the
-[A.5 section](../security/phase-13f-a5-acceptance.md#protected-registry-owner-ipc-and-crash-surviving-supervision-class-a).
+[A.5 section](../../security/phase-13f-a5-acceptance.md#protected-registry-owner-ipc-and-crash-surviving-supervision-class-a).
 
 Newly executed, in this session:
 
@@ -2185,7 +2256,7 @@ The three Python jobs ran `pip install -e .` and `unittest discover -s tests -v`
 ### This continuation (local commit `d94bd60`)
 
 Implementation, the fault-case table and the review are in the
-[A.5 section](../security/phase-13f-a5-acceptance.md#pinned-vfs-inside-the-owner-and-native-fault-coverage-class-a).
+[A.5 section](../../security/phase-13f-a5-acceptance.md#pinned-vfs-inside-the-owner-and-native-fault-coverage-class-a).
 Campaign 1 Stage A's first missing prerequisite is recorded under the A.5
 incident note.
 
@@ -2264,7 +2335,7 @@ Fixture execution is not live quota or sandbox evidence.
 
 **GO/NO-GO:** CI-only native testing is **GO**; the actual host sandbox,
 registry-owner identity/custody and production Broker remain **NO-GO**.
-The [single-host reassessment](single-host-phase-13.md) defines a separate
+The [single-host reassessment](../../milestones/phase-13/single-host-phase-13.md) defines a separate
 proposed target without modifying the historical A.5 acceptance standard.
 
 ## Single-host offline work — 2026-11-28

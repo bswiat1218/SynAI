@@ -1,5 +1,7 @@
 # Phase 13F-D — Exact-allocation cleanup and operator reconciliation
 
+> **Milestone record (Phase 13F-D, 2026-11, with later custody corrections).** Current state: [project status](../../overview/project-status.md).
+
 Status: **offline repository implementation with deterministic tests.**
 Production Broker and Agent Tasks remain **NO-GO**. No host, Podman or real
 container evidence exists for this phase.

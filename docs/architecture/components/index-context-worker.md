@@ -5,6 +5,12 @@ boundary, **not** the production Broker execution sandbox or proof of hostile
 same-UID host isolation. Broker and production sandbox remain **NO-GO**.
 Browser Chat stays tool-free; Agent Tasks and Phase 13F-B are not enabled.
 
+> **Later status (2026-12-01).** The Phase 13F-B task runner now uses this
+> worker for all snapshot intelligence, as this document required. That
+> runner is verified offline only and is not constructed in an ordinary
+> launch; no HTTP route exposes the worker. See
+> [project status](../../overview/project-status.md).
+
 ## Architecture and blocking work
 
 Use `SnapshotWorker(store).run(project_id, snapshot_id, manifest_digest, kind,
@@ -63,7 +69,7 @@ Core database/storage hard quotas are a separate deployment requirement.
 
 The maximum-size ASCII fixture has 500 files totaling exactly 64 MiB. Recorded
 local observations and test commands are in
-[the verification report](phase-13-verification.md). That fixture justifies a
+[the verification report](../../history/verification/phase-13-verification.md). That fixture justifies a
 practical starting profile, not guaranteed success for every pathological
 64-MiB input. Deep syntax, long identifiers and token floods either preserve
 explicit diagnostics or fail within the hard profile.

@@ -1,10 +1,12 @@
 # SynAI 2.0 Trust Boundaries
 
 This document records the mandatory architecture invariants and the current
-resource-authority matrix. Invariants are normative; they do not imply that a
-future Broker or client-side patch workflow is already implemented.
-Implementation status is summarized in
-[the canonical architecture](./synai-2.0.md).
+resource-authority matrix. Invariants are normative; they do not imply that
+Broker execution is accepted or enabled, or that a client-side patch workflow
+exists. Implementation status is summarized in the
+[system overview](./system-overview.md) and
+[project status](../overview/project-status.md); the original baseline is
+[synai-2.0.md](./synai-2.0.md).
 
 ## Mandatory invariants
 
@@ -36,7 +38,7 @@ authority. "Administer" is limited to the resource named in that column.
 | Browser | Its authenticated Core views; chat transcript/activity and project/device/snapshot metadata. No snapshot source bytes or local files. | Chat prompts and allowed metadata actions through authenticated/CSRF-protected APIs. No project source writes. | Browser rendering only; no tool, shell, task or container execution. | Authenticates the operator to Core. An operator can explicitly authorize paired-device metadata and request a snapshot; this is not local consent or execution approval. | No Core host, client, Broker or runtime administration. |
 | SynAI Core | Its authorized application state; validated immutable snapshots; configured legacy workspace identity/status metadata. | Private metadata, chat/history state, bounded upload staging and immutable snapshot objects. No arbitrary source-workspace mutation. | Own service logic and chat provider calls only; no distributed project code or general host commands. | Validates browser/device credentials and metadata actions. Cannot substitute for local consent or Broker policy/approval. | Its private metadata/snapshot storage and its own service lifecycle only; no client device or general container runtime administration. |
 | Linux Client Agent | Locally registered directory only after local binding authorization; its protected local identity/config. Per-capture consent gates transmission, not preview reads. | Its own protected state and local receipts; future changes only after a separately reviewed local policy and explicit consent. Current version writes no project content. | Its own bounded scan, hashing and network client. No shell, build/test or project-code execution. | Local user authorizes the directory for scoped reads and separately approves each upload after preview. Browser/Core requests cannot create either authorization. | Its local credential/binding state only; cannot administer Core/Broker/runtime. |
-| Sandbox Broker | Exact immutable task snapshot after authenticated task-claim validation. | Only its own disposable task container/layer and bounded result objects. No client workspace writes. | Only approved task workload in task-scoped containers subject to independent policy/limits. | Enforces Broker-side claim checks, fixed operation limits and cancellation; a current Core claim authority is not yet integrated. | Only task containers it created and verifies as its own. No Core/foreign runtime objects. |
+| Sandbox Broker | Exact immutable task snapshot after authenticated task-claim validation. | Only its own disposable task container/layer and bounded result objects. No client workspace writes. | Only approved task workload in task-scoped containers subject to independent policy/limits. | Enforces Broker-side claim checks, fixed operation limits and cancellation, and re-checks each claim against Core's live claim authority over the Core control listener. That integration is implemented and verified offline only (Phases 13F-B and 13F-C); it is not host qualified. | Only task containers it created and verifies as its own. No Core/foreign runtime objects. |
 | Task container | Its explicit task input and task-private filesystem. | Only task-private disposable writable storage. No host/client workspace. | Task code within Broker-imposed limits. | None. | None. |
 
 Retired local execution backends have no authority in the distributed design.
@@ -50,11 +52,12 @@ Retired local execution backends have no authority in the distributed design.
   association; it does not contain a server-resolvable local path.
 - Snapshot identity binds a project, source device, binding, canonical
   manifest and content digests. Its files are untrusted source input.
-- The [index/context worker](../development/index-context-worker.md) is a
+- The [index/context worker](components/index-context-worker.md) is a
   fixed supervised Core subprocess for untrusted snapshot materialization,
   verification, parsing and context generation. Kernel resource/process
   limits and exact pidfd termination do not grant Broker authority or prove
-  hostile same-UID filesystem isolation. No browser task route is enabled.
+  hostile same-UID filesystem isolation. Browser task routes exist since
+  Phase 13F-E but refuse every mutation with ordinary initialization.
 - Legacy path-based project identity and Phase 12 memory namespace are not
   distributed logical-project identities.
 - Broker allocation IDs and task claim IDs are not container IDs or
@@ -98,8 +101,12 @@ Retired local execution backends have no authority in the distributed design.
 - Browser authentication is single-user, not project-level multi-tenant ACL.
 - Server-side WebSocket device responses rely on TLS and ordered framing;
   they are not separately signed by a Core signing key.
-- The existing task table and identity contract do not establish a durable
-  claim/fencing authority.
+- The legacy `distributed_tasks` table and identity contract do not establish
+  a durable claim/fencing authority. The Phase 13F-B production task authority
+  and claim ledger do, but only as offline-verified code. A default launch
+  does not construct them; the opt-in Broker control listener constructs the
+  claim ledger and, given execution targets, the task authority, while the
+  task runner and Broker transport are never constructed outside tests.
 - The Broker has a restricted service/runtime implementation, but production
   service identity, deployment evidence and security acceptance are missing.
 - Standalone local `Sandbox` code can use a configured runtime and image,
@@ -119,8 +126,8 @@ Retired local execution backends have no authority in the distributed design.
 | No arbitrary project mount | Broker request schema and fixed mount policy; Core only stores snapshots | Broker-side path/mount rejection and runtime inspect tests. |
 | Local read/write consent | Client registry, preview, explicit capture consent; future patch consent | Client tests for binding revocation, noninteractive denial, path races and consent replay. |
 | Browser/device separation | Separate auth dependencies and credentials | Cross-namespace negative tests for every route/socket. |
-| Task/approval/policy boundary | `ProductionTaskAuthority` (SUPERVISED plan approval bound by an authority digest to principal, project, device, binding, snapshot, manifest, plan, route, policy, target, image and profiles, and scope), rechecked inside every `CoreBrokerAuthority` claim phase; see [Phase 13F-B](../phase-13f-b-production-task-authority.md). Production transport is disabled. | Broker repeats all checks; tampered/stale authorization tests (offline fake-Broker evidence only); real Broker host acceptance outstanding. |
-| Task-scoped disposable execution | Future Broker container construction | Inspect namespaces, mounts, capabilities, network and resource quotas on real rootless runtime. |
-| Ownership | Future Broker-created owner labels/ID ledger plus runtime verification | Reject foreign/replaced containers before every control action. |
+| Task/approval/policy boundary | `ProductionTaskAuthority` (SUPERVISED plan approval bound by an authority digest to principal, project, device, binding, snapshot, manifest, plan, route, policy, target, image and profiles, and scope), rechecked inside every `CoreBrokerAuthority` claim phase; see [Phase 13F-B](../milestones/phase-13/phase-13f-b-production-task-authority.md). Production transport is disabled. | Broker repeats all checks; tampered/stale authorization tests (offline fake-Broker evidence only); real Broker host acceptance outstanding. |
+| Task-scoped disposable execution | Broker container construction with a fixed profile (`synai/broker/runtime.py`); verified only with fake runtimes, and container start is currently refused | Inspect namespaces, mounts, capabilities, network and resource quotas on real rootless runtime. |
+| Ownership | Broker-created owner labels and registry ledger plus runtime verification; implemented, verified only with fake runtimes | Reject foreign/replaced containers before every control action. |
 | No replay | Durable claim ledger plus production operation journal (`intent → claimed → dispatched → …`); uncertain operations are never retried, and reconciliation uses only durable Core-recorded results | Crash injection around every side effect and lost acknowledgment, on the real Broker host. |
 | No automatic patch application | No current path; future Client Agent must implement explicit gate | Negative tests proving browser/task completion cannot cause local writes. |

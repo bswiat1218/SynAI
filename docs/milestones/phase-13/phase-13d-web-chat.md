@@ -1,5 +1,7 @@
 # Phase 13D — Browser Chat and Command Center
 
+> **Milestone record with acceptance results (Phase 13D, 2026-10).** The Chat and event-stream behaviour remains current. The Agent Tasks page described here as metadata became a gated workbench in [Phase 13F-E](phase-13f-e-agent-tasks.md); execution is still unavailable. The acceptance results below are historical and apply to the commit and environment they name. Current state: [project status](../../overview/project-status.md).
+
 Phase 13D adds an authenticated, chat-only browser application over the existing
 provider and conversation engine. It does not add Agent Task execution, host or
 sandbox tools, filesystem access, or patch application.

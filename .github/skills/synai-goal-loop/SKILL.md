@@ -9,7 +9,7 @@ Use this workflow when the task calls for finishing a milestone, implementing a 
 ## 1. Reconstruct (also after compaction)
 
 1. Inspect local branch, HEAD, staged/unstaged/untracked files and recent commits. Preserve all pre-existing work.
-2. Read `README.md`, applicable architecture documents, the authoritative milestone acceptance document, and `docs/development/agent-run-state.md` if it exists.
+2. Read `docs/index.md` (documentation map), `docs/overview/project-status.md`, the applicable architecture documents, the relevant milestone record under `docs/milestones/`, the authoritative acceptance document under `docs/security/`, and `docs/development/agent-run-state.md` if it exists.
 3. Inspect actual implementations and test discovery. Treat historical summaries/checkpoints as leads, not verified code or current runtime evidence.
 4. If the working tree changed since the checkpoint, reconcile and amend the queue before editing.
 
@@ -37,6 +37,8 @@ Maintain `docs/development/agent-run-state.md` for a substantial session. Use th
 - What was changed and how it was verified (exact commands/outcomes); what was skipped and why.
 - The active queue and **one next actionable task**; unresolved defects, risks, approvals and environment requirements.
 - Checkpoint timestamp and the last known current commit/diff reference; clearly distinguish past evidence from evidence newly executed this run.
+
+The checkpoint is working state, not permanent project documentation: it is not the roadmap, project status or an acceptance record. Put executed test results in the verification record (`docs/history/verification/phase-13-verification.md`), acceptance changes only in the authoritative acceptance document, and material capability changes in `docs/overview/project-status.md`. When a workstream ends, archive long checkpoint history under `docs/history/archive/` and keep the live file short.
 
 Update the checkpoint after a meaningful workstream, before a large context change, and at the end of the session. Do not overwrite pre-existing user notes or use a checkpoint as proof of acceptance. Commit only when Git policy allows. Re-read it after compaction, then independently validate its claims.
 

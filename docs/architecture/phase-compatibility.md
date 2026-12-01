@@ -1,5 +1,15 @@
 # Phase Compatibility and Traceability
 
+> **As of the Phase 13F-A entry (2026-10).** This matrix maps Phases 0–13E
+> onto the distributed design. Rows saying that no distributed planner, task
+> API or model routing exists predate Phase 13F-B, whose offline task runner
+> reuses the planner, router, verifier and reviewer; that runner is not
+> constructed in an ordinary launch. `test_conversation_browser.py`, cited in
+> the 13D row, was removed in
+> [Phase 13F-0](../milestones/phase-13/phase-13f-0-cleanup.md). Later
+> milestones are listed in the [roadmap](../overview/roadmap.md); current
+> state is in [project status](../overview/project-status.md).
+
 This matrix maps retained SynAI backend components and historical phases to
 the distributed architecture baseline. "Existing" describes code in this
 checkout; "planned" is not a feature claim. Superseded Phase 13A source-plan

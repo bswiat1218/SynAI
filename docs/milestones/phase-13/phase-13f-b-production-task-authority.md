@@ -1,5 +1,7 @@
 # Phase 13F-B: production task authorization and Core-to-Broker adapter
 
+> **Milestone record (Phase 13F-B, 2026-11).** Since this was written, [Phase 13F-E](phase-13f-e-agent-tasks.md) added task routes and a workbench. They use a task controller only when one is injected by a test; the launcher still constructs no runner, adapter or transport, so the statements below about reachability hold for an ordinary launch. Current state: [project status](../../overview/project-status.md).
+
 **Status: offline foundation implemented and repository CI-verified
 (`8092e01`, run 46208511690), tested against a deterministic Broker double.
 Host isolation is not accepted, and production Agent Tasks are not enabled.
@@ -204,7 +206,7 @@ the real authority, claim ledger, adapter and runner through it.
 
 This is protocol evidence only. **It is not production sandbox, isolation or
 cleanup evidence.** Results, review findings and the closeout re-check are in
-[Phase 13F-B verification](development/phase-13-verification.md#phase-13f-b-production-task-authority--2026-11-28).
+[Phase 13F-B verification](../../history/verification/phase-13-verification.md#phase-13f-b-production-task-authority--2026-11-28).
 
 ## First real disposable task prerequisites
 

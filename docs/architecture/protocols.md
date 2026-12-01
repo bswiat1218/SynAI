@@ -1,8 +1,13 @@
 # SynAI 2.0 Protocol Contracts
 
-This document separates wire contracts present in source from the planned
-Core-to-Broker and patch protocols. "Implemented" means source exists; it does
-not mean a production deployment has been security-reviewed. JSON schemas
+This document records SynAI's wire contracts. "Implemented" means source
+exists; it does not mean a production deployment has been security-reviewed.
+The browser, device and snapshot contracts are implemented and enabled. The
+Core-to-Broker contract was approved as a design on 2026-10-10 and has since
+been implemented and verified offline only; it is not reachable in an
+ordinary launch. The client patch protocol is planned and has no
+implementation. Current readiness is summarized in
+[project status](../overview/project-status.md). JSON schemas
 must reject unknown fields where the implemented strict Pydantic schema does
 so. The definitive architecture and boundary requirements are in
 [synai-2.0.md](./synai-2.0.md) and [trust-boundaries.md](./trust-boundaries.md).
@@ -49,7 +54,9 @@ Implemented project/device/snapshot routes include:
 | Device list/authorize/revoke | `/api/v1/devices...` | Browser session; writes require CSRF |
 | Request a client snapshot | `POST /api/v1/logical-projects/{project_id}/bindings/{binding_id}/snapshot-requests` | Browser session + CSRF; sends a request, not approval |
 | Project snapshot metadata | `/api/v1/logical-projects/{project_id}/snapshots...` | Browser session |
-| Agent Task metadata / target availability | `/api/v1/logical-projects/{project_id}/tasks`, `/api/v1/execution-targets` | Browser session; execution unavailable |
+| Legacy Agent Task metadata / target availability | `/api/v1/logical-projects/{project_id}/tasks`, `/api/v1/execution-targets` | Browser session; execution unavailable |
+| Production task capability, creation recovery, lifecycle and events | `/api/v1/production-tasks/capability`, `/api/v1/production-task-creation...`, `/api/v1/logical-projects/{project_id}/production-tasks...` | Browser session and `X-SynAI-Session-Binding`; writes also require CSRF and an idempotency key or the exact creation acknowledgment identity. With ordinary initialization every mutation returns `503 production_broker_not_qualified`. Contract: [Phase 13F-E](../milestones/phase-13/phase-13f-e-agent-tasks.md#api-contract) |
+| Operator reconciliation | `/api/v1/operator/production-tasks/{task_id}/reconciliation...` | Creating session, its binding and the exact project; writes require CSRF. Returns `503 production_reconciliation_unavailable` unless Broker control and execution targets are configured. Contract: [Phase 13F-D](../milestones/phase-13/phase-13f-d-reconciliation.md#operator-workflow) |
 
 ### Implemented chat and browser event streams
 
@@ -209,17 +216,41 @@ task record. The browser can list task records and target availability.
 Current response/API explicitly sets `execution_available: false` and
 `broker_available: false`.
 
-These typed fields are **not a protocol**: no task creation, claim, renewal,
-release, cancel, recovery or Core-to-Broker endpoint exists; there is no
-production claim signer/ledger or independently enforcing Broker. Existing
+These typed fields are **not a protocol** and are not used by production
+tasks. Task creation, approval, claims, cancellation, recovery and the
+Core-to-Broker endpoints belong to the separate production-task
+implementation (Phases 13F-B to 13F-E) described in the next section. Existing
 workspace lease generations are for Phase 13B configured workspace
-coordination and are not automatically the distributed task fencing source.
+coordination and are not the production task fencing source.
 
 ## Core-to-Broker claim and fencing contract
 
-**Status:** Architecture/design approved for Phase 13F-A on 2026-10-10;
-`synai-broker/v1` is not implemented. This approval covers the contract's
-security semantics, not a tested wire implementation or runtime acceptance.
+**Status:** Architecture/design approved for Phase 13F-A on 2026-10-10. The
+approval covers the contract's security semantics, not a tested wire
+implementation or runtime acceptance.
+
+**Implementation status (2026-12-01).** Protocol version 1 is implemented and
+verified offline: against a deterministic Broker double, and over real
+loopback mTLS with test PKI. It has no real-host handshake evidence and no
+runtime acceptance, and nothing in an ordinary launch constructs the Core
+transport.
+
+| Direction | Endpoints | Source |
+|---|---|---|
+| Sent by the Core transport to the Broker | `POST /v1/tasks/{task_id}/operations`, and a `GET /health` probe before dispatch | `synai/web/broker_transport.py`; served by `synai/broker/app.py`, `synai/broker/protocol.py` |
+| Served by the Broker, not sent by Core today | `POST /v1/tasks/{task_id}/reconciliation` (Core's mTLS path refuses before dispatch with `broker_peer_pinning_unavailable`), `GET /v1/ready` (nothing in Core calls it) | `synai/broker/app.py` |
+| Broker → Core control listener | `POST /v1/claims/validate`, `/v1/claims/running`, `/v1/claims/outcome`, `/v1/snapshots/retrieve`, `/v1/results` | `synai/web/broker_control.py`, `synai/broker/core_client.py` |
+
+The text below is retained as the approved design contract. The
+implementation has not been reconciled step by step with this design text and
+differs in places: for example, snapshot retrieval returns the manifest and
+all files in one response instead of per-object opaque IDs. Where they
+differ, the source and the milestone records describe actual behaviour:
+[13F-A](../milestones/phase-13/phase-13f-a-sandbox-broker.md#service-boundary-and-protocol),
+[13F-B](../milestones/phase-13/phase-13f-b-production-task-authority.md#broker-adapter),
+[13F-C](../milestones/phase-13/phase-13f-c-broker-transport.md) and
+[13F-D](../milestones/phase-13/phase-13f-d-reconciliation.md).
+
 Core/Broker requests use mutually authenticated service identities with mTLS,
 preferably over a private service network. Schemas are canonical,
 size-bounded and reject unknown fields. Every request carries protocol version
@@ -350,8 +381,10 @@ details. None may weaken the approved authority or fail-closed semantics.
 
 ## Broker snapshot retrieval contract
 
-**Status:** Architecture/design approved for Phase 13F-A on 2026-10-10;
-not implemented or runtime-tested.
+**Status:** Architecture/design approved for Phase 13F-A on 2026-10-10. An
+implementation now exists and is verified offline only (see the
+implementation status above). It has not been reconciled step by step with
+this design text and is not runtime-tested on a real host.
 
 There is no direct Client Agent-to-Broker upload and no arbitrary host
 filesystem retrieval. The Broker fetches input only through a narrow,
@@ -392,8 +425,10 @@ Core independently.
 
 ## Broker allocation ownership and operation contract
 
-**Status:** Architecture/design approved for Phase 13F-A on 2026-10-10;
-not implemented or runtime-tested.
+**Status:** Architecture/design approved for Phase 13F-A on 2026-10-10. An
+implementation now exists and is verified offline only (see the
+implementation status above). It has not been reconciled step by step with
+this design text and is not runtime-tested on a real host.
 
 The Broker keeps a durable private allocation registry mapping operation and
 allocation IDs to the claim digest, fencing generation, snapshot digest,
@@ -441,11 +476,16 @@ occurred or that execution was benign. Distinguish byte integrity from
 behavioral correctness, which remains unproven without independent checks.
 
 All contract details in these subsections describe the approved Phase 13F-A
-design, not behavior currently emitted or enforced by source code.
+design and were written before the implementation existed. They are not a
+description of host-qualified behaviour.
 
 ## Artifact/result validation and future patch receipts
 
-No distributed result or artifact wire schema exists. The Broker must
+Result validation is implemented offline: the Core Broker adapter checks
+each reply's envelope, claim identity, the durable `broker_task_results` row
+and a per-operation result schema, as described in
+[Phase 13F-B](../milestones/phase-13/phase-13f-b-production-task-authority.md#broker-adapter).
+The design requirement is unchanged. The Broker must
 validate task and claim correlation, exit/cancellation state, size/count
 bounds, output encoding, object digest and source snapshot provenance before
 Core records success. Core must reject uncorrelated or stale responses and
