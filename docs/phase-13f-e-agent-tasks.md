@@ -6,6 +6,11 @@ transport. This is a fixed refusal, not a feature flag or a host-readiness
 measurement. Only controlled tests inject a controller and fake Broker.
 Independent host qualification and deployment authorization are still required.
 
+The latest [verification record](development/phase-13-verification.md) classifies
+Phase 13F-E as **not offline accepted**. Focused offline regressions and the new
+frontend CI job do not replace trusted full current-commit discovery/native CI,
+protected reconciliation-history anchoring or independently supervised custody.
+
 ## API contract
 
 All routes require an authenticated browser session. Read responses are
@@ -148,6 +153,16 @@ persisted, the Broker does not attempt an unfenced stop. This is not a
 replacement for an independently supervised emergency stop. Completed internal
 containment records remain in the Broker ledger but are not presented as
 Core-issued claims; unresolved records remain visible and prevent release.
+Free-slot state alone is not release evidence: unfinished tasks cannot use it,
+and a new removal request cannot release an already-free slot again. Read-only
+inspection is still subject to custody checks. Exact release must change one
+matching owner/allocation row. Removed-container recovery requires a full
+64-hex identity and trusted runtime evidence before and after the absence probe.
+Normal cleanup and reconciliation recheck registry custody before further
+runtime/file mutations; completion rechecks before and after termination.
+These are point-in-time checks, not recall of an in-flight syscall. Recovery
+may conservatively quarantine a legitimately reused slot; availability requires
+reviewed allocation-scoped provenance or exclusive supervision, not a bypass.
 Snapshot staging checks cancellation and its actual deadline between bounded
 mutations and partial metadata writes. A check cannot recall a syscall that
 has already begun; uncertain staging remains fenced and quarantined.

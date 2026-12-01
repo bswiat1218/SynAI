@@ -431,6 +431,61 @@ class BrokerReconciliationDeadlineIsolationTests(unittest.IsolatedAsyncioTestCas
                 self.registry.finish_reconciliation(self.request, "fabricated-proof")
         self.assertEqual(self.db.execute("SELECT state FROM broker_tasks").fetchone()[0], "cleaning_up")
 
+    async def test_completion_requires_current_custody_after_runtime_termination(self) -> None:
+        selected = claim("complete", {})
+        self.db.execute("UPDATE broker_tasks SET state = 'running'")
+        self.db.execute(
+            "INSERT INTO broker_operations VALUES (?, ?, ?, 'complete', 'running', 0, 0)",
+            (TASK, selected.operation_id, selected.claim_id),
+        )
+        service = object.__new__(BrokerService)
+        service.registry = self.registry
+        service._require_operation_lease = AsyncMock()
+
+        async def terminate(_task, *, authorize):
+            await authorize()
+            self.db.execute("UPDATE broker_operations SET state = 'uncertain'")
+            return "stopped"
+
+        service.runtime = SimpleNamespace(terminate_owned=terminate)
+        with self.assertRaises(BrokerError) as refused:
+            await service._execute_scoped(selected, {}, "signature", None, lambda: None, None)
+        self.assertEqual(refused.exception.code, "worker_custody_unresolved")
+        self.assertEqual(self.db.execute("SELECT state FROM broker_tasks").fetchone()[0], "running")
+
+        self.db.execute("UPDATE broker_operations SET state = 'running'")
+        service.runtime = SimpleNamespace(terminate_owned=AsyncMock(return_value="stopped"))
+        result = await service._execute_scoped(selected, {}, "signature", None, lambda: None, None)
+        self.assertEqual(result["state"], "completed")
+        self.assertEqual(self.db.execute("SELECT state FROM broker_tasks").fetchone()[0], "completed")
+
+    async def test_normal_cleanup_checks_registry_custody_before_each_file_removal(self) -> None:
+        selected = claim("cancel", {})
+        self.db.execute("ALTER TABLE broker_tasks ADD COLUMN project_id TEXT")
+        self.db.execute("ALTER TABLE broker_tasks ADD COLUMN snapshot_id TEXT")
+        self.db.execute(
+            "INSERT INTO broker_operations VALUES (?, ?, ?, 'cancel', 'running', 0, 0)",
+            (TASK, selected.operation_id, selected.claim_id),
+        )
+        service = object.__new__(BrokerService)
+        service.registry = self.registry
+        service._require_operation_lease = AsyncMock()
+        deleted: list[str] = []
+
+        def clean(_task, *, before_remove):
+            for name in ("first", "second"):
+                before_remove()
+                deleted.append(name)
+                self.db.execute("UPDATE broker_operations SET state = 'uncertain'")
+
+        service.quota_manager = SimpleNamespace(clean_task_root=clean)
+        with self.assertRaises(BrokerError) as refused:
+            await service._execute_scoped(selected, {}, "signature", None, lambda: None, None)
+        self.assertEqual(refused.exception.code, "worker_custody_unresolved")
+        self.assertEqual(deleted, ["first"])
+        self.assertEqual(self.db.execute("SELECT state FROM broker_tasks").fetchone()[0], "uncertain")
+        self.assertEqual(self.db.execute("SELECT state FROM broker_slots").fetchone()[0], "allocated")
+
     async def test_inconclusive_inspection_retains_custody_after_unreaped_runtime_child(self) -> None:
         self.db.execute("UPDATE broker_tasks SET state = 'removed'")
         self.db.execute(

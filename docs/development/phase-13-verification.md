@@ -6,6 +6,99 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Phase 13F-E final custody repairs and regression — 2026-12-01
+
+**Offline acceptance: NOT ACCEPTED. Production execution: NO-GO.**
+The remediation is committed through `1fd830fde26aba8f6086df55e4d89124db36f903`;
+the final regression additions and this evidence update follow that checkpoint
+without amending it. No push, host change, Podman, production dispatch, client
+patch or readiness bypass was performed.
+
+The latest static-review findings produced these additional deterministic
+repairs, beyond the recovery, session/operator authorization, bounded history
+validation and frontend CI changes described below:
+
+- A free slot is not release proof for an unfinished task. Removal must
+  update exactly one matching task/allocation/owner slot row or roll back.
+  An already released slot cannot be released again by a new removal request;
+  read-only inspection remains available subject to custody checks.
+- Inconclusive inspection retains its durable request and slot-domain fence,
+  including when a runtime child cannot be proven reaped. Runtime trust is
+  rechecked when settling inspection, not redundantly after a removal release.
+- Recovery of a removed container requires its exact full 64-hex identity,
+  matching allocation/image/snapshot/profile and trusted runtime evidence
+  both before and after the absence probe. Positive and negative cases pass.
+- Normal cleanup and reconciliation recheck their current registry custody
+  before further runtime stop/kill/removal and individual workspace removals.
+  Completion also checks custody and lease before termination and before its
+  completed transition. Its cleanup-authority helper is defined before use;
+  the former branch-local definition could raise `UnboundLocalError`.
+  Registry-backed tests show revocation blocks the next file removal and
+  prevents completion after termination. The non-activated owner IPC's
+  read-only custody checks do not authorize peer assertions of physical
+  completion or slot release.
+
+**Limits, not repaired claims.** Checks between mutations cannot recall an
+already-started syscall and are not independently bounded physical supervision.
+Watchdog/recovery custody, crash-surviving process ownership and exclusive
+Broker-instance supervision still need a separately reviewed design and
+qualification. Recovery conservatively quarantines even legitimate reuse of
+an old task's slot; removing this availability restriction requires reviewed
+allocation-scoped provenance or exclusive custody, not another permissive
+condition. Lost release responses and legacy unresolved custody may strand
+tasks. Complete reconciliation-history deletion still requires a protected
+anchor/storage assumption to detect; canonical JSON validation does not supply
+that anchor. Real mTLS reconciliation remains disabled pending stream-bound
+pre-dispatch leaf pinning.
+
+**Executed evidence.** Python **3.12.3**, SQLite **3.46.1**:
+
+| Scope | Result |
+| --- | --- |
+| Combined task/API, worker, reconciliation, transport and owner command below | **343 passed** before the final two test-only additions |
+| Affected Broker/owner/transport command below, including those additions | **110 passed** |
+| Explicit 20 child/worker lifetime selectors below | **20 passed** |
+| Web/Chat/OpenAPI command below | **252 passed on rerun** |
+| Node **22.22.1** frontend typecheck, Vitest, production build and schema check | **68 passed**, all commands succeeded |
+
+The generated OpenAPI also matched the current Python schemas byte-for-byte:
+`.venv-3.12-ubuntu/bin/python -B -m synai.web.openapi | cmp - web/openapi.json`.
+
+Counts overlap and are not full discovery. The first 252-test run failed
+`SnapshotJournalTests.test_expiry_waits_for_in_flight_publication` with
+`expired`/`available` observer ordering reversed. Its source is unchanged
+from `f3e6bb8`; it passed alone and the entire batch then passed. This is
+recorded as an intermittent existing test, not concealed by a code change.
+Expected injected transport-close and chat-persistence errors were logged.
+One worker invocation used the nonexistent `tests.test_broker_child_processes`
+selector and failed import; the existing 20 explicit lifetime selectors were
+then used successfully. One added fixture initially lacked two task columns;
+the complete 110-test batch passed after correcting the fixture.
+
+Full current-diff discovery and deterministic-native CI are **not verified**.
+`TMPDIR` is unset; a fresh read-only observation found `/tmp` owned by
+`nobody:nogroup`, mode `1777`, which the unchanged filesystem-ancestry
+predicate rejects. No repeated full-discovery attempt, trust relaxation or
+scratch relocation inside the checkout was used. Full local verification
+needs explicit approval of a private scratch directory outside the checkout
+with verified ancestry; alternatively run the committed diff in trusted CI.
+The new frontend Actions job has not run on GitHub for this diff.
+
+The latest bounded reviewer follow-up could not be retrieved: the retained
+reviewer ID returned `No agent found`. It is not a completed review. Earlier
+SynAI Security Reviewer reports supplied neither model identity nor verifiable
+independent-model status and executed no tests. The reproduced findings and
+repairs are recorded above; these tests do not close the fresh-review gate.
+
+**Next gates.** Obtain trusted full Python/native/frontend CI for the committed
+diff, obtain a fresh bounded review, and resolve or explicitly accept the
+documented protected-storage and supervision dependencies before offline
+acceptance. The minimum host-qualification prerequisite remains recovery
+and review of the original P1A command set, followed only by separately
+authorized exact-host read-only inventory; see the
+[A.5 ledger](../security/phase-13f-a5-acceptance.md). That prerequisite does
+not authorize a real disposable coding task.
+
 ## Phase 13F-E slot-domain custody follow-up — 2026-11-29
 
 **Offline acceptance: NO-GO. Production execution: NO-GO.** A bounded

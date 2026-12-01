@@ -1,5 +1,48 @@
 # Phase 13 autonomous engineering checkpoint
 
+## Final custody regression — 2026-12-01T06:23Z
+
+- **Scope/state.** Phase 13F-E offline remediation on `main`; checkpoint
+  commit `1fd830fde26aba8f6086df55e4d89124db36f903` contains the preceding
+  implementation. It appeared during recovery and is preserved without
+  amendment. Final registry-backed tests and documentation are being committed
+  separately. No push, host mutation, Podman, production dispatch, client patch
+  or readiness bypass is authorized. Authoritative scope:
+  [13F-E](../phase-13f-e-agent-tasks.md),
+  [13F-D](../phase-13f-d-reconciliation.md) and
+  [verification](phase-13-verification.md).
+- **Repairs.** Refuse free-slot release without exact ownership, retain
+  inconclusive inspection custody, verify full removed-container identity and
+  runtime trust, and recheck registry custody before further runtime/file
+  cleanup. Completion's authority helper is defined before use and custody is
+  rechecked after termination. Registry-backed tests cover completion and
+  per-file cleanup revocation.
+- **Executed evidence.** Python 3.12.3/SQLite 3.46.1: 343 combined tests before
+  the last two test-only additions; 110 affected Broker/owner/transport tests
+  afterward; 20 explicit worker/child lifetime tests; 252 web/Chat/OpenAPI tests
+  on rerun. Current Python-generated OpenAPI matched the checked-in JSON
+  byte-for-byte. The unchanged snapshot publication-ordering test failed in the
+  first web batch, passed alone, then the batch passed. A nonexistent child
+  module selector was corrected to the existing lifetime selectors. Node
+  22.22.1: typecheck, 68 frontend tests, build and generated-schema check passed.
+  Exact commands and limitations are in [verification](phase-13-verification.md).
+- **Open gates.** Offline NOT ACCEPTED; production NO-GO. Trusted full
+  discovery/native CI, protected history-deletion anchoring, physical custody
+  across restart, exclusive supervision and stream-bound mTLS pinning remain
+  unverified. Default `/tmp` is `nobody:nogroup` mode 1777; no approved trusted
+  external scratch exists. Cleanup callbacks cannot recall in-flight syscalls.
+  Legitimately reused slots can be quarantined on restart; resolving that
+  requires reviewed allocation provenance/exclusive custody. Legacy or lost
+  release responses may strand tasks. Reviewer model/independence is unknown.
+  The retained reviewer ID returned `No agent found`; the requested follow-up
+  is unavailable, not passed.
+- **Handoff.** Final tests/evidence are ready for a separate local commit with
+  the required trailer; tracked frontend test caches were restored without
+  altering source. Preserve the checkpoint commit, do not amend or push.
+- **Next action.** Obtain trusted current-commit full/native CI or explicit
+  private-scratch authorization and a fresh bounded review. Do not infer host
+  qualification or offline acceptance from the focused fixture results.
+
 ## Slot-domain custody follow-up — 2026-11-29T21:12Z
 
 - **Scope/state.** Phase 13F-E remediation on `main`, HEAD `f3e6bb8`; this

@@ -55,6 +55,20 @@ verification quarantines the current allocation and records uncertainty for
 both tasks before refusing runtime work. These conservative fences do not prove
 the old worker has stopped and can require independent operator recovery.
 
+A free slot is not proof of completed release for an unfinished task. A removal
+transaction must update exactly one matching task/allocation/owner slot row;
+otherwise it rolls back. A new removal request against an already-free slot
+is refused rather than fabricating another release; inspection remains
+available subject to custody validation. Inconclusive inspection retains its
+pending custody, including an unresolved runtime child. Removed-container
+recovery validates the full 64-hex identity and bound allocation/image/snapshot/
+profile, and requires runtime trust both before and after probing absence.
+Cleanup rechecks current registry custody before further runtime and per-file
+mutations, but cannot recall a syscall already in progress. Safe, legitimate
+slot reuse can still be conservatively quarantined on restart. Reviewed
+allocation-scoped provenance or exclusive physical supervision is required
+before relaxing that availability restriction.
+
 **Transport regression:** a loopback test demonstrated that the old mTLS
 exchange checked the Broker leaf after a signed removal had already reached
 the peer. Real mTLS reconciliation is now disabled before dispatch until
