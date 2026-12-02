@@ -43,6 +43,12 @@ These conventions apply across SynAI development. A milestone-specific user prom
 - Do not create a new top-level status document for a task. Session progress goes in the run-state checkpoint; durable facts go in the existing pages.
 - After moving or renaming a document or heading, run `python scripts/check_docs.py`.
 
+## Development agents
+
+- Development is coordinated through the `SynAI Orchestrator` custom agent, which delegates to eleven specialist agents in `.github/agents/`. These are development tooling, not SynAI application agents. Usage, permissions and limitations are in `docs/development/copilot-setup.md`.
+- Specialists report with the shared `synai-agent-protocol` skill. Instruction-level restrictions (write scopes, delegation targets) are workflow rules, not enforced security boundaries.
+- After changing `.github/agents/` or `.github/skills/`, run `python scripts/check_agents.py`.
+
 ## Progress and handoff
 
 - For long-running development or milestone completion, follow the `synai-goal-loop` skill. Keep a short, durable checkpoint at `docs/development/agent-run-state.md` (create only when undertaking such a task). This is working-state information: a navigation/progress log, **not** the project roadmap, not project status and **not** a second acceptance matrix. Keep it compact; archive long checkpoint history under `docs/history/archive/`.

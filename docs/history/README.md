@@ -11,6 +11,7 @@ check the date and commit of an entry, then compare with
 | --- | --- |
 | [`verification/phase-13-verification.md`](verification/phase-13-verification.md) | Phase 13 verification record: executed commands, pass, fail and skip counts, failed attempts, review findings and blockers. **Newest entry first.** Still appended to |
 | [`archive/agent-run-state-through-2026-12-01.md`](archive/agent-run-state-through-2026-12-01.md) | The accumulated goal-loop checkpoint from 2026-11-27 to 2026-12-01, archived unchanged apart from link targets. The live checkpoint is [`development/agent-run-state.md`](../development/agent-run-state.md) |
+| [`archive/copilot-customization-overlay-install.md`](archive/copilot-customization-overlay-install.md) | The original Copilot customization ZIP-overlay installation record, superseded on 2026-12-01 by [Copilot development agents](../development/copilot-setup.md) |
 
 Durable decisions are not history: ADRs stay in
 [`architecture/adr/`](../architecture/adr/), and security acceptance records

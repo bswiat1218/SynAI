@@ -28,6 +28,7 @@ Use this workflow when the task calls for finishing a milestone, implementing a 
 - Execute focused tests and regression commands; record their exact results, skipped cases and limitations.
 - Request a separate focused review for changed trust, concurrency, native-memory, filesystem, registry or process-ownership boundaries; investigate and repair verified findings.
 - If repeated attempts fail, preserve a minimal reproduction, classify the blocker, and work on the next independent authorized item rather than looping indefinitely.
+- When the `SynAI Orchestrator` runs this loop, implementation, testing and review are delegated to the specialist agents, and its goal-loop limits apply (at most three remediation iterations per task, at most three concurrent read-only reviews, one writer per file scope, no recursive delegation). See `.github/agents/orchestrator.agent.md`.
 
 ## 4. Durable checkpoint contract
 

@@ -37,6 +37,7 @@ PYTHONPATH=tests .venv-3.12/bin/python -m unittest tests.test_web_chat
 | Core–Broker transport | `test_broker_transport`, `test_broker_mtls` |
 | Native prototype compatibility | `test_quota_inspector_prototype`, `test_broker_registry_owner_vfs` |
 | Documentation links | `test_docs_links` |
+| Development-agent configuration | `test_check_agents` |
 
 `tests/broker_double.py` is a deterministic Broker double. Tests that use it
 are protocol evidence only.
@@ -112,6 +113,17 @@ Checks every relative Markdown link and heading anchor under `README.md`,
 agent instructions name repository paths in code font, it also checks that
 each named path exists. It reads files only and fetches no external link. The
 same check runs in the Python suite as `tests/test_docs_links.py`.
+
+```sh
+python scripts/check_agents.py
+```
+
+Statically validates the development agents in `.github/agents/` and skills
+in `.github/skills/`: supported Copilot frontmatter, unique names, existing
+skills, and the least-privilege tool set of each role. It cannot show that
+VS Code discovers the agents or that delegation works; see the
+[manual acceptance checks](copilot-setup.md#manual-acceptance-checks). It
+runs in the Python suite as `tests/test_check_agents.py`.
 
 ## Continuous integration
 

@@ -47,7 +47,7 @@ right page.
 - [Getting started](development/getting-started.md): interpreter requirements, install and frontend setup.
 - [Testing](development/testing.md): test commands, opt-in gates, CI jobs and known environment constraints.
 - [Contributing and documentation maintenance](development/contributing.md): change workflow and the rules that keep these documents accurate.
-- [Copilot customization setup](development/copilot-setup.md): installing the VS Code Copilot agents, instructions and skill.
+- [Copilot development agents](development/copilot-setup.md): the Orchestrator and specialist development agents, skills, permissions, quick start and manual acceptance checks.
 - [Agent run state](development/agent-run-state.md): the goal-loop working checkpoint. Working state only; not project status and not an acceptance record.
 
 ## Operations

@@ -6,6 +6,44 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Development-agent infrastructure — 2026-12-01
+
+**Development tooling only — not Phase 13 evidence.** This entry records the
+VS Code Copilot development-agent configuration described in
+[Copilot development agents](../../development/copilot-setup.md). It changes no
+application, runtime, security, CI or acceptance file. No Phase 13F-A.5 row
+changed, and nothing here is host, VM or production acceptance.
+
+Baseline: branch `main`, HEAD `57dc4c3`, uncommitted working tree. Interpreter
+`.venv-3.12-ubuntu/bin/python` (3.12.3) unless noted.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Static agent/skill validation | `python3 scripts/check_agents.py` | 12 agents and 9 skills checked; 0 problems |
+| YAML cross-check | `yaml.safe_load` of all 21 agent/skill headers | All parse as mappings |
+| Checker tests | `python -B -m unittest tests.test_check_agents -v` | 3 tests OK (includes fixture violations and unquoted-YAML rejection) |
+| Documentation links | `python3 scripts/check_docs.py`; `python -B -m unittest tests.test_docs_links tests.test_check_agents` | 79 Markdown files, 0 problems; 5 tests OK |
+
+**Runtime observations (real, not simulated).**
+
+- Before the rename, the former `SynAI Security Reviewer` agent
+  (`tools: ['read', 'search']`) was invoked through the native Copilot `task`
+  tool. It reported only `view`, `grep` and `glob`. This shows the harness
+  applies the tool aliases for that configuration.
+- After the rename, the session's cached agent type `synai-security-reviewer`
+  failed with `Failed to load prompt … No such file or directory`, so agent
+  definitions are resolved from disk per invocation. The session's VS Code
+  forwarded copy of the same reviewer again reported only `view`, `grep` and
+  `glob`, and read the new `security-auditor.agent.md` header.
+
+**Pending manual acceptance.** Agent discovery of the twelve renamed or new
+agents and real Orchestrator→specialist delegation could not be exercised in
+this session. The session's agent list is fixed at start. The manual checks
+are listed in the guide's *Manual acceptance checks* section.
+
+The Orchestrator's restriction to the eleven specialists is instruction-only.
+The Copilot harness has no delegation allowlist.
+
 ## CI observation at `02c1ffa` and documentation restructuring — 2026-12-01
 
 **CI (observed, not executed locally).** The fixture-remediation commit
