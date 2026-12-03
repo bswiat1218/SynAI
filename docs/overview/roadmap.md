@@ -76,7 +76,7 @@ Caveats:
 | 13F-A.1 | Broker acceptance matrix (mTLS, claims, snapshot grant, leases) | [13F-A, final section](../milestones/phase-13/phase-13f-a-sandbox-broker.md#phase-13f-a1-acceptance-matrix) | Unit rows pass; runtime rows blocked |
 | 13F-A.2 | Broker host qualification package | [A.2 package](../security/phase-13f-a2-qualification.md) | Recorded as not ready; no independent review |
 | 13F-A.5 | Quota-aware task workspace, storage accounting, registry custody, supervision, native inspector prototypes | [A.5 matrix](../security/phase-13f-a5-acceptance.md), [workspace decision](../security/phase-13f-a5-workspace-architecture-decision.md) | Offline work only. No row production accepted. Disposable-VM qualification not authorized |
-| Single-host reassessment | Narrower proposed completion path for one personal host | [Single-host path](../milestones/phase-13/single-host-phase-13.md) | Proposed target; no recorded owner decision adopting it. Does not amend the A.5 matrix |
+| Single-host reassessment | Narrower completion path for one personal host | [Single-host path](../milestones/phase-13/single-host-phase-13.md), [ADR 0008](../architecture/adr/0008-single-host-tmpfs-task-workspace.md) | Adopted by the owner as the product development target on 2026-12-03 ([decision record](../architecture/adr/0008-single-host-tmpfs-task-workspace.md#decision-record-2026-12-03)); ADR 0008 a conditional engineering direction, not security-accepted; not host qualified. Does not amend the A.5 matrix |
 | Snapshot hardening and worker | Journaled snapshot commits, storage accounting, supervised index/context worker | [Worker](../architecture/components/index-context-worker.md), [verification record](../history/verification/phase-13-verification.md) | Implemented, offline verified |
 | 13F-B | Production task authority, claim ledger, Broker adapter, task runner | [13F-B](../milestones/phase-13/phase-13f-b-production-task-authority.md) | Implemented, offline verified against a Broker double. Not enabled |
 | 13F-C | Core→Broker mTLS transport | [13F-C](../milestones/phase-13/phase-13f-c-broker-transport.md) | Implemented, offline verified: protocol integration over loopback mTLS with test PKI against a Broker execution double. Not reachable |
@@ -95,8 +95,9 @@ Phase 13 carries two distinct completion targets. Neither cancels the other.
   writable-layer accounting and isolated-VM campaigns. Its requirements live
   only in the [A.5 matrix](../security/phase-13f-a5-acceptance.md). Its
   refusals are the only gates on the Broker that exists today.
-- **Single-host completion** (the working path, recorded as a **proposed
-  target**; no owner decision adopting it is retained): a single task
+- **Single-host completion** (the working path, **adopted by the owner on
+  2026-12-03 as the product development target**; not host qualified, and
+  its runtime design, ADR 0008, is not security-accepted): a single task
   container with a bounded workspace behind the existing Broker, for one user
   on one host. A different bounded-storage design may make some A.5
   mechanisms unnecessary, but it cannot reuse their acceptance or bypass
@@ -109,9 +110,9 @@ Phase 13 carries two distinct completion targets. Neither cancels the other.
 
 | # | Step | Kind | State |
 | --- | --- | --- | --- |
-| 1 | Accept 13F-E offline: trusted CI on the exact commit, independent review, decisions on the documented custody and history-anchoring dependencies | Offline, review | CI observed green at `8aa8e1d` ([run 47034633714](https://github.com/bswiat1218/SynAI/actions/runs/47034633714), 2026-12-03; [verification entry](../history/verification/phase-13-verification.md#ci-at-8aa8e1d-f1-custody-fix-and-single-host-planning--2026-12-03)); the uncommitted F1 fix is not yet in CI; independent review and decisions open; not accepted |
-| 2 | Read-only host inventory | Host, operator-approved | Not done; no fresh host facts are retained. Script `scripts/single_host_inventory.sh` prepared ([qualification plan](../milestones/phase-13/single-host-qualification.md#read-only-host-inventory)), not run |
-| 3 | Runtime workspace design: import, export, storage bounds, process ownership | Engineering, then review | Design proposed as [ADR 0008](../architecture/adr/0008-single-host-tmpfs-task-workspace.md), not accepted; implementation not started; the current Broker refuses by design |
+| 1 | Accept 13F-E offline: trusted CI on the exact commit, independent review, decisions on the documented custody and history-anchoring dependencies | Offline, review | CI observed green at `d510af6`, which includes the F1 fix ([run 47046935411](https://github.com/bswiat1218/SynAI/actions/runs/47046935411), 2026-12-03; [verification entry](../history/verification/phase-13-verification.md#single-host-decision-record-and-package-a-and-0-design-review-at-d510af6--2026-12-03)); earlier at `8aa8e1d` (run 47034633714); independent review and decisions open; not accepted |
+| 2 | Read-only host inventory | Host, operator-approved | Campaign 1: awaiting operator evidence; not reviewed; no host capability is confirmed. Script `scripts/single_host_inventory.sh` prepared ([campaign 1 status](../milestones/phase-13/single-host-qualification.md#campaign-1-status)) |
+| 3 | Runtime workspace design: import, export, storage bounds, process ownership | Engineering, then review | [ADR 0008](../architecture/adr/0008-single-host-tmpfs-task-workspace.md) approved by the owner as a conditional engineering direction (2026-12-03); not security-accepted. Implementation-ready designs of record for packages A and 0 in the [qualification plan](../milestones/phase-13/single-host-qualification.md#engineering-packages), reviewed only by same-family agents; implementation not started; the current Broker refuses by design |
 | 4 | Broker isolation, limits, storage and recovery evidence on a real runtime | Host, explicit approval | Blocked on 2 and 3 |
 | 5 | Real-host mTLS handshake and exact-allocation cleanup proof, including stream-bound leaf pinning | Engineering, then host | Partly blocked on 4: the mTLS handshake ([campaign 6](../milestones/phase-13/single-host-qualification.md#qualification-campaigns)) needs campaign 3 and package A; cleanup proof (campaign 7) needs campaigns 4–6 |
 | 6 | First disposable end-to-end task, independently reviewed | Host, explicit approval | Blocked on 5 |

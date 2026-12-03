@@ -6,6 +6,111 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Single-host decision record and Package A and 0 design review at `d510af6` — 2026-12-03
+
+**Offline CI evidence, owner decisions and static design review only. Not
+host, VM or production evidence.** No A.5 matrix row changed. No production
+source changed and no host commands were run in this documentation pass.
+Phase 13F-E offline acceptance: **NOT ACCEPTED**. Production Broker and Agent
+Task execution: **NO-GO**.
+
+**Baseline.** `refs/heads/main` = `d510af6d60b38007a6de219abb5c9cbe1847865b`,
+whose parent is `8aa8e1d`; commit message "Single-host qualification
+readiness: F1 custody fix, inventory, plan". This commits the working-tree
+change set recorded as uncommitted in the `8aa8e1d` entry below (the F1
+worker-custody fix, the inventory script and its guard test, and the
+documentation). The statements in that entry that this change set "has not
+been run in CI" are superseded by the run below.
+
+**CI (observed from the Actions job logs by the DevOps specialist in this
+session, not executed locally).** GitHub Actions
+[run 47046935411](https://github.com/bswiat1218/SynAI/actions/runs/47046935411),
+head SHA `d510af6`, push to `main`, attempt 1, 2026-12-03T06:01:51Z to
+06:07:25Z, conclusion success; the only run for that SHA. Previous baseline:
+`8aa8e1d`, run 47034633714 (entry below).
+
+| Job | Job ID | Conclusion | Observed detail |
+| --- | --- | --- | --- |
+| `tests` | 144048916608 | success | `Ran 1364 tests in 306.487s`, `OK (skipped=31)` |
+| `frontend` | 144048916261 | success | vitest 68 passed; typecheck clean; vite build OK |
+| `deterministic-native` | 144048916659 | success | Not read beyond the conclusion |
+| `toolcache-trust-diagnostic` | 144048916555 | success | Diagnostic only |
+
+The per-test breakdown of the 31 skips was not recorded for this run. A skip
+is not a pass.
+
+**Owner decisions (2026-12-03), in the owner's words.**
+
+- "The single-host, single-operator, single-task completion path is adopted
+  as the product development target."
+- "ADR 0008's bounded tmpfs workspace is approved as the engineering
+  direction, conditional on feasibility, completion of its mandatory
+  conditions, independent security review and host qualification. This is
+  not final ADR security acceptance or production authorization."
+- "Prefer a dedicated fixed-size filesystem for bounding Broker-side storage
+  if the inventory and reviewed design establish that it satisfies the
+  necessary isolation, capacity, inode and accounting requirements. Do not
+  provision it yet."
+- Deferred: Podman runtime probes, host modifications, LXD operations and
+  unrelated repository maintenance.
+
+Product direction is adopted. The engineering design is selected
+conditionally. Security properties are **not** accepted: there is no
+independent review and no host qualification. Recorded in
+[ADR 0008](../../architecture/adr/0008-single-host-tmpfs-task-workspace.md#decision-record-2026-12-03).
+
+**Campaign 1.** No operator evidence has been supplied in the checkout, and
+none has been reviewed. Status: awaiting operator evidence; not reviewed; no
+host capability is confirmed. The script sha256 is reported unchanged at
+`bd9b0ce88061f5f72a459b8788af9348ecb78d7bf32c8b2e732bb1e345c62ebb`; it was not
+recomputed in this documentation pass. Checklist and known blind spots:
+[Campaign 1 status](../../milestones/phase-13/single-host-qualification.md#campaign-1-status).
+
+**Design reviews (static; no tests executed by reviewers).**
+
+| Review | Subject | Result |
+| --- | --- | --- |
+| SynAI Architect | Package A: stream-bound mTLS leaf pinning | Design: asyncio streams + `start_tls` + h11, one pinned connection per exchange |
+| SynAI Architect | ADR 0008, Package 0 and storage | Design: UID exclusion map, quiescence and export sequence, frame protocol, registry states, dedicated-filesystem recommendation |
+| SynAI Security Auditor | Package A design | Acceptable as implementation basis with required changes. 0 Critical, 0 High, 2 Medium, 5 Low, 5 Informational |
+| SynAI Security Auditor | Package 0 design | Acceptable as implementation basis with required changes. 0 Critical, 0 High, 7 Medium, 7 Low, 4 Informational |
+
+The required changes are integrated into
+[ADR 0008's revised conditions](../../architecture/adr/0008-single-host-tmpfs-task-workspace.md#mandatory-conditions)
+and the designs of record for
+[Package A](../../milestones/phase-13/single-host-qualification.md#package-a-implementation-ready-scope-design-of-record)
+and
+[Package 0](../../milestones/phase-13/single-host-qualification.md#package-0-implementation-ready-scope-design-of-record);
+the earlier ADR conditions are kept there, marked superseded. Every reviewer
+reported as "Claude by Anthropic", with the version not verifiable. A
+separate agent call is not an independent-model review, so the
+independent-review gate stays **open**.
+
+**Later review rounds (static).**
+
+- *Round 2:* a SynAI Security Auditor re-reviewed the revised ADR 0008 and
+  `single-host-qualification.md` against source. All 21 round-1 Medium and
+  Low findings were resolved (Package A F1–F7; Package 0 M1–M7 and L1–L7).
+  There was no new finding at Medium or above. It raised 3 Low items (the
+  import readback identity, the kill-target cgroup wording, the
+  lifecycle-state literals) and 2 Informational items (cite
+  `synai/broker/app.py:1704-1711`; a `terminated` artifact is not released
+  unless the task is `completed`). Verdict: the design documents are
+  acceptable as the implementation basis for offline implementation.
+- *Round 3 (final remediation iteration under the three-iteration limit):*
+  the Documentation agent applied all five items to ADR 0008 conditions 3,
+  4, 6, 9 and 12 and to the Package 0 design of record. Round 3 was **not**
+  re-reviewed.
+
+Every reviewer again reported itself as "Claude by Anthropic", with the
+version not verifiable, so these rounds are neither independent-model
+review nor security acceptance.
+
+**Phase 13F-E classification** (unchanged apart from the CI commit):
+implemented; offline CI verified at `d510af6` (run 47046935411); not
+independently security reviewed; not host qualified; not production
+accepted.
+
 ## CI at `8aa8e1d`, F1 custody fix and single-host planning — 2026-12-03
 
 **Offline evidence and static review only. Not host, VM or production

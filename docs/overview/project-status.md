@@ -1,6 +1,11 @@
 # Project status
 
-**Snapshot:** 2026-12-03, commit `8aa8e1d6e35addbf0e9f405c773cca96b4e6710e` on `main` (CI [run 47034633714](https://github.com/bswiat1218/SynAI/actions/runs/47034633714)). A working-tree change set on top of it (the F1 worker-custody fix, the inventory script and this documentation) is not yet committed or run in CI.
+**Snapshot:** 2026-12-03, commit `d510af6d60b38007a6de219abb5c9cbe1847865b` on `main` (CI [run 47046935411](https://github.com/bswiat1218/SynAI/actions/runs/47046935411)). It includes the F1 worker-custody fix and the inventory script.
+
+> **Superseded statement (2026-12-03, snapshot at `8aa8e1d`):** "A
+> working-tree change set on top of it (the F1 worker-custody fix, the
+> inventory script and this documentation) is not yet committed or run in
+> CI." It was committed as `d510af6` and run in CI (run 47046935411).
 
 This page is a navigational summary. It is **not** an acceptance authority.
 The [A.5 acceptance matrix](../security/phase-13f-a5-acceptance.md), the
@@ -26,7 +31,7 @@ accepted.
 | Active milestone | [13F-E: Agent Task API and workbench](../milestones/phase-13/phase-13f-e-agent-tasks.md) |
 | 13F-E offline acceptance | **Not accepted**; see the [classification below](#phase-13f-e-classification) |
 | Production Broker and Agent Task execution | **NO-GO** |
-| Working completion path | [Single-host path](../milestones/phase-13/single-host-phase-13.md): a **proposed** target; no owner decision adopting it is recorded. Its [qualification plan](../milestones/phase-13/single-host-qualification.md) and runtime design, [ADR 0008](../architecture/adr/0008-single-host-tmpfs-task-workspace.md), are proposed and not accepted. The [A.5 matrix](../security/phase-13f-a5-acceptance.md) remains in force for the existing Broker implementation |
+| Working completion path | [Single-host path](../milestones/phase-13/single-host-phase-13.md): **adopted by the owner on 2026-12-03 as the product development target**. Its runtime design, [ADR 0008](../architecture/adr/0008-single-host-tmpfs-task-workspace.md), is an owner-approved engineering direction, conditional on feasibility, its mandatory conditions, independent security review and host qualification; it is **not security-accepted and not production-authorized**. Engineering work: the [qualification plan](../milestones/phase-13/single-host-qualification.md). The [A.5 matrix](../security/phase-13f-a5-acceptance.md) remains in force for the existing Broker implementation |
 
 ## Available now
 
@@ -70,8 +75,8 @@ an ordinary launch.
 | Capability | State |
 | --- | --- |
 | Client-side patch application (referred to as Phase 13G) | Planned; no protocol, endpoint or client code |
-| Identity-preserving runtime workspace adapter for the Broker | Planned; see the [workspace decision](../security/phase-13f-a5-workspace-architecture-decision.md), the [single-host path](../milestones/phase-13/single-host-phase-13.md#concrete-blocker) and the proposed tmpfs design, [ADR 0008](../architecture/adr/0008-single-host-tmpfs-task-workspace.md) (package 0 in the [qualification plan](../milestones/phase-13/single-host-qualification.md#package-0-tmpfs-workspace-runtime-adapter)) |
-| Stream-bound leaf pinning for mTLS reconciliation | Planned; [package A](../milestones/phase-13/single-host-qualification.md#package-a-stream-bound-mtls-identity) |
+| Identity-preserving runtime workspace adapter for the Broker | Planned; see the [workspace decision](../security/phase-13f-a5-workspace-architecture-decision.md), the [single-host path](../milestones/phase-13/single-host-phase-13.md#concrete-blocker) and the tmpfs design, [ADR 0008](../architecture/adr/0008-single-host-tmpfs-task-workspace.md) (conditionally owner-approved direction; not security-accepted). Implementation-ready design of record, not implemented: package 0 in the [qualification plan](../milestones/phase-13/single-host-qualification.md#package-0-tmpfs-workspace-runtime-adapter) |
+| Stream-bound leaf pinning for mTLS reconciliation | Planned; implementation-ready design of record for [package A](../milestones/phase-13/single-host-qualification.md#package-a-stream-bound-mtls-identity), not implemented |
 | Production Core or Broker image, service unit or deployment manifest | None exists |
 | Multi-user access control, non-Linux clients, remote workers | Out of scope |
 
@@ -79,17 +84,21 @@ an ordinary launch.
 
 | Evidence | Result |
 | --- | --- |
-| GitHub Actions [run 47034633714](https://github.com/bswiat1218/SynAI/actions/runs/47034633714) at `8aa8e1d` (2026-12-03) | Observed through the Actions API, not run locally: all four jobs succeeded (`frontend`, `tests`, `deterministic-native`, `toolcache-trust-diagnostic`). The `tests` job ran 1,352 tests, OK, 31 skipped (25 Rust fixture-harness, 1 native golden-protocol, 1 unbuilt-VFS, 4 opt-in container or Ollama). The native job's log was not read beyond its success |
-| F1 worker-custody fix (working tree on top of `8aa8e1d`) | Focused local fixture runs only: `RealWorkerTests` 8 OK; production-task, web production-task and index-worker modules 170 OK. Not yet run in CI |
+| GitHub Actions [run 47046935411](https://github.com/bswiat1218/SynAI/actions/runs/47046935411) at `d510af6` (2026-12-03) | Observed from the job logs, not run locally: all four jobs succeeded. `tests`: 1,364 tests, OK, 31 skipped; `frontend`: vitest 68 passed, typecheck clean, vite build OK; `deterministic-native` and `toolcache-trust-diagnostic`: success. Includes the F1 worker-custody fix |
+| Earlier: [run 47034633714](https://github.com/bswiat1218/SynAI/actions/runs/47034633714) at `8aa8e1d` (2026-12-03) | Observed through the Actions API, not run locally: all four jobs succeeded (`frontend`, `tests`, `deterministic-native`, `toolcache-trust-diagnostic`). The `tests` job ran 1,352 tests, OK, 31 skipped (25 Rust fixture-harness, 1 native golden-protocol, 1 unbuilt-VFS, 4 opt-in container or Ollama). The native job's log was not read beyond its success |
+| F1 worker-custody fix, before commit (working tree on top of `8aa8e1d`) | Focused local fixture runs only: `RealWorkerTests` 8 OK; production-task, web production-task and index-worker modules 170 OK. Since committed in `d510af6` and run in CI (row above) |
 | Earlier: [run 46603698148](https://github.com/bswiat1218/SynAI/actions/runs/46603698148) at `02c1ffa` (2026-12-01) | All four jobs succeeded; 1,347 tests, OK, 31 skipped |
 | Earlier runs at `59f0c47` and `1fd830f` | Failed on seven test-fixture defects, corrected in `02c1ffa` |
 
 This is offline evidence on a hosted runner. No `synai/` source changed
 between `02c1ffa` and `8aa8e1d`; the commits in between touched only
-documentation, development-agent configuration, scripts and tests. See
+documentation, development-agent configuration, scripts and tests. `d510af6`
+adds the F1 fix in `synai/intelligence/worker.py`. See
 [testing](../development/testing.md). Exact commands, earlier failures and
-review findings are in the
-[verification record](../history/verification/phase-13-verification.md#ci-at-8aa8e1d-f1-custody-fix-and-single-host-planning--2026-12-03).
+review findings are in the verification record entries for
+[`d510af6`](../history/verification/phase-13-verification.md#single-host-decision-record-and-package-a-and-0-design-review-at-d510af6--2026-12-03)
+and
+[`8aa8e1d`](../history/verification/phase-13-verification.md#ci-at-8aa8e1d-f1-custody-fix-and-single-host-planning--2026-12-03).
 
 > **Superseded statement (2026-12-01):** "Changes made after `02c1ffa` have
 > not been run in CI." Those commits were run in CI at `8aa8e1d` on
@@ -98,12 +107,12 @@ review findings are in the
 ## Phase 13F-E classification
 
 As of 2026-12-03, from the
-[verification record](../history/verification/phase-13-verification.md#ci-at-8aa8e1d-f1-custody-fix-and-single-host-planning--2026-12-03):
+[verification record](../history/verification/phase-13-verification.md#single-host-decision-record-and-package-a-and-0-design-review-at-d510af6--2026-12-03):
 
 | Level | Status |
 | --- | --- |
 | Implemented | Yes |
-| Offline CI verified | Yes, at `8aa8e1d` ([run 47034633714](https://github.com/bswiat1218/SynAI/actions/runs/47034633714)) |
+| Offline CI verified | Yes, at `d510af6` ([run 47046935411](https://github.com/bswiat1218/SynAI/actions/runs/47046935411)); earlier at `8aa8e1d` ([run 47034633714](https://github.com/bswiat1218/SynAI/actions/runs/47034633714)) |
 | Independently security reviewed | No. Only bounded static reviews by agents of the same model family (reported as "Claude by Anthropic"; version not verifiable). Independent-model review was not established, so this gate is unresolved |
 | Host qualified | No |
 | Production accepted | No |
@@ -115,15 +124,21 @@ Production Broker and Agent Task execution remain **NO-GO**.
 
 | Type | Open items |
 | --- | --- |
-| Code | Engineering packages A, 0, B, C and D in the [qualification plan](../milestones/phase-13/single-host-qualification.md#engineering-packages); the F1 Low residuals (innocent task terminally failed, no UI text); F2 `_recover` blocking wait |
-| Review | A verifiably independent security review; the independent export-parser review required by ADR 0008 |
-| Host evidence | Campaigns 1 and 3–8 in the [qualification plan](../milestones/phase-13/single-host-qualification.md#qualification-campaigns); none executed |
-| Operator decisions | Adopt or decline the single-host path and ADR 0008; storage-role bounding mechanism; approval of `podman info`/`--version`; `LICENSE`/`NOTICE` and tracked `web/node_modules/` (see [known repository issues](#known-repository-issues)) |
+| Code | Engineering packages A, 0, B, C and D in the [qualification plan](../milestones/phase-13/single-host-qualification.md#engineering-packages) (A and 0 have implementation-ready designs of record; none is implemented); the F1 Low residuals (innocent task terminally failed, no UI text); F2 `_recover` blocking wait |
+| Review | A verifiably independent security review, including of the Package A and 0 designs; the independent export-parser review required by ADR 0008 |
+| Host evidence | Campaign 1 awaits operator evidence (not reviewed; no host capability confirmed); campaigns 3–8 in the [qualification plan](../milestones/phase-13/single-host-qualification.md#qualification-campaigns); none executed |
+| Operator decisions | Storage mechanism after campaign 1 review; D-2 (`noexec` on `/workspace`); removal of the bind-source refusal; the Package A decisions, including h11 as a direct dependency. Deferred by the owner: Podman runtime probes (`podman info`/`--version`), host modifications, LXD operations and unrelated repository maintenance (`LICENSE`/`NOTICE`, tracked `web/node_modules/`; see [known repository issues](#known-repository-issues)) |
 
-**Next owner action:** review and decide on the proposed ADR 0008 and the
-single-host path, and run `scripts/single_host_inventory.sh` on the server
-with evidence retention, as described in the
-[qualification plan](../milestones/phase-13/single-host-qualification.md#read-only-host-inventory).
+**Next owner action:** supply the read-only inventory evidence for campaign 1,
+as described in the
+[qualification plan](../milestones/phase-13/single-host-qualification.md#campaign-1-status).
+
+> **Superseded statements (2026-12-03, before the owner decision):** the
+> operator-decision row began "Adopt or decline the single-host path and ADR
+> 0008", and the next owner action was "review and decide on the proposed ADR
+> 0008 and the single-host path, and run `scripts/single_host_inventory.sh`
+> on the server with evidence retention". The decision is recorded in the
+> [ADR 0008 decision record](../architecture/adr/0008-single-host-tmpfs-task-workspace.md#decision-record-2026-12-03).
 
 ## Remaining qualification work
 
@@ -146,9 +161,10 @@ Recorded in the [verification record](../history/verification/phase-13-verificat
 
 ### To run a first real task
 
-In dependency order, from the [first-task prerequisites](../milestones/phase-13/phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites) and the [single-host path](../milestones/phase-13/single-host-phase-13.md#dependency-ordered-implementation). Each host step needs its own explicit operator approval. The proposed packages and campaigns for these steps are in the [single-host qualification plan](../milestones/phase-13/single-host-qualification.md).
+In dependency order, from the [first-task prerequisites](../milestones/phase-13/phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites) and the [single-host path](../milestones/phase-13/single-host-phase-13.md#dependency-ordered-implementation). Each host step needs its own explicit operator approval. The packages and campaigns for these steps are in the [single-host qualification plan](../milestones/phase-13/single-host-qualification.md).
 
-1. Read-only host inventory.
+1. Read-only host inventory (campaign 1): awaiting operator evidence; not
+   reviewed; no host capability is confirmed.
 2. A reviewed runtime workspace design and Broker isolation, storage and
    recovery evidence on a real runtime.
 3. Real-host mTLS handshake evidence.
@@ -158,6 +174,8 @@ In dependency order, from the [first-task prerequisites](../milestones/phase-13/
 ### To accept the strict A.5 target
 
 Every live column of the [A.5 matrix](../security/phase-13f-a5-acceptance.md#matrix) still requires real evidence or external approval. No row is production accepted. The record's [Campaign 1 incident section](../security/phase-13f-a5-acceptance.md#campaign-1-incident-progress-2026-10-17) names the first missing prerequisite: the operator-run, read-only P1A inventory and retained P1B output. The disposable-VM qualification package is not authorized.
+
+P1A applies only to this strict A.5 LXD-removal campaign. It is not a prerequisite of the single-host path: the single-host read-only inventory (`scripts/single_host_inventory.sh`) leaves LXD untouched and only observes its presence (see the [qualification plan](../milestones/phase-13/single-host-qualification.md#read-only-host-inventory)).
 
 ## Critical blockers
 

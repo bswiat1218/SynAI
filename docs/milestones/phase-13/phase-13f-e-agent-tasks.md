@@ -46,6 +46,17 @@ offline accepted**. See the
 [project status](../../overview/project-status.md#phase-13f-e-classification)
 and the [single-host qualification plan](single-host-qualification.md).
 
+**Update, 2026-12-03, at `d510af6`.** The F1 fix above was committed as
+`d510af6`, and GitHub Actions
+[run 47046935411](https://github.com/bswiat1218/SynAI/actions/runs/47046935411)
+succeeded at that commit (Python discovery: 1,364 tests, 31 skipped;
+frontend; native; diagnostic). The sentence above "The fix is not yet run in
+CI" is superseded. Classification unchanged apart from the commit:
+implemented; offline CI verified at `d510af6`; **not** independently security
+reviewed; not host qualified; not production accepted. Phase 13F-E remains
+**not offline accepted**, and production execution remains **NO-GO**. See the
+[verification record](../../history/verification/phase-13-verification.md#single-host-decision-record-and-package-a-and-0-design-review-at-d510af6--2026-12-03).
+
 ## API contract
 
 All routes require an authenticated browser session. Read responses are

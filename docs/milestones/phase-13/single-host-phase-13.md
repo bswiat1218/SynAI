@@ -1,8 +1,11 @@
 # Phase 13: single-host reassessment and completion path
 
-> **Proposed completion path** for the single-host target, and the plan current work follows. Its status remains "proposed target": no owner decision adopting it is recorded. It is a plan and an assessment, not an acceptance record, and it does not amend the [A.5 matrix](../../security/phase-13f-a5-acceptance.md). See also the [roadmap](../../overview/roadmap.md#two-phase-13-targets) and [project status](../../overview/project-status.md).
+> **Adopted completion path** for the single-host target, and the plan current work follows. On 2026-12-03 the owner adopted the single-host, single-operator, single-task path as the product development target ([ADR 0008 decision record](../../architecture/adr/0008-single-host-tmpfs-task-workspace.md#decision-record-2026-12-03); engineering work in the [qualification plan](single-host-qualification.md)). [ADR 0008](../../architecture/adr/0008-single-host-tmpfs-task-workspace.md) is the conditionally approved engineering direction; it is not security-accepted and not production-authorized. Execution remains unavailable and **NO-GO**. *(Superseded 2026-12-03: "**Proposed completion path** … Its status remains 'proposed target': no owner decision adopting it is recorded.")* It is a plan and an assessment, not an acceptance record, and it does not amend the [A.5 matrix](../../security/phase-13f-a5-acceptance.md). See also the [roadmap](../../overview/roadmap.md#two-phase-13-targets) and [project status](../../overview/project-status.md).
 
-**Status: proposed target; execution remains unavailable.** This document
+**Status: product development target adopted by the owner (2026-12-03);
+not host qualified; execution remains unavailable and NO-GO.**
+*(Superseded 2026-12-03: "Status: proposed target; execution remains
+unavailable.")* This document
 reassesses the existing architecture for the personal `home-server`
 deployment. It does not amend the historical
 [A.5 acceptance matrix](../../security/phase-13f-a5-acceptance.md), authorize
@@ -256,9 +259,13 @@ test environment must not contain valuable project or application data.
 > inventory script (`scripts/single_host_inventory.sh`), qualification
 > campaigns 1–8 and the open operator decisions are now in the
 > [single-host qualification plan](single-host-qualification.md), with the
-> proposed runtime design in
-> [ADR 0008](../../architecture/adr/0008-single-host-tmpfs-task-workspace.md)
-> (not accepted). For the inventory, prefer the script over the command list
+> runtime design in
+> [ADR 0008](../../architecture/adr/0008-single-host-tmpfs-task-workspace.md),
+> which the owner approved on 2026-12-03 as a conditional engineering
+> direction ([decision record](../../architecture/adr/0008-single-host-tmpfs-task-workspace.md#decision-record-2026-12-03));
+> it is not security-accepted and not production-authorized. *(Superseded
+> 2026-12-03: "with the proposed runtime design in ADR 0008 (not
+> accepted)".)* For the inventory, prefer the script over the command list
 > below, which is kept as written; the script defers `podman --version`.
 
 No host mutation is currently selected or approved. First, an operator may
