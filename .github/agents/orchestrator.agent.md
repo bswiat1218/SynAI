@@ -88,6 +88,17 @@ the approved scope. For incomplete multi-session objectives, have the
 Roadmap Manager update `docs/development/agent-run-state.md` following
 `synai-goal-loop`.
 
+## Permission denials
+
+When a specialist reports a denied operation:
+
+- Classify it as the `synai-agent-protocol` skill defines (sandbox or OS denial, declined approval, or approval prompt that could not be shown).
+- Sandbox or OS denial: record it as Blocked (environment). Ask the owner whether to update the sandbox policy for that specific path or operation. Never ask the owner to disable the sandbox or approvals. A sandbox policy change (for example `.vscode/settings.json`) is itself a separate owner-approved operation, limited to that path or operation, and it is reviewed. Agents never widen the sandbox themselves.
+- Declined approval: it stays declined unless the owner later approves it.
+- Approval prompt that could not be shown: ask the owner for the narrowest specific approval. Tell the owner the options: run the operation themselves, add a narrowly scoped approval rule, or run the specialist directly from the agent picker so the prompt can be shown. Re-delegating unchanged is likely to hit the same block.
+- After approval, the new delegation brief must quote the owner's approval: exact operation, path or environment, and scope. Re-delegate only that operation. Let unrelated work continue meanwhile.
+- Count each re-delegation toward the remediation limit. Never re-delegate the denied operation, or any alternative that achieves the same effect (another tool, specialist, interpreter or rewording), without new owner authorization of that exact operation.
+
 ## Authority
 
 - Security Auditor findings of Medium or higher are resolved by a fix plus re-review, or reported as unresolved. You may not dismiss them.

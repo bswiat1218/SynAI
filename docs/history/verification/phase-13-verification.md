@@ -6,6 +6,133 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## Development-agent remediation — 2026-12-02
+
+**Development tooling only. Not Phase 13 evidence.** This entry records
+changes to the VS Code Copilot development-agent instructions. It also records
+the first observed native delegation; see
+[Copilot development agents](../../development/copilot-setup.md#verification-status).
+No application, runtime, security, CI or acceptance file changed, and no
+Phase 13F-A.5 row changed. Nothing here is host, VM or production acceptance.
+
+Baseline: branch `main` at `d28b347` ("New agents"), equal to `origin/main`,
+with an uncommitted working tree. Nothing was committed, pushed or staged.
+
+**Delegation observed.** In a VS Code Copilot session, the SynAI Orchestrator
+delegated through the native `task` tool to the following specialists:
+
+- SynAI Debugger, for Git state capture, with a multi-turn follow-up.
+- SynAI Implementation, for three remediation iterations.
+- SynAI QA and Testing.
+- SynAI Code Reviewer and SynAI Security Auditor. Each re-reviewed later
+  iterations through multi-turn follow-ups.
+
+Results returned to the Orchestrator. The harness listed each specialist
+twice: by name and as a `vscode-agent-<hash>` entry.
+
+**Limitations.**
+
+- The read-only reviewers have no terminal and relied on the verbatim diff in
+  the brief. In iteration 1 they received only a diff summary and could not
+  verify the hunks. Later rounds included the verbatim diff.
+- A separate agent call does not prove that a different model or an
+  independent execution was used.
+
+**Change set.** A `## Permission denials` section was added to
+`.github/skills/synai-agent-protocol/SKILL.md` and
+`.github/agents/orchestrator.agent.md`. The sections cover the following:
+
+- Reporting a denial exactly, including its kind: a sandbox or OS denial, a
+  declined approval, or an approval prompt that could not be shown. A prompt
+  that could not be shown is treated as a denial, not as consent.
+- No retrying or working around a denial, and continuing the work it does
+  not affect.
+- Approvals are not inherited. A brief can narrow authority but cannot
+  create it. For an owner approval to apply, the brief must quote it. For VM,
+  host, privileged, container, destructive and production operations, that
+  quote is necessary but not sufficient.
+- Only a test's own `chmod` or `fchmod` inside its own temporary directory is
+  allowed. Agents never run `chmod` or `chown` themselves, and the rule defers
+  to `.github/instructions/python-tests.instructions.md`.
+- A sandbox-policy change is a separate owner-approved operation.
+- The options available to the owner when a prompt cannot be shown.
+
+**Withdrawn.** Iteration 1 added a referenced-path check to
+`scripts/check_agents.py`. Iteration 2 reverted it to HEAD for two reasons:
+
+- `scripts/check_docs.py` already checks code-font paths in `README.md` and
+  `.github` through `path_mentions`.
+- The new check had defects in fence handling (it failed open), symlink
+  handling and its regex.
+
+`scripts/check_agents.py` and `tests/test_check_agents.py` are identical to
+HEAD.
+
+**Reviews.**
+
+- Security Auditor, iteration 1: one Medium finding, a re-delegation loophole
+  created by the word "unchanged", and several Low findings. All were
+  resolved or moot in iteration 2.
+- Code Reviewer, iteration 2: one Medium finding. The `chmod` bullet
+  conflicted with "never change permissions" in
+  `python-tests.instructions.md`. It was resolved in iteration 3.
+- Final re-review, iteration 3 (Security Auditor and Code Reviewer, static
+  reading only, no commands run): all earlier findings are resolved or moot,
+  and no Medium or higher finding is open. The three-iteration limit was
+  reached, so the open items below were reported to the owner:
+  - Low (both reviewers): the "Permission denials" section of
+    `orchestrator.agent.md` offers the owner "add a narrowly scoped approval
+    rule". It does not say that only the owner adds such a rule, that the
+    rule is limited to the exact command and task and removed afterwards, or
+    that it is never suggested for VM, host, privileged, container,
+    destructive or production operations. Agents are not explicitly barred
+    from editing approval rules.
+  - Informational (out of scope): `path_mentions` in `scripts/check_docs.py`
+    has no `..` containment check.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Full discovery (iteration 1 code, before the revert; Python 3.12.11) | `TMPDIR="$HOME/.cache/synai-qa-tmp" python3 -B -m unittest discover -s tests` | Ran 1353 in 675 s; failures=2, errors=0, skipped=4 |
+| Static agent/skill validation (after iteration 3) | `python3 scripts/check_agents.py` | 12 agents and 9 skills; 0 problems |
+| Documentation links (after iteration 3) | `python3 scripts/check_docs.py` | 79 files; 0 problems |
+| Checker and link tests (after iteration 3) | `python3 -B -m unittest tests.test_check_agents tests.test_docs_links -v` | 5 tests OK |
+| **Final QA, final tree:** Python unchanged from HEAD | `git diff --quiet HEAD -- scripts/ tests/ synai/ web/ prototypes/ .vscode/` | Exit 0 |
+| Final QA: full discovery (Python 3.12.11) | Same private-`TMPDIR` pattern; `python3 -B -m unittest discover -s tests` | Ran 1352 in 671 s; failures=2, errors=0, skipped=4 |
+| Final QA: whitespace | `git diff --check` | Clean |
+| Final QA: static agent/skill validation | `python3 scripts/check_agents.py` | 12 agents and 9 skills; 0 problems |
+| Final QA: documentation links | `python3 scripts/check_docs.py` | 79 files; 0 problems |
+| Final QA: checker and link tests | `python3 -B -m unittest tests.test_check_agents tests.test_docs_links -v` | 5 tests OK |
+| Final QA: working tree | `git status --short --branch`; `git status --untracked-files=all` | Exactly 5 modified files; no untracked files |
+
+Notes on the full discovery runs:
+
+- Each run used a private scratch `TMPDIR` outside the checkout. For the
+  final run, the scratch directory was created and removed in the same shell
+  call. These were the first full local discovery runs to get past the
+  `/tmp` ancestry problem, and no permission denial occurred.
+- The earlier count of 1353 included a checker test that was later reverted.
+- Both runs had the same two failures, both in
+  `tests/test_broker_registry_owner_vfs.py`:
+  - `PinnedVfsFailClosedTests.test_unloadable_extension_with_matching_digest_poisons_the_process`
+    failed with `AssertionError: None is not true` (line 261).
+  - `PinnedVfsProcessTests.test_owner_registry_through_pinned_vfs_in_child_process`
+    failed with `AssertionError: 5 != 0` (line 196). The child process
+    reported `BrokerError: Process SQLite engine cannot load the pinned VFS.`
+    on stderr, raised at `synai/broker/registry_vfs.py:103`.
+- The Python code in the final tree is identical to HEAD, so these failures
+  already existed at `d28b347` in this environment. The cause, that the
+  native VFS cannot be loaded locally, is still an **assumption** and has not
+  been diagnosed. CI has not run on this change set.
+- All four skips are opt-in tests:
+  - `test_agent` `ContainerIntegrationTests`: needs the disposable-container
+    opt-in.
+  - `test_web_container_isolation`: needs `SYNAI_RUN_CONTAINER_TESTS`.
+  - `test_web_container_memory_identity`: needs `SYNAI_TEST_CONTAINER_IMAGE`.
+  - `test_web_ollama_smoke`: needs `SYNAI_RUN_OLLAMA_SMOKE`.
+- Process note: QA briefly started a malformed command that wrote a log to
+  `$HOME/.cache`, outside the checkout. It was stopped, the log was removed,
+  and its output was not used.
+
 ## Development-agent infrastructure — 2026-12-01
 
 **Development tooling only — not Phase 13 evidence.** This entry records the

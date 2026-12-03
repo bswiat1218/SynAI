@@ -93,6 +93,12 @@ Consequences:
 - The Copilot harness has no delegation allowlist: the `agents:` field is Local-only and is rejected by `check_agents.py`. The Orchestrator could, in principle, delegate to a built-in agent. Check the subagent indicator in chat.
 - VS Code does not forward `strict-tools-list` to the runtime, so the harness may add standard tools beyond the list. Confirm with the probe in [manual acceptance](#manual-acceptance-checks).
 
+How an agent responds to a denied or unanswerable request is defined in the
+*Permission denials* sections of the
+[protocol skill](../../.github/skills/synai-agent-protocol/SKILL.md#permission-denials)
+and the [Orchestrator](../../.github/agents/orchestrator.agent.md#permission-denials).
+These sections are instructions only and are not enforced.
+
 None of this changes SynAI's own authorization model. Instructions,
 Autopilot and agent results are never consent for VM, host, privileged,
 container, destructive or production operations.
@@ -159,16 +165,21 @@ continuing.
 
 ## Verification status
 
-Recorded in the
-[verification record](../history/verification/phase-13-verification.md#development-agent-infrastructure--2026-12-01).
-In summary: static validation passes; the harness was observed to restrict
-the previous read-only reviewer to `view`, `grep` and `glob`; discovery of
-the new agents and delegation by the new Orchestrator are **pending manual
-acceptance** because a running session does not reload its agent list.
+Recorded in the verification record:
+[infrastructure (2026-12-01)](../history/verification/phase-13-verification.md#development-agent-infrastructure--2026-12-01)
+and [remediation (2026-12-02)](../history/verification/phase-13-verification.md#development-agent-remediation--2026-12-02).
+This is development tooling only.
+
+- Static validation passes. The harness was observed to restrict the read-only reviewer to `view`, `grep` and `glob`.
+- **Native delegation was observed** in a VS Code Copilot session on 2026-12-02. The SynAI Orchestrator delegated through the native `task` tool to SynAI Debugger, SynAI Implementation, SynAI QA and Testing, SynAI Code Reviewer and SynAI Security Auditor, including multi-turn follow-ups. Results returned to the Orchestrator.
+- The harness listed each specialist twice: by name and as a `vscode-agent-<hash>` entry.
+- Read-only reviewers have no terminal. They can verify only what they can read: the files themselves or a verbatim diff in the brief. In one review round they received only a diff summary and could not verify the hunks. Always supply the verbatim diff.
+- A separate agent call does not prove that a different model or an independent execution was used.
 
 ### Manual acceptance checks
 
-Run these once in a **new** Copilot-harness chat after reloading the window
+Re-run these after changing agents, skills or workspace settings. Use a
+**new** Copilot-harness chat after reloading the window
 (`Developer: Reload Window`):
 
 1. `Chat: Open Customizations` → **Agents**: twelve `SynAI …` agents under Workspace, no file errors. **Skills**: nine `synai-…` skills.
@@ -186,7 +197,8 @@ Run these once in a **new** Copilot-harness chat after reloading the window
 | A specialist has unexpected tools | Inspect its tool activity; compare with the policy in `check_agents.py` |
 | A skill is not loaded | The `name` must match its directory and use lowercase letters, digits and hyphens |
 | A model in `model` doesn't run | It is unavailable to your account; pick one through completions or remove the field |
-| A command is refused | Sandbox or approval policy. Do not disable them; request the specific approval |
+| A command is refused | Sandbox or approval policy. Do not disable them, and do not retry through another tool. Follow the [Permission denials](../../.github/skills/synai-agent-protocol/SKILL.md#permission-denials) guidance: report the denial kind and request the narrowest approval. If a subagent's approval prompt could not be shown, see the owner's options in the [Orchestrator](../../.github/agents/orchestrator.agent.md#permission-denials) |
+| Specialists appear twice (`vscode-agent-…` entries) | VS Code forwards workspace agents under a generated ID. Both entries resolve to the same agent file |
 
 ## Adding or changing an agent
 

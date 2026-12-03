@@ -52,3 +52,12 @@ offline.
 5. Never weaken an assertion, refusal, approval gate or acceptance criterion to obtain a passing status.
 6. Report blocked work and missing authorization explicitly. Do not work around a denied action.
 7. Stay within the delegated scope. Report out-of-scope problems; do not fix them.
+
+## Permission denials
+
+- Report a denied operation exactly: the command or path, the denial text, and its kind: a sandbox or OS denial, a declined approval, or an approval prompt that could not be shown. "Could not request permission" in a non-interactive subagent means no one could answer; it is neither a sandbox denial nor consent.
+- Treat an approval prompt that could not be shown as a denial: mark the operation Blocked and do not proceed.
+- Do not retry the denied operation through another tool, interpreter or utility, and do not circumvent it.
+- Continue the in-scope work that the denial does not affect. Mark only the affected checks Blocked.
+- Approval granted to the Orchestrator or in an earlier session is not inherited. A delegation brief can narrow authority but cannot create it. An owner approval applies to a specialist only when the brief quotes it with the exact operation and scope. For VM, host, privileged, container, destructive and production operations, that quote is necessary but not sufficient: the operation still needs the harness approval prompt or the independently verified owner approval required by `docs/development/contributing.md`. Otherwise report it Blocked.
+- Running existing tests that call `chmod` or `fchmod` on paths they create inside their own temporary directory is allowed when the brief authorizes that test run. This allowance covers only the tests' own calls. An agent never runs `chmod`, `fchmod` or `chown` itself on a fixture, on an ancestor of the temporary directory, or on any repository, shared runtime, host or system path. It never does so to satisfy Broker ownership or permission checks or to get past a denial. This does not override `.github/instructions/python-tests.instructions.md`.
