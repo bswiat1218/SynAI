@@ -9,83 +9,86 @@
 > (evidence). Checkpoint history through 2026-12-01 is archived, unchanged, at
 > [`history/archive/agent-run-state-through-2026-12-01.md`](../history/archive/agent-run-state-through-2026-12-01.md).
 
-- Updated (UTC): 2026-12-02T17:50Z
-- Goal / phase: development-agent infrastructure remediation ("Permission
-  denials" rules). Development tooling only; **not Phase 13 evidence**.
-  Engineering phase carried forward: Phase 13F-E offline integration.
-- Authoritative requirements: the owner's remediation request;
-  [Copilot development agents](copilot-setup.md#verification-status);
-  [13F-E](../milestones/phase-13/phase-13f-e-agent-tasks.md) for the carried-forward work.
-- Execution profile / authorization: owner-approved edits to agent, skill and
-  development documentation and local tests only. No commit, push or staging,
-  install, host change, container execution or production action. No VM
-  approval manifest exists.
-- Local git: `main` at `d28b347` ("New agents"), equal to `origin/main`;
-  `57dc4c3` committed the 2026-12-01 documentation restructuring. Uncommitted,
-  unstaged changes: `.github/agents/orchestrator.agent.md`,
-  `.github/skills/synai-agent-protocol/SKILL.md`,
-  `docs/development/copilot-setup.md`,
-  `docs/history/verification/phase-13-verification.md`, and this file.
-  `scripts/check_agents.py` and `tests/test_check_agents.py` were changed and
-  reverted; they are reported identical to HEAD.
+- Updated (UTC): 2026-12-03
+- Goal / phase: Single-Host Qualification Readiness, Stages 1–6 (plan and
+  readiness only). Production Broker and Agent Task execution remain
+  **NO-GO**.
+- Authoritative requirements:
+  [single-host qualification plan](../milestones/phase-13/single-host-qualification.md)
+  (packages 0/A–D, inventory, campaigns 1–8);
+  [ADR 0008](../architecture/adr/0008-single-host-tmpfs-task-workspace.md)
+  (Proposed; 10 mandatory conditions);
+  [13F-E](../milestones/phase-13/phase-13f-e-agent-tasks.md);
+  [A.5 acceptance](../security/phase-13f-a5-acceptance.md) (matrix not copied here).
+- Execution profile / authorization: offline code, tests and documentation
+  only. Package implementation is **not authorized yet**. No push, install,
+  host, container, VM or production operation; no VM approval manifest exists.
+- Local git: `main`; baseline HEAD `8aa8e1d` equals `origin/main`. The
+  previous checkpoint listed the changes committed in `8aa8e1d` as
+  uncommitted; that was stale and is superseded here (its text remains in Git
+  history). This session's change set is committed locally as the single commit directly after 8aa8e1d (not pushed); see `git log -1`.
 
 ## Verified changes since preceding checkpoint
 
+Results below were reported as Verified this session by other agents; this
+checkpoint writer did not re-execute them. Exact commands:
+[verification record](../history/verification/phase-13-verification.md).
+
 | Change / commit or diff reference | Tests or review actually executed | Result / evidence |
 | --- | --- | --- |
-| 2026-12-01 documentation restructuring committed | Commit `57dc4c3` | Committed; CI result not recorded here |
-| Development-agent infrastructure | Commit `d28b347` | Committed; see [verification record](../history/verification/phase-13-verification.md#development-agent-infrastructure--2026-12-01) |
-| `## Permission denials` in `orchestrator.agent.md` and `synai-agent-protocol/SKILL.md`; `copilot-setup.md` verification status, permissions paragraph and troubleshooting rows; referenced-path check in `check_agents.py` added then withdrawn | `check_agents.py`, `check_docs.py`, checker/link unit tests, full local discovery, three static review iterations | Uncommitted. Commands and results: [Development-agent remediation — 2026-12-02](../history/verification/phase-13-verification.md#development-agent-remediation--2026-12-02) |
+| Baseline `8aa8e1d` | CI run 47034633714 | 4/4 jobs succeeded; 1352 tests, 31 skipped, OK |
+| `synai/intelligence/worker.py`: F1 fix, owner-aware retained-custody refusal (same task → `worker_cleanup_unresolved`, otherwise `worker_custody_held`). Committed locally as the single commit directly after 8aa8e1d (not pushed); see `git log -1` | `RealWorkerTests` (4 new F1 tests in `tests/test_production_tasks.py`); `test_production_tasks` + `test_web_production_tasks` + `test_index_worker`; Security Auditor static reviews: original Core review found F1; re-review after fix iteration 1; fix iteration 2 made the check owner-aware; final re-review (iteration 3); Code Reviewer review of the full change set | 8 OK; 170 OK. Re-review after iteration 1: no Medium or higher. Final re-review: no Medium or higher; its one Low (untested admitted-path tool call) closed by a 4th test. Code Reviewer: no Medium or higher; inventory-script Lows fixed with `curl -q`, a 10 s timeout and an allowlist guard; a second re-review led to the exact command-list pin (8 tests OK) |
+| `scripts/single_host_inventory.sh` (new, read-only) and `tests/test_single_host_inventory.py` (new guard tests). Committed locally as the single commit directly after 8aa8e1d (not pushed); see `git log -1` | `tests/test_single_host_inventory.py` | 8 OK; final guard pins the exact command list. Final script sha256 `bd9b0ce88061f5f72a459b8788af9348ecb78d7bf32c8b2e732bb1e345c62ebb`. Not run on the host |
+| New ADR 0008 (Proposed); new single-host qualification plan; updates to project status, roadmap, verification record, 13F-E note, single-host-phase-13, milestones README, index and testing. Committed locally as the single commit directly after 8aa8e1d (not pushed); see `git log -1` | Design review | AGREE WITH CONDITIONS (10 conditions in ADR 0008) |
+| Bounded static reviews, Core and Broker | Security Auditor | Completed; same model family (Anthropic Claude, version not verifiable). Not independent-model review |
+
+13F-E classification: Implemented — yes; Offline CI verified — yes, at
+`8aa8e1d`; Independently security reviewed — no; Host qualified — no;
+Production accepted — no.
 
 ## Next executable tasks (ordered, concise)
 
-1. Owner: review and commit the 2026-12-02 change set if accepted. CI has
-   not run on it.
-2. Owner decision (Low finding; remediation limit of three iterations
-   reached): the "add a narrowly scoped approval rule" option in
-   `orchestrator.agent.md` lacks limits: only the owner adds the rule; it is
-   limited to the exact command and task and removed afterwards; it is never
-   used for VM, host, privileged, container, destructive or production
-   operations.
-3. Phase 13F-E offline acceptance (carried forward): obtain a verifiably
-   independent bounded security review of the custody repairs through
-   `02c1ffa`; decide on protected reconciliation-history anchoring and
-   independent physical supervision. Offline, review-gated.
-4. Stream-bound pre-dispatch leaf pinning for mTLS reconciliation. Offline
-   engineering, then independent review.
-5. Read-only host inventory (P1A first, per the A.5 record). Operator action;
-   external approval required.
+1. Owner: decide on ADR 0008 and adoption of the single-host path; run
+   `scripts/single_host_inventory.sh` on the server with the
+   evidence-retention steps in its header. External operator action.
+2. After commit: record the CI run for the new commit in the verification
+   record.
+3. Package A (stream-bound mTLS identity), then 0 (tmpfs adapter), B
+   (physical custody), C (protected history), D (exact-allocation recovery):
+   [packages](../milestones/phase-13/single-host-qualification.md#engineering-packages).
+   None implemented; each needs implementation authorization, then
+   independent review.
+4. Campaigns 1–8: none executed;
+   [campaigns](../milestones/phase-13/single-host-qualification.md#qualification-campaigns).
+   Each host operation needs exact approval.
 
 ## Blocked and unverified
 
-- 13F-E offline acceptance: not accepted; needs items 3 and 4.
-- Full local Python discovery: default `/tmp` fails the Broker fixture
-  ancestry check. QA's final run used a private scratch `TMPDIR` (mode 700,
-  under `$HOME/.cache`, created and removed in the same shell call) on the
-  final tree, whose Python code is identical to HEAD `d28b347`: Ran 1352,
-  failures=2, errors=0, skipped=4 (all opt-in container and Ollama gates).
-  Final checks on that tree: `check_agents` 0 problems, `check_docs`
-  0 problems, 5 focused tests OK, `git diff --check` clean, 5 modified
-  files, no untracked files. Details:
-  [Development-agent remediation — 2026-12-02](../history/verification/phase-13-verification.md#development-agent-remediation--2026-12-02).
-- `tests/test_broker_registry_owner_vfs.py`: the same 2 failures ("cannot
-  load the pinned VFS") occur at `d28b347`, so they are pre-existing in this
-  environment. Root cause (pinned VFS not loadable locally) is undiagnosed;
-  next step: a Debugger diagnosis or a CI comparison.
-- Informational: `path_mentions` in `scripts/check_docs.py` has no `..`
-  containment check. Out of scope this session.
-- Local native build: C development headers and `sqlite3ext.h` are absent
-  here; rely on the `deterministic-native` CI job.
-- Every host, runtime and production gate: external approval and live
-  evidence required. Production Broker and Agent Task execution are NO-GO.
-- Owner decisions reported by the documentation audit: missing `LICENSE` and
-  `NOTICE`; tracked `web/node_modules/`; unreferenced `prompts/` and
-  `results/`.
+- Independent-model review: **not established**; unresolved gate for 13F-E
+  acceptance and the packages.
+- Operator decisions: adopt single-host path and ADR 0008; choose the
+  storage-role bounding mechanism; approve `podman info`/`--version`
+  (possible storage write).
+- Local Broker fixture tests: fail with "Filesystem ancestor is untrusted"
+  because `/tmp` is `nobody:nogroup 1777`. Environmental; do not relax the
+  check.
+- Local native build: headers absent; rely on the `deterministic-native` CI job.
+- Carried forward from 2026-12-02, not re-verified this session:
+  `tests/test_broker_registry_owner_vfs.py` 2 local failures ("cannot load the
+  pinned VFS"), root cause undiagnosed; `check_docs.py` `path_mentions` lacks
+  `..` containment (Informational); owner decisions on `LICENSE`/`NOTICE`,
+  tracked `web/node_modules/`, unreferenced `prompts/` and `results/`.
+- Low finding, still open (Verified: `.github/agents/orchestrator.agent.md:98`
+  unchanged): the "add a narrowly scoped approval rule" option lacks limits
+  (owner-only, exact command and task, removed afterwards, never for VM, host,
+  privileged, container, destructive or production operations). Owner decision.
+- All host, runtime and production gates: external approval and live
+  evidence required.
 
 ## Next action after resuming
 
-Re-read `git status --short --branch` and reconcile it with this checkpoint;
-if the owner has committed the 2026-12-02 change set and decided the Low
-finding, start task 3 by reading
-[13F-E](../milestones/phase-13/phase-13f-e-agent-tasks.md) and the newest
-entries of the verification record.
+Re-read `git status --short --branch` and reconcile it with this checkpoint
+(confirm `git log -1` is the single commit after 8aa8e1d). Then: the owner reviews and
+decides on ADR 0008 and the single-host path, and runs
+`scripts/single_host_inventory.sh` on the server with the evidence-retention
+steps in its header.

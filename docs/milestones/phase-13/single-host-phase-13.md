@@ -252,6 +252,15 @@ test environment must not contain valuable project or application data.
 
 ## Operator actions and authorization order
 
+> **Update, 2026-12-03.** The engineering packages, the retained read-only
+> inventory script (`scripts/single_host_inventory.sh`), qualification
+> campaigns 1–8 and the open operator decisions are now in the
+> [single-host qualification plan](single-host-qualification.md), with the
+> proposed runtime design in
+> [ADR 0008](../../architecture/adr/0008-single-host-tmpfs-task-workspace.md)
+> (not accepted). For the inventory, prefer the script over the command list
+> below, which is kept as written; the script defers `podman --version`.
+
 No host mutation is currently selected or approved. First, an operator may
 collect the following **read-only** observations in an ordinary host terminal
 outside this command sandbox; no rollback is needed. Retain sensitive raw

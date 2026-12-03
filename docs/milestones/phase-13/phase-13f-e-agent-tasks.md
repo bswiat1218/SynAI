@@ -21,6 +21,30 @@ Phase 13F-E remains **not offline accepted**: a verifiably independent
 review, protected reconciliation-history anchoring, independently supervised
 custody and stream-bound mTLS pinning are still open. See the
 [verification record](../../history/verification/phase-13-verification.md#ci-observation-at-02c1ffa-and-documentation-restructuring--2026-12-01).
+The statement above that changes after `02c1ffa` have not been run is
+superseded by the 2026-12-03 update below.
+
+**Update, 2026-12-03.** GitHub Actions
+[run 47034633714](https://github.com/bswiat1218/SynAI/actions/runs/47034633714)
+at `8aa8e1d` was observed through the Actions API with all four jobs
+successful (Python discovery: 1,352 tests, 31 skipped). No `synai/` source
+changed between `02c1ffa` and `8aa8e1d`. A bounded static review found F1, a
+Medium defect: a later task was stranded because an earlier task's retained
+worker custody was attributed to it. In the working tree, `SnapshotWorker.run`
+now raises `worker_cleanup_unresolved` only for the task that owns the
+retained custody and `worker_custody_held` for any other caller, which then
+fails before admission as `failed/context_worker_failed`. Four
+`RealWorkerTests` were added, including one for the admitted-task
+intelligence-tool path (a re-review Low, now closed); focused fixture runs
+passed (`RealWorkerTests` 8 OK; related modules 170 OK). The fix is not yet
+run in CI. The static security re-review judged F1 fixed with no Medium
+or higher findings. Classification: implemented; offline CI verified at `8aa8e1d`;
+**not** independently security reviewed (same-model-family reviews only);
+not host qualified; not production accepted. Phase 13F-E remains **not
+offline accepted**. See the
+[verification record](../../history/verification/phase-13-verification.md#ci-at-8aa8e1d-f1-custody-fix-and-single-host-planning--2026-12-03),
+[project status](../../overview/project-status.md#phase-13f-e-classification)
+and the [single-host qualification plan](single-host-qualification.md).
 
 ## API contract
 

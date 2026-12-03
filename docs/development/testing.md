@@ -37,6 +37,7 @@ PYTHONPATH=tests .venv-3.12/bin/python -m unittest tests.test_web_chat
 | Core–Broker transport | `test_broker_transport`, `test_broker_mtls` |
 | Native prototype compatibility | `test_quota_inspector_prototype`, `test_broker_registry_owner_vfs` |
 | Documentation links | `test_docs_links` |
+| Single-host inventory script command-set guard | `test_single_host_inventory` (checks `scripts/single_host_inventory.sh`; does not run it on a host) |
 | Development-agent configuration | `test_check_agents` |
 
 `tests/broker_double.py` is a deterministic Broker double. Tests that use it

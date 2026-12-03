@@ -41,6 +41,7 @@ right page.
   - [ADR 0005](architecture/adr/0005-logical-project-vs-filesystem-identity.md): logical project versus filesystem identity.
   - [ADR 0006](architecture/adr/0006-browser-chat-agent-task-separation.md): Browser Chat is separate from Agent Tasks.
   - [ADR 0007](architecture/adr/0007-data-and-memory-compatibility.md): historical data and memory compatibility.
+  - [ADR 0008](architecture/adr/0008-single-host-tmpfs-task-workspace.md): single-host tmpfs task workspace. **Proposed; owner decision required; not accepted.**
 
 ## Development
 
@@ -75,6 +76,7 @@ SynAI service or counts as kernel or production evidence.
 
 - [Milestone index](milestones/README.md): every phase record, its status and a reading guide to Phase 13.
 - [Single-host completion path](milestones/phase-13/single-host-phase-13.md): the proposed working path for the personal single-host target. It does not replace the A.5 acceptance requirements.
+- [Single-host qualification plan](milestones/phase-13/single-host-qualification.md): engineering packages, the read-only host inventory, qualification campaigns and operator decisions for that path. A plan, not an acceptance record.
 
 ## History
 

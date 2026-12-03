@@ -109,11 +109,11 @@ Phase 13 carries two distinct completion targets. Neither cancels the other.
 
 | # | Step | Kind | State |
 | --- | --- | --- | --- |
-| 1 | Accept 13F-E offline: trusted CI on the exact commit, independent review, decisions on the documented custody and history-anchoring dependencies | Offline, review | CI observed green at `02c1ffa`; later changes not yet run; review and decisions open |
-| 2 | Read-only host inventory | Host, operator-approved | Not done; no fresh host facts are retained |
-| 3 | Runtime workspace design: import, export, storage bounds, process ownership | Engineering, then review | Not started; the current Broker refuses by design |
+| 1 | Accept 13F-E offline: trusted CI on the exact commit, independent review, decisions on the documented custody and history-anchoring dependencies | Offline, review | CI observed green at `8aa8e1d` ([run 47034633714](https://github.com/bswiat1218/SynAI/actions/runs/47034633714), 2026-12-03; [verification entry](../history/verification/phase-13-verification.md#ci-at-8aa8e1d-f1-custody-fix-and-single-host-planning--2026-12-03)); the uncommitted F1 fix is not yet in CI; independent review and decisions open; not accepted |
+| 2 | Read-only host inventory | Host, operator-approved | Not done; no fresh host facts are retained. Script `scripts/single_host_inventory.sh` prepared ([qualification plan](../milestones/phase-13/single-host-qualification.md#read-only-host-inventory)), not run |
+| 3 | Runtime workspace design: import, export, storage bounds, process ownership | Engineering, then review | Design proposed as [ADR 0008](../architecture/adr/0008-single-host-tmpfs-task-workspace.md), not accepted; implementation not started; the current Broker refuses by design |
 | 4 | Broker isolation, limits, storage and recovery evidence on a real runtime | Host, explicit approval | Blocked on 2 and 3 |
-| 5 | Real-host mTLS handshake and exact-allocation cleanup proof, including stream-bound leaf pinning | Engineering, then host | Blocked on 4 |
+| 5 | Real-host mTLS handshake and exact-allocation cleanup proof, including stream-bound leaf pinning | Engineering, then host | Partly blocked on 4: the mTLS handshake ([campaign 6](../milestones/phase-13/single-host-qualification.md#qualification-campaigns)) needs campaign 3 and package A; cleanup proof (campaign 7) needs campaigns 4–6 |
 | 6 | First disposable end-to-end task, independently reviewed | Host, explicit approval | Blocked on 5 |
 | 7 | Client patch application (13G): artifact and receipt format, local preview, consent, preimage checks | Design, engineering | Planned |
 | 8 | End-to-end qualification and enabling the Agent Task workbench | Host, owner decision | Blocked on all above |

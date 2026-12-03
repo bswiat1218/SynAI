@@ -6,6 +6,167 @@ claim that all offline implementation is finished. The latest CI addendum
 below supersedes earlier current-source native build blockers, but not any
 host or production acceptance gate.
 
+## CI at `8aa8e1d`, F1 custody fix and single-host planning — 2026-12-03
+
+**Offline evidence and static review only. Not host, VM or production
+evidence.** No A.5 matrix row changed. Phase 13F-E offline acceptance:
+**NOT ACCEPTED**. Production Broker and Agent Task execution: **NO-GO**.
+
+**Baseline.** Local `HEAD` and `origin/main` are both
+`8aa8e1d6e35addbf0e9f405c773cca96b4e6710e`. `02c1ffa` is an ancestor. The
+commits after it (`57dc4c3` documentation restructure, `d28b347` agents,
+`8aa8e1d` agent fixes) change only `docs/`, `.github/`, `scripts/` and
+`tests/`; no `synai/` source changed after `02c1ffa`.
+
+**CI (observed through the Actions API, not executed locally).** GitHub
+Actions [run 47034633714](https://github.com/bswiat1218/SynAI/actions/runs/47034633714),
+workflow "Test source checkout", head SHA `8aa8e1d…`, push to `main`,
+attempt 1, created 2026-12-03T04:21:24Z. Previous baseline: `02c1ffa`,
+run 46603698148 (entry below).
+
+| Job | Job ID | Conclusion | Observed detail |
+| --- | --- | --- | --- |
+| `toolcache-trust-diagnostic` | 144007638443 | success | Diagnostic only |
+| `tests` | 144007638738 | success | `$RUNNER_TEMP/synai-tests/bin/python -m unittest discover -s tests -v`: `Ran 1352 tests in 303.143s`, `OK (skipped=31)`, no `FAIL` or `ERROR` lines |
+| `frontend` | 144007638797 | success | Not read beyond the conclusion |
+| `deterministic-native` | 144007638913 | success | Log contents not checked beyond the success status |
+
+The 31 skips: 25 `RustUnixCompatibilityTests` (cargo fixture harness), 1
+`GoldenProtocolTests` native, 1 `dirfd_vfs.so` not built, 1 `test_agent`
+container opt-in, 1 `test_web_container_isolation`
+(`SYNAI_RUN_CONTAINER_TESTS`), 1 `test_web_container_memory_identity`
+(`SYNAI_TEST_CONTAINER_IMAGE`), 1 Ollama smoke. A skip is not a pass.
+
+This run covers commit `8aa8e1d` only. The F1 fix, the inventory script and
+its test, and the documentation below form a working-tree change set on top
+of `8aa8e1d` and have **not** been run in CI.
+
+**F1 fix (working tree on top of `8aa8e1d`).** The bounded core review (below)
+demonstrated that task B could be stranded because task A's retained worker
+custody was attributed to it: `SnapshotWorker.run` raised
+`worker_cleanup_unresolved` for any caller, and the prepare/execute handlers
+in `synai/web/task_lifecycle.py` then marked B unresolved. `SnapshotWorker.run`
+(`synai/intelligence/worker.py`) now raises `worker_cleanup_unresolved` only
+when the retained custody task ID equals the caller's; otherwise it raises
+`worker_custody_held`, and B fails before admission as
+`failed/context_worker_failed`. The check runs before the lease, intent record,
+authority check and launch. Tests added to `RealWorkerTests` in
+`tests/test_production_tasks.py`:
+
+- `test_previous_task_unresolved_custody_is_not_attributed_to_a_later_task`,
+  shown to fail on the unmodified source;
+- `test_retained_custody_guard_refuses_before_lease_intent_or_launch`;
+- `test_retained_custody_fails_later_reserved_execution_before_admission`;
+- `test_retained_custody_returns_held_error_to_admitted_task_intelligence_tool`,
+  added after the re-review Low below. It calls `runner._invoke` directly in
+  the admitted state, because under retained custody the full route cannot
+  reach admission (pre-admission context fails first). It asserts that the
+  tool output is `{"error": "worker_worker_custody_held"}`; that `_launch`,
+  `_lease` and `_record` are not called; that `_unresolved` stays the same
+  object, still bound to A; that B's state and `failure_code` are unchanged
+  (not uncertain, not `worker_cleanup_unresolved`); and that there are no new
+  Broker requests and B's owner remains live.
+
+| Command | Result |
+| --- | --- |
+| `PYTHONPATH=tests .venv-3.12-ubuntu/bin/python -B -m unittest -v tests.test_production_tasks.RealWorkerTests`, before the admitted-path test | Ran 7, OK (three repeated runs) |
+| Same interpreter, `tests.test_production_tasks tests.test_web_production_tasks tests.test_index_worker`, before the admitted-path test | Ran 169, OK |
+| **Final:** `PYTHONPATH=tests .venv-3.12-ubuntu/bin/python -B -m unittest -v tests.test_production_tasks.RealWorkerTests` | Ran 8 tests in 8.350s, OK |
+| **Final:** `PYTHONPATH=tests .venv-3.12-ubuntu/bin/python -B -m unittest tests.test_production_tasks tests.test_web_production_tasks tests.test_index_worker` | Ran 170 tests in 138.570s, OK |
+| `git diff --check` (final) | Clean |
+| `PYTHONPATH=tests .venv-3.12-ubuntu/bin/python -B -m unittest -v tests.test_single_host_inventory` (guard test for the new inventory script; first version) | 4 tests, OK |
+| `sh -n` syntax check of `scripts/single_host_inventory.sh` under dash, `bash --posix` and busybox `sh` (first version) | Passed |
+| `shellcheck` | Not run (not installed) |
+| `sha256sum scripts/single_host_inventory.sh` (QA; first version) | `59a38f3f576d092544b2f1bcc25cab3c4b2b74bce4fcb7d4cc0d5522a5b14405`. **Superseded before commit** by the revision below; this version was never committed |
+| QA, after the documentation edits: `python scripts/check_docs.py` | 81 files, 0 problems |
+| QA: `tests.test_docs_links` and `tests.test_single_host_inventory` (first script version) | 6 OK |
+| QA: focused suites `tests.test_production_tasks tests.test_web_production_tasks tests.test_index_worker` | 170 OK |
+| Inventory script revision after Code Reviewer Lows: `curl -q` (ignores `~/.curlrc`); a 10 s `timeout` per probe; runs without the completion marker must not be retained; the guard test is now an allowlist | — |
+| Same guard-test command, second version | 7 tests, OK |
+| `sh -n` under dash, `bash --posix` and busybox `sh`, second version | Passed |
+| `shellcheck`, second version | Not run (not installed) |
+| sha256 of the second version | `4e01a2faf6577762e128232f20249849ed015d292539e30f76db7312315f3303`. **Superseded before commit** by the final revision below; this version was never committed |
+| Final inventory script revision after the Code Reviewer re-review: `--no-pager` on `systemctl`; `timeout -k 2 10`; the guard test pins the exact 142-command list, refuses backticks anywhere and restricts assignments and `export` | — |
+| Same guard-test command, final version | 8 tests, OK |
+| `sh -n` under dash, `bash --posix` and busybox `sh`, final version | Passed |
+| sha256 of the final version | `bd9b0ce88061f5f72a459b8788af9348ecb78d7bf32c8b2e732bb1e345c62ebb`; applies to the version committed with this change |
+
+These are fixture results only.
+
+**Bounded core review (2026-12-03, static, reviewers executed no tests).**
+
+| ID | Classification | Severity | Disposition |
+| --- | --- | --- | --- |
+| F1 | Demonstrated implementation defect: misattributed retained custody | Medium | Fixed in the working tree; see above |
+| F1 residual | The innocent task B becomes terminally failed; no UI-specific text for this case | Low | Open |
+| F2 | Fail-closed availability limitation: `_recover` blocks the event loop in `process.wait` (2 s per task) | Low | Open |
+| F3 | Out-of-scope enhancement: `validate_queued_execution(required=False)` | Informational | Not addressed |
+
+Every other area reviewed was fail-closed, including: an expired lease is not
+treated as termination proof, and pidfd observation is not treated as
+independent supervision.
+
+**F1 security re-review.** Iteration 1 found nothing Medium or above.
+Iteration 3 (static; Security Auditor reported as an Anthropic Claude model,
+version not verifiable) found no Critical, High or Medium findings and
+judged F1 fixed. Verified by reasoning, not by execution: the guard cannot
+release, lose or misattribute task A's custody; nothing can launch while
+custody is retained; `custody` is built server-side, so a caller cannot use
+it to escape marking; matching on task ID only fails closed; and the tests
+distinguish the guard from the flock lease. Remaining:
+
+- Low, closed: on the admitted-task intelligence-tool path,
+  `worker_custody_held` is now returned to the model as a tool error rather
+  than marking B uncertain. Covered by
+  `test_retained_custody_returns_held_error_to_admitted_task_intelligence_tool`
+  (final results above: 8 and 170 OK, fixture only).
+- Informational: `_tick` cancellation is checked before the guard (label
+  only).
+- Informational, pre-existing, out of scope: same-task re-entry at
+  generation+2 may not settle through `recover_task_custody`; this fails
+  closed and `close()` handles it.
+
+**Bounded Broker review (2026-12-03, static).** No demonstrated defects.
+
+| Item | Classification | Severity |
+| --- | --- | --- |
+| 1.2 Owner IPC not activated | Missing OS-enforced trust boundary | Medium |
+| 5.2 Same-UID registry replacement | Missing OS-enforced trust boundary (already documented) | High |
+| 2.1 inspect→stop/rm TOCTOU for a same-UID Podman user | Missing OS-enforced trust boundary | Medium |
+| 2.3 Supervision flock does not cover `setsid` or fd-closing descendants | Host qualification requirement | Medium |
+| 3.1 Whole-history deletion undetectable without an anchor | Missing OS-enforced boundary / anchor | Medium |
+| 3.2 Evidence is not Broker-signed | Missing OS-enforced boundary / anchor | Medium |
+| Real mTLS reconciliation transport is refused: httpx exposes no pre-write hook for the peer certificate, and a `/health` probe and the POST can use different connections | Demonstrated design gap, guarded by refusal (package A) | — |
+| Peer-requested `running→completed` has no negative test | Missing test evidence | Low |
+| `idle_timeout` is `None`; peer-supplied quarantined container ID; probe docstring overstates what it proves; `ConnectError` after `sent=True` | Low findings | Low |
+| `core_client` TLS 1.2, no identity encoding, no CRL; servers do not pin the client identity | Out of scope | — |
+
+**Runtime design review.** The Architect recommended one rootless container
+per task with a bounded tmpfs `/workspace`; the Security Auditor answered
+**AGREE WITH CONDITIONS** (10 mandatory conditions). Recorded as the
+proposed, not accepted,
+[ADR 0008](../../architecture/adr/0008-single-host-tmpfs-task-workspace.md).
+Latent create-policy findings in the currently refused path
+(`create_arguments`, `synai/broker/runtime.py:260-283`), not patched and folded into package 0:
+`--userns keep-id:uid=65532` with `--user 65532` runs task code as the Broker
+host UID (**High, latent**); no `--memory-swap`; `--ipc private` gives an
+unbounded `/dev/shm` and `/dev/mqueue`; the `sleep infinity` init runs as the
+task UID; the ordinary `submit` path is unpinned. The resulting engineering
+packages and qualification campaigns are in the
+[single-host qualification plan](../../milestones/phase-13/single-host-qualification.md).
+
+**Reviewer-model caveat.** All reviews in this entry are bounded static
+reviews by agents of the same model family (reported as "Claude by
+Anthropic"; version not verifiable). Separate agent calls do not establish an
+independent model or independent execution. The independent security review
+gate is **unresolved**.
+
+**Not run.** Full local discovery: Broker fixture tests fail locally with
+"Filesystem ancestor is untrusted" because `/tmp` is `nobody:nogroup` 1777.
+This is environmental; CI covers those tests at `8aa8e1d`. The ancestry check
+was not relaxed. The inventory script was not run on the host. No Podman,
+container, host or VM operation was performed.
+
 ## Development-agent remediation — 2026-12-02
 
 **Development tooling only. Not Phase 13 evidence.** This entry records

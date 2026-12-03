@@ -282,8 +282,15 @@ class SnapshotWorker:
         self.last_observation = {}
         try:
             self._tick(deadline, cancellation)
-            if self._unresolved is not None:
-                raise WorkerError("worker_cleanup_unresolved")
+            retained = self._unresolved
+            if retained is not None:
+                # Retained custody blocks launch before any lease, intent or process. A call
+                # bound to the retained task keeps the unresolved-cleanup classification; any
+                # other or unidentified call never owned that process and is only held off.
+                held = retained[4]
+                if custody is not None and held is not None and held[0] == custody[0]:
+                    raise WorkerError("worker_cleanup_unresolved")
+                raise WorkerError("worker_custody_held")
             if kind == "expand" and (
                 self._context_digest is None or
                 hashlib.sha256(encode(payload["package"], self.profile.response_bytes)).hexdigest() != self._context_digest

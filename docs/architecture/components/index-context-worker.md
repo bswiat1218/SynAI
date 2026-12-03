@@ -152,6 +152,11 @@ instance-owned quarantine (at most those two descriptors). It never reports
 cleanup or shutdown complete, and later `close()` retries exact cleanup.
 Normal exit paths close all descriptors. Releasing an uncertain ownership
 handle merely to produce a clean result would be unsafe.
+While custody of a worker process is retained, a call bound to the retained
+task is refused with `worker_cleanup_unresolved`, and any other call is
+refused with `worker_custody_held` before lease, intent or launch; before
+admission that call fails as `context_worker_failed`, and an admitted task's
+intelligence tool call receives a tool error.
 
 If the parent dies before dispatch, gate EOF prevents source processing;
 after confinement, Linux parent-death SIGKILL terminates the worker. The

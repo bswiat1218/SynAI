@@ -25,6 +25,7 @@ document, and its relation to the distributed design is in
 | [13F-0: cleanup](phase-13/phase-13f-0-cleanup.md) | Acceptance record | What was removed with the terminal interface |
 | [13F-A: Sandbox Broker](phase-13/phase-13f-a-sandbox-broker.md) | Milestone record, A.5 engineering narrative, A.1 matrix | Broker service boundary, storage and quota design, registry recovery, provisioning proposal |
 | [Single-host completion path](phase-13/single-host-phase-13.md) | Proposed target and working plan | What exists, the recommended runtime path, ordered steps and acceptance tests for one host |
+| [Single-host qualification plan](phase-13/single-host-qualification.md) | Plan; nothing executed or accepted | Engineering packages 0/A/B/C/D, the read-only host inventory, campaigns 1–8 and operator decisions |
 | [13F-B: production task authority](phase-13/phase-13f-b-production-task-authority.md) | Milestone record | Task state machine, approvals, Broker adapter, first-task prerequisites |
 | [13F-C: Broker transport](phase-13/phase-13f-c-broker-transport.md) | Milestone record | mTLS transport, credential files, failure classification |
 | [13F-D: reconciliation](phase-13/phase-13f-d-reconciliation.md) | Milestone record | Exact-allocation cleanup evidence and the operator workflow |
@@ -47,7 +48,7 @@ question:
 | How far has Agent Task integration progressed? | [13F-B](phase-13/phase-13f-b-production-task-authority.md), [13F-C](phase-13/phase-13f-c-broker-transport.md), [13F-D](phase-13/phase-13f-d-reconciliation.md), [13F-E](phase-13/phase-13f-e-agent-tasks.md) |
 | What blocks the runtime and storage? | [Single-host path: concrete blocker](phase-13/single-host-phase-13.md#concrete-blocker) and the matrix rows for runtime workspace and Podman storage |
 | What is required of the registry and process custody? | [13F-A: registry trust](phase-13/phase-13f-a-sandbox-broker.md#high-3-registry-trust-and-operator-recovery), [13F-D](phase-13/phase-13f-d-reconciliation.md) and the matrix rows for SQLite VFS and supervisor |
-| What must happen on a real host, and in what order? | [First-task prerequisites](phase-13/phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites) and the [qualification package](../security/phase-13f-a5-acceptance.md#consolidated-disposable-vm-qualification-package--not-authorized) |
+| What must happen on a real host, and in what order? | [Single-host qualification plan](phase-13/single-host-qualification.md#qualification-campaigns) for the proposed single-host path; [first-task prerequisites](phase-13/phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites) and the [qualification package](../security/phase-13f-a5-acceptance.md#consolidated-disposable-vm-qualification-package--not-authorized) |
 | What stops this being operational? | [Project status: critical blockers](../overview/project-status.md#critical-blockers) |
 
 ### Not yet recorded

@@ -1854,6 +1854,228 @@ class RealWorkerTests(ProductionTaskHarness):
         finally:
             worker.close()
 
+    def test_previous_task_unresolved_custody_is_not_attributed_to_a_later_task(self):
+        """Regression F1: a refusal caused by task A's retained child must not mark task B unresolved."""
+        from tests.test_index_worker import FaultWorker
+
+        worker = FaultWorker(self.store, "capture", replace(WorkerProfile(), wall_seconds=1))
+        runner = ProductionTaskRunner(
+            self.tasks, self.adapter, worker, self.store, self.provider,
+            requested_model="coder", owner_id="0b" * 16,
+        )
+        task_a = self.create()
+        try:
+            with mock.patch("synai.intelligence.worker.signal.pidfd_send_signal", side_effect=OSError("test failure")):
+                report_a = self.run_async(runner.prepare(task_a))
+            self.assertEqual((report_a["state"], report_a["failure_code"]), ("created", "worker_cleanup_unresolved"))
+            self.assertIsNotNone(worker._unresolved)
+            self.assertEqual(worker._unresolved[4][0], task_a)
+
+            # Task B: same project and session, same worker and runner, fault patch removed.
+            task_b = self.create("create-key-0002")
+            self.assertNotEqual(task_b, task_a)
+            retained = worker._unresolved
+            # The custody guard must refuse B before the flock lease or any launch; without it
+            # B would reach _lease() and fail there as worker_busy instead.
+            with mock.patch.object(worker, "_launch", wraps=worker._launch) as launch, \
+                    mock.patch.object(worker, "_lease", wraps=worker._lease) as lease, \
+                    mock.patch.object(worker, "_record", wraps=worker._record) as record:
+                report_b = self.run_async(runner.prepare(task_b))
+            launch.assert_not_called()
+            lease.assert_not_called()
+            record.assert_not_called()
+            self.assertIs(worker._unresolved, retained)
+            row_b = self.tasks.task(task_b)
+            self.assertNotEqual(report_b["failure_code"], "worker_cleanup_unresolved", report_b)
+            self.assertNotEqual(row_b["failure_code"], "worker_cleanup_unresolved", dict(row_b))
+            self.assertIsNone(row_b["owner_id"], dict(row_b))
+            self.assertEqual((row_b["state"], row_b["failure_code"]), ("failed", "context_worker_failed"), dict(row_b))
+            self.assertEqual((report_b["state"], report_b["failure_code"]), ("failed", "context_worker_failed"))
+            self.assertIn("worker_custody_held", row_b["failure_message"])
+            self.assertNotIn("worker_busy", row_b["failure_message"])
+            self.assertIsNone(report_b["result"])
+            b_event_codes = [
+                json.loads(event["detail_json"]).get("code") for event in self.tasks.events(task_b)
+                if event["detail_json"]
+            ]
+            self.assertNotIn("worker_cleanup_unresolved", b_event_codes)
+            # The retained child still belongs only to task A.
+            self.assertIsNotNone(worker._unresolved)
+            self.assertEqual(worker._unresolved[4][0], task_a)
+            with self.assertRaises(WorkerError) as not_b:
+                runner.recover_worker_custody(task_b)
+            self.assertEqual(not_b.exception.code, "worker_custody_unavailable")
+
+            # Task A still settles through its own exact custody.
+            runner.recover_worker_custody(task_a)
+            self.assertEqual((self.tasks.task(task_a)["state"], self.tasks.task(task_a)["failure_code"]),
+                             ("failed", "worker_custody_reaped"))
+            self.assertIsNone(worker._unresolved)
+            self.assertNotEqual(self.tasks.task(task_b)["failure_code"], "worker_cleanup_unresolved")
+
+            # No Broker side effects for either task.
+            self.assertEqual(self.broker.requests, [])
+            self.assertEqual(self.claim_states(task_b), [])
+        finally:
+            worker.close()
+
+    def _retain_unresolved_custody(self, worker, runner, key="create-key-0001"):
+        task_id = self.create(key)
+        with mock.patch("synai.intelligence.worker.signal.pidfd_send_signal", side_effect=OSError("test failure")):
+            report = self.run_async(runner.prepare(task_id))
+        self.assertEqual((report["state"], report["failure_code"]), ("created", "worker_cleanup_unresolved"))
+        self.assertIsNotNone(worker._unresolved)
+        self.assertEqual(worker._unresolved[4][0], task_id)
+        return task_id
+
+    def test_retained_custody_guard_refuses_before_lease_intent_or_launch(self):
+        """Worker-level F1 guard: retained custody is classified by the calling task id only."""
+        from tests.test_index_worker import FaultWorker
+
+        worker = FaultWorker(self.store, "capture", replace(WorkerProfile(), wall_seconds=1))
+        runner = ProductionTaskRunner(
+            self.tasks, self.adapter, worker, self.store, self.provider,
+            requested_model="coder", owner_id="0b" * 16,
+        )
+        try:
+            task_a = self._retain_unresolved_custody(worker, runner)
+            retained = worker._unresolved
+            held = retained[4]
+            other = self.create("create-key-0002")
+            self.assertNotEqual(other, task_a)
+            ids = (self.project_id, str(self.status["snapshot_id"]), str(self.status["manifest_digest"]))
+            cases = (
+                ("same task", held, "worker_cleanup_unresolved"),
+                ("same task, different owner", (task_a, "0c" * 16, held[2] + 1), "worker_cleanup_unresolved"),
+                ("other task", (other, held[1], held[2]), "worker_custody_held"),
+                ("no custody", None, "worker_custody_held"),
+            )
+            for label, custody, expected in cases:
+                with self.subTest(label), \
+                        mock.patch.object(worker, "_launch", wraps=worker._launch) as launch, \
+                        mock.patch.object(worker, "_lease", wraps=worker._lease) as lease, \
+                        mock.patch.object(worker, "_record", wraps=worker._record) as record, \
+                        mock.patch.object(worker, "_check_authority", wraps=worker._check_authority) as check:
+                    guard = mock.Mock()
+                    with self.assertRaises(WorkerError) as refused:
+                        worker.run(
+                            *ids, "verify", {},
+                            custody=custody, custody_guard=None if custody is None else guard,
+                        )
+                    self.assertEqual(refused.exception.code, expected)
+                    launch.assert_not_called()
+                    lease.assert_not_called()
+                    record.assert_not_called()
+                    check.assert_not_called()
+                    guard.assert_not_called()
+                    self.assertIs(worker._unresolved, retained)
+                    # The in-flight lock is released after the refusal.
+                    self.assertTrue(worker._flight.acquire(blocking=False))
+                    worker._flight.release()
+
+            # No task row was changed by direct worker refusals.
+            self.assertEqual(self.tasks.task(other)["state"], "created")
+            self.assertIsNone(self.tasks.task(other)["failure_code"])
+            runner.recover_worker_custody(task_a)
+            self.assertEqual((self.tasks.task(task_a)["state"], self.tasks.task(task_a)["failure_code"]),
+                             ("failed", "worker_custody_reaped"))
+            self.assertIsNone(worker._unresolved)
+            self.assertEqual(self.broker.requests, [])
+        finally:
+            worker.close()
+
+    def test_retained_custody_fails_later_reserved_execution_before_admission(self):
+        """F1 on the execute pre-admission path: B fails cleanly and never reaches the Broker."""
+        from tests.test_index_worker import FaultWorker
+
+        task_b, _ = self.approved("create-key-0002")
+        self.assertTrue(self.tasks.request_command(
+            task_b, self.web_principal, "reserve_execution", "reserve-key-0002",
+            expected_state_version=self.tasks.task(task_b)["state_version"],
+        ))
+        self.assertTrue(self.tasks.request_command(task_b, self.web_principal, "execute", "reserve-key-0002"))
+        requests_before = list(self.broker.requests)
+        log_before = list(self.broker.log)
+
+        worker = FaultWorker(self.store, "capture", replace(WorkerProfile(), wall_seconds=1))
+        runner = ProductionTaskRunner(
+            self.tasks, self.adapter, worker, self.store, self.provider,
+            requested_model="coder", owner_id="0b" * 16,
+        )
+        try:
+            task_a = self._retain_unresolved_custody(worker, runner, "create-key-0001")
+            retained = worker._unresolved
+            with mock.patch.object(worker, "_launch", wraps=worker._launch) as launch, \
+                    mock.patch.object(worker, "_lease", wraps=worker._lease) as lease:
+                report_b = self.run_async(runner.execute(task_b))
+            launch.assert_not_called()
+            lease.assert_not_called()
+            self.assertIs(worker._unresolved, retained)
+            row_b = self.tasks.task(task_b)
+            self.assertEqual((report_b["state"], report_b["failure_code"]), ("failed", "context_worker_failed"))
+            self.assertEqual((row_b["state"], row_b["failure_code"]), ("failed", "context_worker_failed"))
+            self.assertIn("worker_custody_held", row_b["failure_message"])
+            self.assertIsNone(row_b["owner_id"])
+            self.assertIsNone(self.slot_holder())
+            self.assertEqual(self.broker.requests, requests_before)
+            self.assertEqual(self.broker.log, log_before)
+            self.assertEqual(self.claim_states(task_b), [])
+
+            runner.recover_worker_custody(task_a)
+            self.assertEqual(self.tasks.task(task_a)["failure_code"], "worker_custody_reaped")
+            self.assertIsNone(worker._unresolved)
+        finally:
+            worker.close()
+
+    def test_retained_custody_returns_held_error_to_admitted_task_intelligence_tool(self):
+        """F1 on the admitted tool path: B's intelligence query gets a recoverable held error only."""
+        from tests.test_index_worker import FaultWorker
+
+        # Pre-admission context uses the same worker, so B is approved before A's custody is
+        # retained and is then admitted directly, as in the existing _invoke tests.
+        task_b, _ = self.approved("create-key-0002")
+        worker = FaultWorker(self.store, "capture", replace(WorkerProfile(), wall_seconds=1))
+        runner = ProductionTaskRunner(
+            self.tasks, self.adapter, worker, self.store, self.provider,
+            requested_model="coder", owner_id="0b" * 16,
+        )
+        try:
+            task_a = self._retain_unresolved_custody(worker, runner, "create-key-0001")
+            retained = worker._unresolved
+            owner = self.tasks.acquire_owner(task_b, "0b" * 16)
+            self.tasks.admit(owner)
+            admitted = self.tasks.task(task_b)
+            tools = BrokerToolAdapter(self.adapter, owner, {})
+            requests_before = list(self.broker.requests)
+            with mock.patch.object(worker, "_launch", wraps=worker._launch) as launch, \
+                    mock.patch.object(worker, "_lease", wraps=worker._lease) as lease, \
+                    mock.patch.object(worker, "_record", wraps=worker._record) as record, \
+                    mock.patch.object(worker, "run", wraps=worker.run) as run:
+                output = self.run_async(runner._invoke(owner, tools, "find_symbol", {"name": "add"}, "step-1", None))
+            self.assertEqual(json.loads(output), {"error": "worker_worker_custody_held"})
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[3], "query")
+            self.assertEqual(run.call_args.kwargs["custody"][0], task_b)
+            launch.assert_not_called()
+            lease.assert_not_called()
+            record.assert_not_called()
+            self.assertIs(worker._unresolved, retained)
+            self.assertEqual(worker._unresolved[4][0], task_a)
+            row_b = self.tasks.task(task_b)
+            self.assertEqual(row_b["state"], admitted["state"])
+            self.assertNotEqual(row_b["state"], "uncertain")
+            self.assertNotEqual(row_b["failure_code"], "worker_cleanup_unresolved")
+            self.assertEqual(row_b["failure_code"], admitted["failure_code"])
+            self.assertEqual(self.broker.requests, requests_before)
+            # The owner remains live, so B can continue its step.
+            self.tasks.check_execution(owner)
+
+            runner.recover_worker_custody(task_a)
+            self.assertEqual(self.tasks.task(task_a)["failure_code"], "worker_custody_reaped")
+            self.assertIsNone(worker._unresolved)
+        finally:
+            worker.close()
+
     def test_retained_worker_settles_after_exact_owner_is_fenced_on_restart(self):
         from tests.test_index_worker import FaultWorker
 

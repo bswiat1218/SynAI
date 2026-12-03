@@ -1,6 +1,6 @@
 # Project status
 
-**Snapshot:** 2026-12-01, commit `02c1ffa3d08c3bbf42b32226369fdd2a2dbce513` on `main`.
+**Snapshot:** 2026-12-03, commit `8aa8e1d6e35addbf0e9f405c773cca96b4e6710e` on `main` (CI [run 47034633714](https://github.com/bswiat1218/SynAI/actions/runs/47034633714)). A working-tree change set on top of it (the F1 worker-custody fix, the inventory script and this documentation) is not yet committed or run in CI.
 
 This page is a navigational summary. It is **not** an acceptance authority.
 The [A.5 acceptance matrix](../security/phase-13f-a5-acceptance.md), the
@@ -24,9 +24,9 @@ accepted.
 | --- | --- |
 | Phase | 13, distributed web platform |
 | Active milestone | [13F-E: Agent Task API and workbench](../milestones/phase-13/phase-13f-e-agent-tasks.md) |
-| 13F-E offline acceptance | **Not accepted** |
+| 13F-E offline acceptance | **Not accepted**; see the [classification below](#phase-13f-e-classification) |
 | Production Broker and Agent Task execution | **NO-GO** |
-| Working completion path | [Single-host path](../milestones/phase-13/single-host-phase-13.md): a **proposed** target; no owner decision adopting it is recorded. The [A.5 matrix](../security/phase-13f-a5-acceptance.md) remains in force for the existing Broker implementation |
+| Working completion path | [Single-host path](../milestones/phase-13/single-host-phase-13.md): a **proposed** target; no owner decision adopting it is recorded. Its [qualification plan](../milestones/phase-13/single-host-qualification.md) and runtime design, [ADR 0008](../architecture/adr/0008-single-host-tmpfs-task-workspace.md), are proposed and not accepted. The [A.5 matrix](../security/phase-13f-a5-acceptance.md) remains in force for the existing Broker implementation |
 
 ## Available now
 
@@ -70,8 +70,8 @@ an ordinary launch.
 | Capability | State |
 | --- | --- |
 | Client-side patch application (referred to as Phase 13G) | Planned; no protocol, endpoint or client code |
-| Identity-preserving runtime workspace adapter for the Broker | Planned; see the [workspace decision](../security/phase-13f-a5-workspace-architecture-decision.md) and the [single-host path](../milestones/phase-13/single-host-phase-13.md#concrete-blocker) |
-| Stream-bound leaf pinning for mTLS reconciliation | Planned |
+| Identity-preserving runtime workspace adapter for the Broker | Planned; see the [workspace decision](../security/phase-13f-a5-workspace-architecture-decision.md), the [single-host path](../milestones/phase-13/single-host-phase-13.md#concrete-blocker) and the proposed tmpfs design, [ADR 0008](../architecture/adr/0008-single-host-tmpfs-task-workspace.md) (package 0 in the [qualification plan](../milestones/phase-13/single-host-qualification.md#package-0-tmpfs-workspace-runtime-adapter)) |
+| Stream-bound leaf pinning for mTLS reconciliation | Planned; [package A](../milestones/phase-13/single-host-qualification.md#package-a-stream-bound-mtls-identity) |
 | Production Core or Broker image, service unit or deployment manifest | None exists |
 | Multi-user access control, non-Linux clients, remote workers | Out of scope |
 
@@ -79,17 +79,51 @@ an ordinary launch.
 
 | Evidence | Result |
 | --- | --- |
-| GitHub Actions [run 46603698148](https://github.com/bswiat1218/SynAI/actions/runs/46603698148) at `02c1ffa` | Observed through the Actions API, not run locally: all four jobs succeeded (`frontend`, `tests`, `deterministic-native`, `toolcache-trust-diagnostic`). The `tests` job log ended with 1,347 tests, OK, 31 skipped |
+| GitHub Actions [run 47034633714](https://github.com/bswiat1218/SynAI/actions/runs/47034633714) at `8aa8e1d` (2026-12-03) | Observed through the Actions API, not run locally: all four jobs succeeded (`frontend`, `tests`, `deterministic-native`, `toolcache-trust-diagnostic`). The `tests` job ran 1,352 tests, OK, 31 skipped (25 Rust fixture-harness, 1 native golden-protocol, 1 unbuilt-VFS, 4 opt-in container or Ollama). The native job's log was not read beyond its success |
+| F1 worker-custody fix (working tree on top of `8aa8e1d`) | Focused local fixture runs only: `RealWorkerTests` 8 OK; production-task, web production-task and index-worker modules 170 OK. Not yet run in CI |
+| Earlier: [run 46603698148](https://github.com/bswiat1218/SynAI/actions/runs/46603698148) at `02c1ffa` (2026-12-01) | All four jobs succeeded; 1,347 tests, OK, 31 skipped |
 | Earlier runs at `59f0c47` and `1fd830f` | Failed on seven test-fixture defects, corrected in `02c1ffa` |
 
-This is offline evidence on a hosted runner. The composition of the 31 skips
-was not re-read for this run; an earlier run with the same count recorded 26
-Rust/native-harness tests (exercised by the native job instead), 4 opt-in
-container or Ollama tests and 1 unbuilt-VFS test. See
+This is offline evidence on a hosted runner. No `synai/` source changed
+between `02c1ffa` and `8aa8e1d`; the commits in between touched only
+documentation, development-agent configuration, scripts and tests. See
 [testing](../development/testing.md). Exact commands, earlier failures and
 review findings are in the
-[verification record](../history/verification/phase-13-verification.md).
-Changes made after `02c1ffa` have not been run in CI.
+[verification record](../history/verification/phase-13-verification.md#ci-at-8aa8e1d-f1-custody-fix-and-single-host-planning--2026-12-03).
+
+> **Superseded statement (2026-12-01):** "Changes made after `02c1ffa` have
+> not been run in CI." Those commits were run in CI at `8aa8e1d` on
+> 2026-12-03 (run above).
+
+## Phase 13F-E classification
+
+As of 2026-12-03, from the
+[verification record](../history/verification/phase-13-verification.md#ci-at-8aa8e1d-f1-custody-fix-and-single-host-planning--2026-12-03):
+
+| Level | Status |
+| --- | --- |
+| Implemented | Yes |
+| Offline CI verified | Yes, at `8aa8e1d` ([run 47034633714](https://github.com/bswiat1218/SynAI/actions/runs/47034633714)) |
+| Independently security reviewed | No. Only bounded static reviews by agents of the same model family (reported as "Claude by Anthropic"; version not verifiable). Independent-model review was not established, so this gate is unresolved |
+| Host qualified | No |
+| Production accepted | No |
+
+Phase 13F-E is **not offline accepted**; passing CI does not change that.
+Production Broker and Agent Task execution remain **NO-GO**.
+
+### Blockers by type
+
+| Type | Open items |
+| --- | --- |
+| Code | Engineering packages A, 0, B, C and D in the [qualification plan](../milestones/phase-13/single-host-qualification.md#engineering-packages); the F1 Low residuals (innocent task terminally failed, no UI text); F2 `_recover` blocking wait |
+| Review | A verifiably independent security review; the independent export-parser review required by ADR 0008 |
+| Host evidence | Campaigns 1 and 3–8 in the [qualification plan](../milestones/phase-13/single-host-qualification.md#qualification-campaigns); none executed |
+| Operator decisions | Adopt or decline the single-host path and ADR 0008; storage-role bounding mechanism; approval of `podman info`/`--version`; `LICENSE`/`NOTICE` and tracked `web/node_modules/` (see [known repository issues](#known-repository-issues)) |
+
+**Next owner action:** review and decide on the proposed ADR 0008 and the
+single-host path, and run `scripts/single_host_inventory.sh` on the server
+with evidence retention, as described in the
+[qualification plan](../milestones/phase-13/single-host-qualification.md#read-only-host-inventory).
 
 ## Remaining qualification work
 
@@ -105,13 +139,14 @@ Recorded in the [verification record](../history/verification/phase-13-verificat
 2. A decision on, or resolution of, the documented dependencies: protected
    anchoring of reconciliation history, independent physical supervision of
    workers across restart, exclusive Broker-instance ownership.
-3. Stream-bound pre-dispatch leaf pinning before real mTLS reconciliation.
+3. Stream-bound pre-dispatch leaf pinning before real mTLS reconciliation
+   ([package A](../milestones/phase-13/single-host-qualification.md#package-a-stream-bound-mtls-identity)).
 4. A full local discovery run needs an approved private scratch directory:
    the default `/tmp` fails the Broker fixtures' ancestry check.
 
 ### To run a first real task
 
-In dependency order, from the [first-task prerequisites](../milestones/phase-13/phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites) and the [single-host path](../milestones/phase-13/single-host-phase-13.md#dependency-ordered-implementation). Each host step needs its own explicit operator approval.
+In dependency order, from the [first-task prerequisites](../milestones/phase-13/phase-13f-b-production-task-authority.md#first-real-disposable-task-prerequisites) and the [single-host path](../milestones/phase-13/single-host-phase-13.md#dependency-ordered-implementation). Each host step needs its own explicit operator approval. The proposed packages and campaigns for these steps are in the [single-host qualification plan](../milestones/phase-13/single-host-qualification.md).
 
 1. Read-only host inventory.
 2. A reviewed runtime workspace design and Broker isolation, storage and
