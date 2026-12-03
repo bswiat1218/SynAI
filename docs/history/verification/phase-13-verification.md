@@ -62,8 +62,10 @@ independent review and no host qualification. Recorded in
 **Campaign 1.** No operator evidence has been supplied in the checkout, and
 none has been reviewed. Status: awaiting operator evidence; not reviewed; no
 host capability is confirmed. The script sha256 is reported unchanged at
-`bd9b0ce88061f5f72a459b8788af9348ecb78d7bf32c8b2e732bb1e345c62ebb`; it was not
-recomputed in this documentation pass. Checklist and known blind spots:
+`bd9b0ce88061f5f72a459b8788af9348ecb78d7bf32c8b2e732bb1e345c62ebb`; QA
+recomputed it with `sha256sum scripts/single_host_inventory.sh` on
+2026-12-03 before commit `8fcee64`, and the value matched. Checklist and
+known blind spots:
 [Campaign 1 status](../../milestones/phase-13/single-host-qualification.md#campaign-1-status).
 
 **Design reviews (static; no tests executed by reviewers).**
@@ -105,6 +107,13 @@ independent-review gate stays **open**.
 Every reviewer again reported itself as "Claude by Anthropic", with the
 version not verifiable, so these rounds are neither independent-model
 review nor security acceptance.
+
+Post-commit: QA verified `check_docs.py` 81 files 0 problems;
+`tests.test_docs_links` and `tests.test_single_host_inventory` 10 tests OK;
+`git diff --check` clean; no changes under docs/security, .github, synai,
+tests, scripts or web. Committed locally as `8fcee64` (not pushed). Code
+Reviewer: no Medium-or-higher; Low wording items addressed in a follow-up
+docs commit.
 
 **Phase 13F-E classification** (unchanged apart from the CI commit):
 implemented; offline CI verified at `d510af6` (run 47046935411); not

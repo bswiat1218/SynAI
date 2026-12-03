@@ -17,7 +17,11 @@
   implementation basis with required changes" (0 Critical, 0 High); its
   corrections are integrated in the conditions below. All of these are
   static reviews by agents that report as "Claude by Anthropic" (version not
-  verifiable). They are **not** an independent review. See the verification
+  verifiable). They are **not** an independent review. Round 2 re-review
+  found no Medium-or-higher issue; the round-3 edits (ADR conditions 3, 4,
+  6, 9, 12 and the Package 0 design of record) and the 2026-12-03
+  post-commit wording fix to exec admission have not been re-reviewed. See
+  the verification
   record entries for
   [`d510af6`](../../history/verification/phase-13-verification.md#single-host-decision-record-and-package-a-and-0-design-review-at-d510af6--2026-12-03)
   and
@@ -35,8 +39,10 @@ innermost, `bind_source_resolution_unaccepted`
 (see the [concrete blocker](../../milestones/phase-13/single-host-phase-13.md#concrete-blocker)).
 Option B quota staging, recorded in the workspace decision, still has open
 NO-GO questions: created-state `podman cp`, pre-start rootfs identity
-continuity, and overlay upper/work quota attribution. That decision document
-states that a different design needs a new ADR.
+continuity, and overlay upper/work quota attribution. If any answer is
+unavailable, that decision document says to "request a new decision rather
+than implementing a weaker path"
+(`docs/security/phase-13f-a5-workspace-architecture-decision.md:333`).
 
 Latent defects exist in the currently refused create policy
 (`create_arguments`, `synai/broker/runtime.py:260-283`): `--userns keep-id:uid=65532` with
@@ -136,8 +142,14 @@ The original ten conditions are kept, marked superseded, under
    *content* is pinned, not only its hash, and whether `CLONE_NEWUSER` and
    io_uring are denied is decided and tested.
 4. **Exec exclusion and write-ahead revocation.** `QUIESCING` is committed
-   before any freeze or signal, and execs are admitted only from `RUNNING`.
-   The in-band exclusion is the existing operation-custody rule
+   before any freeze or signal. Untrusted task execs (`execute` operations,
+   `--user 65532`) are admitted only from `running`. The only trusted execs,
+   each in a single state, are: (a) the 65532 import exec of
+   `synai-workspace import`, only in `started`, before any untrusted exec;
+   (b) the 65531 import readback, only in `started`, after (a) has exited
+   and before `import_verified`; (c) the 65531 task-result export, only in
+   `quiesced`. Every other exec in any other state is refused. The in-band
+   exclusion is the existing operation-custody rule
    (`_require_operation_custody`, `synai/broker/registry.py:1098-1108`),
    which exempts `cancel` and `terminate`; those two are refused with
    `worker_custody_unresolved` while another operation is unresolved
@@ -145,8 +157,9 @@ The original ten conditions are kept, marked superseded, under
    Quiescence runs inside `complete`, so no concurrent operation is in
    flight, and a `cancel` or `terminate` arriving during `QUIESCING`,
    `QUIESCED` or `EXPORTED` is refused; any later one leads only to
-   containment and quarantine, never to resumed execution. Before the freeze, a drain proof is required: `ChildProcesses` has
-   no unresolved process; a version-pinned `podman inspect` shows no exec
+   containment and quarantine, never to resumed execution. Before the
+   freeze, a drain proof is required: `ChildProcesses` has no unresolved
+   process; a version-pinned `podman inspect` shows no exec
    sessions; and a host scan finds no `conmon` or `crun exec` for the
    container ID. Containers are created with `--no-healthcheck` and
    `--restart=no`, and inspect rejects any `Config.Healthcheck`. Only the

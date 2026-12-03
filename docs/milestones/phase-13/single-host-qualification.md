@@ -62,7 +62,10 @@ Closes the design gap that keeps real mTLS reconciliation refused
 #### Package A implementation-ready scope (design of record)
 
 Recorded 2026-12-03 at `d510af6` from the Architect design report, with the
-Security Auditor's corrections F1–F7 integrated. Static design only; nothing
+Security Auditor's corrections F1–F7 integrated. Round 2 re-review found no
+Medium-or-higher issue; the round-3 edits (ADR conditions 3, 4, 6, 9, 12 and
+the Package 0 design of record) and the 2026-12-03 post-commit wording fix to
+exec admission have not been re-reviewed. Static design only; nothing
 is implemented. The httpx client is replaced; `pyproject.toml` does not
 declare h11 today, which is only a transitive dependency.
 
@@ -253,7 +256,10 @@ create-policy findings in `create_arguments` (`synai/broker/runtime.py:260-283`)
 #### Package 0 implementation-ready scope (design of record)
 
 Recorded 2026-12-03 at `d510af6` from the Architect design report, with the
-Security Auditor's corrections (M1–M7, L1–L7) integrated. Static design
+Security Auditor's corrections (M1–M7, L1–L7) integrated. Round 2 re-review
+found no Medium-or-higher issue; the round-3 edits (ADR conditions 3, 4, 6,
+9, 12 and the Package 0 design of record) and the 2026-12-03 post-commit
+wording fix to exec admission have not been re-reviewed. Static design
 only; nothing is implemented. Statements about kernel and Podman behaviour
 are **Assumptions** until campaign 3 and 4 evidence exists; if any fails,
 the refusal stays (ADR 0008, "Feasibility is conditional").
@@ -371,8 +377,14 @@ facts.
 0. At start: locate init by inspect, `pidfd_open`, read start ticks, status,
    cgroup (recording the cgroup inode) and `NSpid`, confirm liveness, record
    in `STARTED`.
-1. Write-ahead `QUIESCING`; execs are admitted only from `RUNNING`, and the
-   existing operation-custody rule excludes in-band operations.
+1. Write-ahead `QUIESCING`. Untrusted task execs (`execute` operations,
+   `--user 65532`) are admitted only from `running`. The only trusted execs,
+   each in a single state: (a) the 65532 import exec of
+   `synai-workspace import`, only in `started`, before any untrusted exec;
+   (b) the 65531 import readback, only in `started`, after (a) has exited
+   and before `import_verified`; (c) the 65531 task-result export, only in
+   `quiesced`. Every other exec in any other state is refused. The existing
+   operation-custody rule excludes in-band operations.
 2. **Drain proof** (M1): no unresolved `ChildProcesses`; no exec sessions in
    version-pinned `podman inspect`; no host `conmon` or `crun exec` for the
    container ID.
@@ -420,7 +432,7 @@ is non-terminal for restart quarantine. Only `removed` is terminal.
 | `CREATED` | `STARTED`, `QUARANTINED` | Quarantine and contain; interrupted |
 | `STARTED` | `IMPORT_VERIFIED`, `QUARANTINED` | Quarantine and contain; interrupted |
 | `IMPORT_VERIFIED` | `RUNNING`, `QUARANTINED` | Quarantine and contain; interrupted; never re-imported |
-| `RUNNING` (only state admitting execs) | `QUIESCING`, `QUARANTINED` | Quarantine and contain; interrupted; tmpfs lost |
+| `RUNNING` (only state admitting untrusted task execs; trusted execs per step 1) | `QUIESCING`, `QUARANTINED` | Quarantine and contain; interrupted; tmpfs lost |
 | `QUIESCING` | `QUIESCED`, `QUARANTINED` | Quarantine and contain; interrupted; no export |
 | `QUIESCED` | `EXPORTED`, `QUARANTINED` | Quarantine and contain; interrupted; export never resumed |
 | `EXPORTED` | `TERMINATED`, `QUARANTINED` | Quarantine and contain; interrupted; the artifact is forensic evidence only and **never released** (M4) |
@@ -518,6 +530,7 @@ tests.
   blocks the freeze, a healthcheck that creates a process is rejected,
   `test_export_aborts_on_task_uid_process`,
   `test_exec_refused_after_quiescing_write_ahead`,
+  `test_exec_admission_by_lifecycle_state`,
   `test_cancel_or_terminate_refused_during_quiescing_complete`.
 - *Registry and recovery:* a compare-and-set stale write is rejected;
   `test_crash_at_each_lifecycle_state_contains_never_resumes`;
@@ -734,7 +747,9 @@ repository and must not be reconstructed.
 **Awaiting operator evidence; not reviewed; no host capability is
 confirmed** (2026-12-03, `d510af6`). No inventory output or summary exists in
 the checkout. The script sha256 is unchanged at
-`bd9b0ce88061f5f72a459b8788af9348ecb78d7bf32c8b2e732bb1e345c62ebb`.
+`bd9b0ce88061f5f72a459b8788af9348ecb78d7bf32c8b2e732bb1e345c62ebb`: QA
+recomputed it on 2026-12-03 before commit `8fcee64` with
+`sha256sum scripts/single_host_inventory.sh`, and the output matched.
 
 **How the owner provides it:** either exact file paths that the owner
 explicitly authorizes for reading, or a reviewed, redacted summary committed

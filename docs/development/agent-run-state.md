@@ -30,15 +30,12 @@
   install, host, container, VM or production operation; Podman probes, host
   changes and LXD work are deferred by the owner. No VM approval manifest
   exists.
-- Local git: `main`; base HEAD `d510af6d60b38007a6de219abb5c9cbe1847865b`
-  (CI run 47046935411). Uncommitted documentation edits by the Documentation
-  agent: `docs/history/verification/phase-13-verification.md` (new top entry),
-  `docs/overview/project-status.md`, `docs/overview/roadmap.md`,
-  `docs/architecture/adr/0008-single-host-tmpfs-task-workspace.md`,
-  `docs/milestones/phase-13/{single-host-qualification,single-host-phase-13,phase-13f-e-agent-tasks}.md`,
-  plus this checkpoint. Commit SHA: **pending local commit (QA)**; not pushed.
-  This checkpoint writer had no shell and did not run `git status`; the file
-  list is from the delegation brief (Unverified claim until QA confirms).
+- Local git: `main`; local commit
+  `8fcee6499318b25a01d9beb74ec7f2a60747661b` ("Single-host decision record and
+  Package A/0 design of record"), parent `d510af6` (CI run 47046935411);
+  8 docs files, +1217/−162; **not pushed**, so no CI run yet. Code Reviewer
+  Low-item wording fixes go in a follow-up docs commit (pending), made by QA.
+  This checkpoint writer had no shell; commit facts are as verified by QA.
 
 ## Verified changes since preceding checkpoint
 
@@ -53,8 +50,9 @@ fix, inventory script, ADR 0008, plan) is now commit `d510af6`. Details:
 | Owner decisions recorded (ADR 0008 decision record, plan "Operator decisions") | None (owner statements) | Single-host path adopted; ADR 0008 conditional engineering direction, not security-accepted; dedicated fixed-size filesystem preferred, not provisioned; Podman probes, host changes, LXD deferred |
 | Campaign 1 | None | No operator evidence in the checkout; nothing reviewed; no host capability confirmed |
 | Package A design (stream-bound mTLS: asyncio `start_tls` + h11) and ADR 0008 / Package 0 / storage design | Architect designs; Security Auditor static review iteration 1 | "Yes with required changes". A: 0C/0H/2M/5L/5I. Package 0: 0C/0H/7M/7L/4I. Folded into ADR 0008 conditions and the plan's designs of record |
-| Same designs, after doc integration | Security Auditor re-review iteration 2; fixes iteration 3 (remediation limit reached) | All 21 findings resolved; no new Medium or higher; "yes, acceptable as the offline implementation basis". 3 Low + 2 Info clarifications fixed in iteration 3. **Unverified claim:** iterations 2–3 are not yet recorded in the verification entry, which reports iteration 1 only |
-| Uncommitted docs listed above | None yet; QA check pending | `python scripts/check_docs.py` **Not run** |
+| Same designs, after doc integration | Security Auditor re-review iteration 2; fixes iteration 3 (remediation limit reached) | All 21 findings resolved; no new Medium or higher; "yes, acceptable as the offline implementation basis". 3 Low + 2 Info clarifications fixed in iteration 3. Recorded in the verification entry under "Later review rounds (static)" |
+| Docs set, before commit `8fcee64` | QA: `python scripts/check_docs.py`; `tests.test_docs_links` + `tests.test_single_host_inventory`; `git diff --check`; inventory script sha256 | Passed: "81 Markdown files checked; 0 problem(s)."; 10 tests OK; diff check clean; sha256 matched `bd9b0ce8…`; nothing changed under `docs/security`, `.github`, `synai`, `tests`, `scripts`, `web` |
+| Commit `8fcee64` | Code Reviewer static review | No Medium or higher; six Low items; wording fixes in follow-up docs commit (pending) |
 
 All reviewers: "Claude by Anthropic", version not verifiable. Not an
 independent-model review. No production source changed; no host commands ran.
@@ -65,9 +63,10 @@ Production accepted — no.
 
 ## Next executable tasks (ordered, concise)
 
-1. QA: run `python scripts/check_docs.py` and commit the documentation set
-   locally; record the SHA (currently pending local commit (QA)). Then record
-   the CI run for that commit in the verification record.
+1. ~~QA: check and commit the documentation set locally~~ — done: `8fcee64`
+   (not pushed). Remaining: QA makes the follow-up docs commit (pending) for
+   the Low wording items; the owner reviews and pushes; then record the CI run
+   in the verification record.
 2. Owner (external decision): authorize the Package A offline implementation
    and settle its four decisions: keep both reconcile refusals (recommended);
    keep the refusal code `broker_peer_pinning_unavailable` (recommended);
@@ -114,8 +113,9 @@ Production accepted — no.
 
 ## Next action after resuming
 
-Re-read `git status --short --branch` and `git log -2 --oneline`; confirm the
-QA commit directly follows `d510af6` and replace "pending local commit (QA)"
-with its SHA. Then the one next task: the owner authorizes the Package A
-offline implementation and settles its four decisions (task 2). Independently
-and in parallel, the owner supplies the Campaign 1 evidence (task 3).
+Re-read `git status --short --branch` and `git log -3 --oneline`; confirm
+`8fcee64` follows `d510af6` and record the follow-up docs commit SHA. The
+owner reviews and pushes; then the one next task: the owner authorizes the
+Package A offline implementation and settles its four decisions (task 2).
+Independently and in parallel, the owner supplies the Campaign 1 evidence
+(task 3). Production NO-GO is unchanged.
